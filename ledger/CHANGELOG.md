@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-11-29
+
+### Added
+- 管理台配对表单「可见主机」改多选勾选框：新增只读端点 GET /api/v1/pairing/available-hosts（runner.json 全量 route，纯配置免心跳），勾选+手填补充合并去重提交；空清单提交前确认，bridge 角色提示不下发主机 token
+
 ## [0.3.0] - 2026-11-29
 
 ### Added

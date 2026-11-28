@@ -44,6 +44,12 @@
   .field input,.field select{width:100%;min-height:36px}
   .field input:invalid{border-color:var(--red)}
   .field .hint{color:var(--muted);font-size:12px}
+  .host-checks{display:flex;flex-wrap:wrap;gap:6px 14px;padding:6px 0;max-height:180px;overflow-y:auto}
+  .host-checks label{display:inline-flex;align-items:center;gap:6px;color:var(--fg);font-size:13px;white-space:nowrap}
+  .host-checks input[type=checkbox]{width:auto;min-height:0;margin:0}
+  .host-checks .backend-tag{color:var(--muted);font-size:12px}
+  #dv-host-manual-wrap summary{cursor:pointer;font-size:12px}
+  #dv-role-hint{color:var(--muted);font-size:12px}
   .form-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:16px}
   .form-actions button{min-height:36px}
   .section-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
@@ -230,10 +236,15 @@
           <select id="dv-role">
             <option value="client">client · 手机/桌面 app</option>
             <option value="bridge">bridge · 桥主机</option>
-          </select></div>
-        <div class="field"><label for="dv-hosts">可见主机（逗号分隔 route，可空）</label>
-          <input id="dv-hosts" placeholder="mac:claude,146:codex">
-          <span class="hint">桥 token 只发给 client 角色的可见主机连接信息</span></div>
+          </select>
+          <span id="dv-role-hint" class="hidden">bridge 角色不下发主机 token</span></div>
+        <div class="field"><label>可见主机（勾选 route，全不勾=空清单）</label>
+          <div id="dv-host-list" class="host-checks"><span class="muted">加载中…</span></div>
+          <span class="hint">桥 token 只发给 client 角色的可见主机连接信息；空清单=设备不配主机连接信息</span>
+          <details id="dv-host-manual-wrap">
+            <summary class="muted">高级：手填补充（逗号分隔，与勾选合并去重）</summary>
+            <input id="dv-hosts" placeholder="mac:claude,146:codex" style="margin-top:6px">
+          </details></div>
         <div class="field"><label for="dv-ttl">有效期（秒，默认 300，上限 3600）</label>
           <input id="dv-ttl" type="number" min="30" max="3600" value="900"></div>
       </div>
@@ -2753,7 +2764,7 @@ async function refresh(){
   if (active === 'overview' || active === 'settings') { await loadOverview(); await loadRealmList(); }
   if (active === 'hosts') await loadBridges();
   if (active === 'grants') await loadGrants();
-  if (active === 'devices') { await loadDeviceRealms(); await loadPairingSessions(); }
+  if (active === 'devices') { await loadDeviceRealms(); await loadAvailableHosts(); await loadPairingSessions(); }
   if (active === 'verifier') await loadVerifierConfig();
   if (active === 'bridges') { await loadBridgeAdmin(); await loadBridgeAudit(); }
   if (active === 'federation') await loadFederation();
@@ -3152,6 +3163,35 @@ async function loadDeviceRealms(){
     sel.innerHTML = '<option value="default">default</option>';
   }
 }
+// 可见主机勾选数据源：GET /api/v1/pairing/available-hosts（runner.json 全量 route）
+async function loadAvailableHosts(){
+  const box = dvEl('dv-host-list');
+  try {
+    const d = await api('/api/v1/pairing/available-hosts');
+    const items = d.items || [];
+    if (!items.length) { box.innerHTML = '<span class="muted">runner.json 未配置任何桥，可在下方手填补充</span>'; return; }
+    box.innerHTML = items.map(h =>
+      '<label><input type="checkbox" name="dv-host" value="' + esc(h.route) + '">' +
+      '<span>' + esc(h.route) + '</span>' +
+      '<span class="backend-tag">' + esc(h.backend) + '</span></label>').join('');
+  } catch(e) {
+    if (e.message === '401' || e.message === '403') {
+      box.innerHTML = '<span class="badge err">无权读取主机清单（需 admin.ops）</span>';
+    } else {
+      box.innerHTML = '<span class="muted">主机清单加载失败（' + esc(e.message) + '），可在下方手填补充</span>';
+    }
+  }
+}
+// 勾选 + 手填补充合并去重（保持勾选顺序在前，手填去重后追加）
+function dvCollectHosts(){
+  const hosts = Array.from(document.querySelectorAll('input[name="dv-host"]:checked')).map(cb => cb.value);
+  const manual = dvEl('dv-hosts').value.split(',').map(s => s.trim()).filter(Boolean);
+  for (const h of manual) if (!hosts.includes(h)) hosts.push(h);
+  return hosts;
+}
+function dvUpdateRoleHint(){
+  dvEl('dv-role-hint').classList.toggle('hidden', dvEl('dv-role').value !== 'bridge');
+}
 function dvStopCountdown(){
   if (dvState.countdownTimer) { clearInterval(dvState.countdownTimer); dvState.countdownTimer = null; }
 }
@@ -3174,7 +3214,14 @@ async function generatePairingCode(){
   const btn = dvEl('dv-generate');
   btn.disabled = true;
   try {
-    const hosts = dvEl('dv-hosts').value.split(',').map(s => s.trim()).filter(Boolean);
+    const hosts = dvCollectHosts();
+    if (!hosts.length && !window.confirm('未选择任何可见主机：新设备将不配置主机连接信息。确认继续生成？')) {
+      btn.disabled = false;
+      return;
+    }
+    if (dvEl('dv-role').value === 'bridge') {
+      toast('提示：bridge 角色不下发主机 token（可见主机仅作连接信息展示）');
+    }
     const d = await api('/api/v1/pairing/sessions', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
@@ -3256,6 +3303,7 @@ async function loadPairingSessions(){
 }
 dvEl('dv-generate').addEventListener('click', generatePairingCode);
 dvEl('dv-revoke').addEventListener('click', revokePairing);
+dvEl('dv-role').addEventListener('change', dvUpdateRoleHint);
 dvEl('dv-copy-code').addEventListener('click', () => dvCopy(dvState.code, '短码'));
 dvEl('dv-copy-link').addEventListener('click', () => dvCopy(dvState.link, '深链'));
 

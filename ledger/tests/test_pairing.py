@@ -320,6 +320,48 @@ class PairingApiTest(unittest.TestCase):
                              json={"pairing_code": code})
         self.assertEqual(r.status_code, 410, r.text)
 
+    def test_available_hosts_lists_runner_routes(self):
+        token_file = Path(self.tmp) / "bridge.token"
+        token_file.write_text("fake-bridge-token\n")
+        runner = Path(self.tmp) / "runner.json"
+        runner.write_text(json.dumps({"bridges": {
+            "mac": {"base": "http://mac.invalid:9100",
+                    "token_file": str(token_file)},
+            "146:kimi": {"base": "http://146.invalid:9200",
+                         "token_file": str(token_file)},
+        }}))
+        old_cfg = os.environ.get("LEDGER_RUNNER_CONFIG")
+        os.environ["LEDGER_RUNNER_CONFIG"] = str(runner)
+        try:
+            r = self.client.get("/api/v1/pairing/available-hosts")
+            self.assertEqual(r.status_code, 200, r.text)
+            data = r.json()
+            routes = {h["route"] for h in data["items"]}
+            self.assertEqual(routes, {"mac:claude", "146:kimi"})
+            by_route = {h["route"]: h for h in data["items"]}
+            self.assertEqual(by_route["mac:claude"]["backend"], "claude")
+            self.assertEqual(by_route["146:kimi"]["name"],
+                             "http://146.invalid:9200")
+            self.assertNotIn("token", r.text)
+        finally:
+            if old_cfg is None:
+                os.environ.pop("LEDGER_RUNNER_CONFIG", None)
+            else:
+                os.environ["LEDGER_RUNNER_CONFIG"] = old_cfg
+
+    def test_available_hosts_config_missing_503(self):
+        old_cfg = os.environ.get("LEDGER_RUNNER_CONFIG")
+        os.environ["LEDGER_RUNNER_CONFIG"] = str(Path(self.tmp)
+                                                 / "no-such-runner.json")
+        try:
+            r = self.client.get("/api/v1/pairing/available-hosts")
+            self.assertEqual(r.status_code, 503, r.text)
+        finally:
+            if old_cfg is None:
+                os.environ.pop("LEDGER_RUNNER_CONFIG", None)
+            else:
+                os.environ["LEDGER_RUNNER_CONFIG"] = old_cfg
+
     def test_manifest_without_token_401(self):
         r = self.client.post("/api/v1/pairing/sessions", json={
             "realm_id": "family", "target_role": "client"})

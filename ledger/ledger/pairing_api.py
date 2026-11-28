@@ -199,6 +199,32 @@ def revoke_pairing_session(
         conn.close()
 
 
+@router.get("/available-hosts")
+def list_available_hosts(
+        principal: dict = Depends(require_caps("admin.ops"))) -> dict:
+    """管理台配对表单「可见主机」勾选数据源：runner.json 配置的全部 route。
+
+    只读、纯配置（不打桥心跳，毫秒级），供多选框渲染；数据同源于
+    GET /api/v1/admin/bridges，免心跳开销。
+    """
+    from ledger import bridge_admin as _ba
+    try:
+        cfg = _ba.load_config()
+    except _ba.BridgeAdminError as exc:
+        raise HTTPException(status_code=exc.status_code,
+                            detail={"code": exc.code, "message": exc.message})
+    hosts = []
+    for key, entry in sorted(cfg["bridges"].items()):
+        if not isinstance(entry, dict):
+            continue
+        route = _ba.route_for(key)
+        hosts.append({"route": route,
+                      "backend": route.partition(":")[2],
+                      "name": entry.get("base") or route})
+    return {"count": len(hosts), "items": hosts,
+            "generated_at": _bj(_pairing._iso(_pairing._now()))}
+
+
 @router.get("/sessions")
 def list_pairing_sessions(
         realm_id: Optional[str] = None,
