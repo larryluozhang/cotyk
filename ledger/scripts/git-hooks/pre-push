@@ -1,0 +1,36 @@
+#!/bin/sh
+# pre-push 提醒钩子（HOTFIX-SOP，只提醒不阻断）
+# 安装：cp scripts/git-hooks/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
+# 注意：分支有旧钩子时先备份合并，别直接覆盖。
+
+remote="$1"
+url="$2"
+
+while read local_ref local_sha remote_ref remote_sha; do
+    # 新分支（remote_sha 全 0）或删除分支（local_sha 全 0）不提醒
+    zero="0000000000000000000000000000000000000000"
+    [ "$local_sha" = "$zero" ] && continue
+    [ "$remote_sha" = "$zero" ] && continue
+
+    branch="${remote_ref#refs/heads/}"
+    case "$branch" in
+        candidate/*|bridge/*)
+            # 候选与桥工作区分支走任务管道，不属于直推热修
+            continue
+            ;;
+    esac
+
+    # 若直接推的是 main/master（或任何非 candidate/bridge 分支），提醒三件套
+    echo "" >&2
+    echo "⚠️  [HOTFIX-SOP] 检测到直推 $branch（远端 $remote，$(echo $local_sha | cut -c1-8)）。" >&2
+    echo "   热修三件套确认：" >&2
+    echo "   ① 登记了吗？ backlog/hotfix-direct-<date>.md（问题/修法/双侧重验方式）" >&2
+    echo "   ② 单 commit 单修复？ 禁止 && 长链，每步独立提交，失败即停" >&2
+    echo "   ③ 双侧验证做了吗？ 服务端 + 客户端各一条命令与结果，" >&2
+    echo "      登记: python3 scripts/hotfix_register.py register $branch <commit> \\" >&2
+    echo "        --verify-server \"...\" --verify-client \"...\"" >&2
+    echo "   提醒不阻断 push，但 hotfix_register.py check 会秋后算账（exit 1）。" >&2
+    echo "" >&2
+done
+
+exit 0

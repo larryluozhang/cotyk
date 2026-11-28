@@ -1,0 +1,3806 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>控制面管理台 · Task Ledger</title>
+<style>
+  :root{--bg:#141618;--panel:#1d2023;--line:#2c3034;--fg:#e8eaec;--muted:#9aa0a6;--accent:#4c8dff;--red:#e5534b;--ok:#57ab5a}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif}
+  header{display:flex;align-items:center;gap:16px;padding:12px 20px;border-bottom:1px solid var(--line)}
+  header h1{font-size:16px;margin:0}
+  nav{display:flex;gap:8px}
+  nav button{background:none;border:1px solid var(--line);color:var(--muted);padding:6px 14px;border-radius:6px;cursor:pointer;font-size:14px}
+  nav button.active{color:var(--fg);border-color:var(--accent);background:#223047}
+  main{padding:20px;max-width:1100px;margin:0 auto}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:16px;margin-bottom:16px}
+  .card h2{font-size:14px;margin:0 0 12px;color:var(--muted);font-weight:600}
+  table{width:100%;border-collapse:collapse}
+  th,td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--line);font-size:13px}
+  th{color:var(--muted);font-weight:500}
+  tr.offline td{color:var(--red)}
+  .badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;border:1px solid var(--line)}
+  .badge.ok{color:var(--ok);border-color:var(--ok)}
+  .badge.err{color:var(--red);border-color:var(--red)}
+  button.act{background:#223047;border:1px solid var(--accent);color:var(--fg);padding:5px 12px;border-radius:6px;cursor:pointer;font-size:13px}
+  button.act:disabled{opacity:.4;cursor:not-allowed}
+  button.danger{border-color:var(--red);color:var(--red);background:none}
+  input,select{background:#121417;border:1px solid var(--line);color:var(--fg);padding:6px 10px;border-radius:6px;font-size:13px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}
+  .muted{color:var(--muted)}
+  #authbar{margin-left:auto;display:flex;gap:8px;align-items:center}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+  .stat{background:#121417;border:1px solid var(--line);border-radius:8px;padding:12px}
+  .stat b{font-size:22px;display:block}
+  .hidden{display:none}
+  #toast{position:fixed;bottom:20px;right:20px;background:#223047;border:1px solid var(--accent);padding:10px 16px;border-radius:8px;display:none;max-width:400px}
+  header{flex-wrap:wrap}
+  nav{flex-wrap:wrap}
+  button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}
+  .field{display:flex;flex-direction:column;gap:5px;min-width:0}
+  .field label{color:var(--muted);font-size:13px}
+  .field input,.field select{width:100%;min-height:36px}
+  .field input:invalid{border-color:var(--red)}
+  .field .hint{color:var(--muted);font-size:12px}
+  .form-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:16px}
+  .form-actions button{min-height:36px}
+  .section-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+  .section-heading h2{margin:0}
+  .notice{padding:10px 12px;border:1px solid var(--line);border-radius:6px;margin:10px 0;color:var(--muted);overflow-wrap:anywhere}
+  .notice.err{color:var(--red);border-color:var(--red)}
+  .notice.ok{color:var(--ok);border-color:var(--ok)}
+  .auth-guide{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 12px;border:1px solid var(--accent);background:#223047;border-radius:6px;margin-bottom:16px}
+  .auth-guide a{color:var(--fg)}
+  #verifier-resolution{overflow-x:auto}
+  #verifier-resolution td,#verifier-resolution th{vertical-align:top;white-space:nowrap}
+  .config-value{display:block;max-width:250px;white-space:normal;overflow-wrap:anywhere;font-size:12px;line-height:1.65}
+  .config-value small{display:block;color:var(--muted)}
+  code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
+  @media (max-width:800px){#authbar{width:100%;margin-left:0;flex-wrap:wrap}#token-input{flex:1;min-width:160px}main{padding:14px}.card{padding:14px}}
+  .modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;z-index:50;padding:16px}
+  .modal.hidden{display:none}
+  .modal-box{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px;max-width:720px;width:100%;max-height:88vh;overflow-y:auto}
+  .bw-cmd{display:block;max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere;background:#121417;border:1px solid var(--line);border-radius:6px;padding:10px 12px;font-size:12px;line-height:1.7}
+  #bw-qr{background:#fff;padding:12px;border-radius:8px;display:inline-block}
+  #bw-qr canvas,#bw-qr img,#bw-qr table{display:block}
+</style>
+</head>
+<body>
+<header>
+  <h1>控制面管理台</h1>
+  <nav>
+    <button data-view="overview" class="active">总览</button>
+    <button data-view="hosts">主机目录</button>
+    <button data-view="devices" data-cap="admin.ops">添加设备</button>
+    <button data-view="grants" data-cap="admin.ops">授权管理</button>
+    <button data-view="verifier" data-cap="admin.ops">验收器</button>
+    <button data-view="bridges" data-cap="admin.ops">桥管理</button>
+    <button data-view="federation">联邦互联</button>
+    <button data-view="settings">设置</button>
+  </nav>
+  <div id="server-version" class="muted" style="font-size:12px;white-space:nowrap"></div>
+  <div id="authbar">
+    <span class="muted" id="auth-state"></span>
+    <input id="token-input" type="password" placeholder="Bearer token" style="width:220px">
+    <button class="act" onclick="saveToken()">保存 token</button>
+  </div>
+</header>
+<main>
+  <!-- REALM-DISC s2：capability 不足时的锁定横幅（显式 capability 闸的入口，
+       服务端 require_caps 仍是最终裁决；仅未认证/获取失败时隐藏） -->
+  <div id="cap-locked-banner" class="notice hidden" role="alert"></div>
+  <!-- 总览 -->
+  <section id="view-overview">
+    <div class="card"><h2>Realm 信息</h2><div id="realm-info" class="muted">加载中…</div></div>
+    <div class="card">
+      <div class="section-heading"><h2>Realm 列表</h2>
+        <button class="act" onclick="openRealmProvision()">+ 开通 Realm</button></div>
+      <div id="realm-list" class="muted">加载中…</div>
+    </div>
+    <div class="card"><h2>任务状态统计</h2><div id="task-stats" class="grid"></div></div>
+    <div class="card"><h2>Inbox 计数</h2><div id="inbox-counts"></div></div>
+    <div class="card"><h2>调度器健康</h2><div id="scheduler-health" class="muted">加载中…</div></div>
+  </section>
+  <!-- 主机目录 -->
+  <section id="view-hosts" class="hidden">
+    <div class="card">
+      <div class="section-heading"><h2>Bridges（registry: <span id="registry-url" class="muted"></span>）</h2>
+        <button class="act" onclick="openBridgeWizard()">+ 添加桥</button></div>
+      <div id="bridges"></div>
+      <div class="muted">90 秒内无 last_seen 视为离线（标红）。排空按钮在注册表提供 drain 端点时可用。新装桥走「+ 添加桥」向导，装完自动亮起"新"标记。</div>
+    </div>
+  </section>
+  <!-- CP-WEB-02：桥管理 -->
+  <section id="view-bridges" class="hidden">
+    <div class="card"><div class="section-heading"><h2>Bridges · runner.json + 实时健康（30s 刷新）</h2>
+      <button class="act" onclick="openBridgeWizard()">+ 添加桥</button></div>
+      <div class="muted">配置显示而非猜测默认模型；token 仅显示掩码/后四位，轮换请走服务端 CLI。修改默认模型后请重启调度器；新会话继承该默认值。</div>
+      <div id="bridge-admin-list"></div>
+    </div>
+    <div class="card"><h2>桥运维审计</h2><div id="bridge-audit"></div></div>
+  </section>
+  <!-- DEPLOY-UX B 段：添加桥向导（选 OS/CLI → 生成一键安装命令 → 等心跳上线） -->
+  <div id="bridge-wizard" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="bw-title">
+    <div class="modal-box">
+      <div class="section-heading"><h2 id="bw-title">添加桥 · 一键安装向导</h2>
+        <button class="act" onclick="closeBridgeWizard()">关闭</button></div>
+      <div id="bw-step-1">
+        <div class="form-grid">
+          <div class="field"><label for="bw-bridge-id">bridge_id（与 runner.json 键一致）</label>
+            <input id="bw-bridge-id" placeholder="如 mac:new1 / 146:codex2" maxlength="64" required>
+            <span class="hint">只允许 [A-Za-z0-9:_-]；服务端校验，防注入</span></div>
+          <div class="field"><label for="bw-host-name">宿主主机名</label>
+            <input id="bw-host-name" placeholder="留空取目标机 hostname"></div>
+          <div class="field"><label for="bw-endpoint">桥 API endpoint</label>
+            <input id="bw-endpoint" type="url" placeholder="http://100.x.x.x:9100"></div>
+          <div class="field"><label for="bw-os">目标操作系统</label>
+            <select id="bw-os"><option value="linux">Linux（systemd --user）</option>
+              <option value="mac">macOS（launchd）</option>
+              <option value="windows">Windows（WSL/Git Bash 指引）</option></select></div>
+          <div class="field"><label for="bw-cli">桥 CLI</label>
+            <select id="bw-cli"><option value="claude">claude</option><option value="codex">codex</option><option value="kimi">kimi</option></select></div>
+        </div>
+        <div class="form-actions">
+          <button class="act" id="bw-generate">生成一键安装命令</button>
+          <span class="muted">POST /api/v1/admin/bridge-install-token · 需要 admin.ops</span></div>
+        <div id="bw-error" class="notice err hidden" role="alert"></div>
+      </div>
+      <div id="bw-step-2" class="hidden">
+        <p class="muted">在目标主机终端粘贴执行（脚本幂等，可重跑）：</p>
+        <div class="row"><code id="bw-cmd" class="bw-cmd"></code>
+          <button class="act" id="bw-copy">复制命令</button></div>
+        <div class="row"><label><input type="checkbox" id="bw-qr-toggle"> 显示终端二维码（手机/平板扫码粘贴）</label></div>
+        <div id="bw-qr" class="hidden"></div>
+        <div class="form-actions">
+          <button class="act" id="bw-wait">我已执行，等待该桥上线</button>
+          <span id="bw-wait-status" class="muted"></span></div>
+      </div>
+    </div>
+  </div>
+  <!-- ADR-REALM-v1 §7-6：realm 开通向导（admin.ops；token 仅此一次展示） -->
+  <div id="realm-wizard" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="rw-title">
+    <div class="modal-box">
+      <div class="section-heading"><h2 id="rw-title">开通新 Realm</h2>
+        <button class="act" onclick="closeRealmProvision()">关闭</button></div>
+      <div id="rw-step-1">
+        <div class="form-grid">
+          <div class="field"><label for="rw-name">realm_id（[a-z0-9][a-z0-9-]，如 family）</label>
+            <input id="rw-name" placeholder="family" maxlength="63" required>
+            <span class="hint">服务端校验白名单，防路径注入</span></div>
+          <div class="field"><label for="rw-display">展示名</label>
+            <input id="rw-display" placeholder="家人（可留空默认 realm_id）"></div>
+        </div>
+        <div class="form-actions">
+          <button class="act" id="rw-provision">开通并生成管理员 token</button>
+          <span class="muted">POST /api/v1/admin/realms · 需要 admin.ops</span></div>
+        <div id="rw-error" class="notice err hidden" role="alert"></div>
+      </div>
+      <div id="rw-step-2" class="hidden">
+        <p class="muted">Realm 已开通。管理员 token 仅此一次展示，请立即复制并分发给该 Realm 使用者：</p>
+        <div class="row"><code id="rw-token" class="bw-cmd"></code>
+          <button class="act" id="rw-copy">复制 token</button></div>
+        <div class="muted">token 同时写入服务端 0600 文件，服务端绝不入库/入 git；库中只存 sha256。</div>
+      </div>
+    </div>
+  </div>
+  <section id="view-federation" class="hidden">
+    <div class="card"><h2>Realm 互联状态 · 只读</h2><div id="federation-realm"></div></div>
+    <div class="card"><h2>各桥已配对设备</h2><div id="federation-devices"></div></div>
+    <div class="muted">管理操作仍走各桥 API；此处仅聚合 /api/v1/devices，不回显凭证。</div>
+  </section>
+  <!-- 授权管理 -->
+  <section id="view-grants" class="hidden">
+    <div class="card">
+      <h2>快捷签发（ADR-REALM-v1 D3 角色 Bundle）</h2>
+      <div class="row">
+        <input id="g-principal" placeholder="principal_id" style="width:180px">
+        <select id="g-type"><option>owner</option><option>dispatcher</option><option>worker</option><option>bridge_host</option><option>service</option></select>
+        <select id="g-role"><option value="owner">Owner（全量含 admin.ops）</option><option value="operator">Operator（task.*）</option><option value="viewer">Viewer（只读，无 capability）</option></select>
+        <input id="g-ttl" type="number" placeholder="ttl_days" style="width:110px">
+        <button class="act" onclick="issueGrant()">签发</button>
+      </div>
+      <div class="muted">Viewer 为只读模板（空 capability 列表），直接签发会被拒绝。</div>
+    </div>
+    <div class="card"><h2>Capability Grants</h2><div id="grants"></div></div>
+  </section>
+  <!-- ADR-DEVICE-ENROLLMENT-001：添加设备（统一设备入网协议） -->
+  <section id="view-devices" class="hidden">
+    <div class="card">
+      <div class="section-heading"><h2>添加设备 · 配对码</h2>
+        <span class="muted">POST /api/v1/pairing/sessions · 需要 admin.ops</span></div>
+      <div class="form-grid">
+        <div class="field"><label for="dv-realm">Realm（生成时预绑，新设备不可改）</label>
+          <select id="dv-realm"></select>
+          <span class="hint">数据源 GET /api/v1/admin/realms</span></div>
+        <div class="field"><label for="dv-role">设备角色</label>
+          <select id="dv-role">
+            <option value="client">client · 手机/桌面 app</option>
+            <option value="bridge">bridge · 桥主机</option>
+          </select></div>
+        <div class="field"><label for="dv-hosts">可见主机（逗号分隔 route，可空）</label>
+          <input id="dv-hosts" placeholder="mac:claude,146:codex">
+          <span class="hint">桥 token 只发给 client 角色的可见主机连接信息</span></div>
+        <div class="field"><label for="dv-ttl">有效期（秒，默认 300，上限 3600）</label>
+          <input id="dv-ttl" type="number" min="30" max="3600" value="900"></div>
+      </div>
+      <div class="form-actions">
+        <button class="act" id="dv-generate">生成配对码</button>
+        <span class="muted">配对码哈希落库，明文仅此一次展示</span></div>
+      <div id="dv-error" class="notice err hidden" role="alert"></div>
+      <div id="dv-result" class="hidden">
+        <div class="row" style="margin-top:14px">
+          <div id="dv-qr" style="background:#fff;padding:12px;border-radius:8px;display:inline-block"></div>
+          <div style="flex:1;min-width:260px">
+            <div class="field"><label>短码</label>
+              <div class="row"><code id="dv-code" class="bw-cmd" style="font-size:16px"></code>
+                <button class="act" id="dv-copy-code">复制</button></div></div>
+            <div class="field"><label>深链</label>
+              <div class="row"><code id="dv-link" class="bw-cmd"></code>
+                <button class="act" id="dv-copy-link">复制</button></div></div>
+            <div class="row"><span class="badge" id="dv-countdown"></span>
+              <button class="act danger" id="dv-revoke">撤销</button></div>
+            <div class="muted" style="margin-top:6px">二维码/深链不含长期凭证；设备扫码或点深链后凭配对码兑换。</div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="card"><h2>配对会话</h2><div id="dv-sessions" class="muted">加载中…</div></div>
+  </section>
+  <!-- RC-13 C：验收器 LLM 配置（只依赖 B 段 /admin/verifier-llm 契约） -->
+  <section id="view-verifier" class="hidden">
+    <div id="verifier-auth-guide" class="auth-guide hidden" role="alert">
+      <span id="verifier-auth-message">需要具有 admin.ops 权限的 token。</span>
+      <a href="#token-input" id="verifier-auth-link">填写 token</a>
+    </div>
+    <div class="card">
+      <div class="section-heading">
+        <h2>验收器 LLM 配置</h2>
+        <span id="verifier-config-version" class="badge">尚未加载</span>
+      </div>
+      <p class="muted">LLM 结果仅供建议；策略门保持确定性裁决。保存覆盖会生成新配置版本，不会直接触发合并或重派。</p>
+      <div id="verifier-status" class="notice" role="status" aria-live="polite">请通过 GET /api/v1/admin/verifier-llm 加载当前配置。</div>
+      <form id="verifier-form" autocomplete="off">
+        <div class="form-grid">
+          <div class="field"><label for="v-scope">覆盖范围</label>
+            <select id="v-scope" name="scope">
+              <option value="global">global · 全局默认</option>
+              <option value="gate">gate · 验收门覆盖</option>
+              <option value="tier">tier · 风险等级覆盖</option>
+            </select>
+            <span class="hint">优先级：tier → gate → global → 内置默认</span>
+          </div>
+          <div class="field"><label for="v-gate">验收门</label>
+            <select id="v-gate" name="gate" disabled>
+              <option value="recovery_triage">recovery_triage · Recovery 分诊</option>
+              <option value="g15_recovery_judge">g15_recovery_judge · G1.5 复核</option>
+              <option value="g2_judge">g2_judge · G2 评判</option>
+            </select>
+            <span id="v-gate-hint" class="hint">全局覆盖不绑定验收门</span>
+          </div>
+          <div class="field"><label for="v-risk-tier">风险等级</label>
+            <select id="v-risk-tier" name="risk_tier" disabled>
+              <option value="low">low</option>
+              <option value="high">high</option>
+            </select>
+            <span id="v-tier-hint" class="hint">仅 tier 覆盖需要；不改变人工审批策略</span>
+          </div>
+          <div class="field"><label for="v-model-id">模型 ID</label>
+            <input id="v-model-id" name="model_id" list="verifier-model-options" placeholder="glm-5.3-flash" required maxlength="200">
+            <datalist id="verifier-model-options">
+              <option value="glm-5.3-flash"></option><option value="zcode"></option><option value="kimi-k2.8"></option>
+            </datalist>
+            <span class="hint">留空时保存不会猜测模型；需明确填写网关模型名</span>
+          </div>
+          <div class="field"><label for="v-gateway-url">网关 URL</label>
+            <input id="v-gateway-url" name="gateway_url" type="url" inputmode="url" placeholder="http://gateway.example:3001" maxlength="1000">
+            <span class="hint">不含 API key；空值表示继承下层配置</span>
+          </div>
+          <div class="field"><label for="v-concurrency">并发上限</label>
+            <input id="v-concurrency" name="concurrency_limit" type="number" min="1" max="128" step="1" placeholder="2">
+            <span class="hint">独立 LLM 调用队列；建议 2</span>
+          </div>
+          <div class="field"><label for="v-timeout">超时（秒）</label>
+            <input id="v-timeout" name="timeout_s" type="number" min="1" max="3600" step="1" placeholder="30">
+            <span class="hint">单次请求超时；建议 30 秒</span>
+          </div>
+          <div class="field"><label for="v-per-call-budget">单次预算（USD）</label>
+            <input id="v-per-call-budget" name="per_call_budget_usd" type="number" min="0" max="1000000" step="0.000001" placeholder="0.01">
+            <span class="hint">超过单次上限则 fail-closed；建议 0.01</span>
+          </div>
+          <div class="field"><label for="v-daily-budget">日预算（USD）</label>
+            <input id="v-daily-budget" name="daily_budget_usd" type="number" min="0" max="1000000" step="0.01" placeholder="0.5">
+            <span class="hint">预算耗尽转 ESCALATE_HUMAN；建议 0.5</span>
+          </div>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="act" id="verifier-save">保存覆盖</button>
+          <button type="button" class="act" id="verifier-reload">重新加载</button>
+          <span class="muted">POST /api/v1/admin/verifier-llm · 需要 admin.ops</span>
+        </div>
+      </form>
+      <pre id="verifier-save-result" class="notice hidden" aria-live="polite"></pre>
+    </div>
+    <div class="card">
+      <div class="section-heading">
+        <h2>当前生效解析链</h2>
+        <span id="verifier-realm" class="muted"></span>
+      </div>
+      <p class="muted">每个单元格展示该层的实际值；「继承」表示本层未覆盖该字段，不代表禁用该字段。</p>
+      <div id="verifier-resolution" class="muted">加载后显示 tier → gate → global → 内置默认的逐层命中值。</div>
+    </div>
+    <div class="card"><h2>运维提示</h2>
+      <div class="muted">模型不可用或预算耗尽必须由服务端 fail-closed 并转人工。本页面不展示密钥，也不提供绕过策略门、自动合并或重派的入口。standard 及以上 tier 的人工要求不因本配置改变。</div>
+    </div>
+  </section>
+  <!-- 设置 -->
+  <section id="view-settings" class="hidden">
+    <div class="card"><h2>当前配置（只读）</h2><div id="settings-info" class="muted">加载中…</div></div>
+    <div class="card"><h2>写操作白名单</h2>
+      <div class="muted">既有授权吊销与角色签发走 /api/v1/admin/grants。验收器 LLM 配置页已加入，其写端点由 RC-13 B 段交付并同样要求 admin.ops；其余配置写操作未开放。</div>
+    </div>
+  </section>
+</main>
+<div id="toast"></div>
+<script>
+/* qrcode-generator 1.4.4 内联（管理台无外部依赖原则）；修复：库从未被打包，二维码区一直显示"库不可用"（owner 2026-11-28 实证） */
+//---------------------------------------------------------------------
+//
+// QR Code Generator for JavaScript
+//
+// Copyright (c) 2009 Kazuhiko Arase
+//
+// URL: http://www.d-project.com/
+//
+// Licensed under the MIT license:
+//  http://www.opensource.org/licenses/mit-license.php
+//
+// The word 'QR Code' is registered trademark of
+// DENSO WAVE INCORPORATED
+//  http://www.denso-wave.com/qrcode/faqpatent-e.html
+//
+//---------------------------------------------------------------------
+
+var qrcode = function() {
+
+  //---------------------------------------------------------------------
+  // qrcode
+  //---------------------------------------------------------------------
+
+  /**
+   * qrcode
+   * @param typeNumber 1 to 40
+   * @param errorCorrectionLevel 'L','M','Q','H'
+   */
+  var qrcode = function(typeNumber, errorCorrectionLevel) {
+
+    var PAD0 = 0xEC;
+    var PAD1 = 0x11;
+
+    var _typeNumber = typeNumber;
+    var _errorCorrectionLevel = QRErrorCorrectionLevel[errorCorrectionLevel];
+    var _modules = null;
+    var _moduleCount = 0;
+    var _dataCache = null;
+    var _dataList = [];
+
+    var _this = {};
+
+    var makeImpl = function(test, maskPattern) {
+
+      _moduleCount = _typeNumber * 4 + 17;
+      _modules = function(moduleCount) {
+        var modules = new Array(moduleCount);
+        for (var row = 0; row < moduleCount; row += 1) {
+          modules[row] = new Array(moduleCount);
+          for (var col = 0; col < moduleCount; col += 1) {
+            modules[row][col] = null;
+          }
+        }
+        return modules;
+      }(_moduleCount);
+
+      setupPositionProbePattern(0, 0);
+      setupPositionProbePattern(_moduleCount - 7, 0);
+      setupPositionProbePattern(0, _moduleCount - 7);
+      setupPositionAdjustPattern();
+      setupTimingPattern();
+      setupTypeInfo(test, maskPattern);
+
+      if (_typeNumber >= 7) {
+        setupTypeNumber(test);
+      }
+
+      if (_dataCache == null) {
+        _dataCache = createData(_typeNumber, _errorCorrectionLevel, _dataList);
+      }
+
+      mapData(_dataCache, maskPattern);
+    };
+
+    var setupPositionProbePattern = function(row, col) {
+
+      for (var r = -1; r <= 7; r += 1) {
+
+        if (row + r <= -1 || _moduleCount <= row + r) continue;
+
+        for (var c = -1; c <= 7; c += 1) {
+
+          if (col + c <= -1 || _moduleCount <= col + c) continue;
+
+          if ( (0 <= r && r <= 6 && (c == 0 || c == 6) )
+              || (0 <= c && c <= 6 && (r == 0 || r == 6) )
+              || (2 <= r && r <= 4 && 2 <= c && c <= 4) ) {
+            _modules[row + r][col + c] = true;
+          } else {
+            _modules[row + r][col + c] = false;
+          }
+        }
+      }
+    };
+
+    var getBestMaskPattern = function() {
+
+      var minLostPoint = 0;
+      var pattern = 0;
+
+      for (var i = 0; i < 8; i += 1) {
+
+        makeImpl(true, i);
+
+        var lostPoint = QRUtil.getLostPoint(_this);
+
+        if (i == 0 || minLostPoint > lostPoint) {
+          minLostPoint = lostPoint;
+          pattern = i;
+        }
+      }
+
+      return pattern;
+    };
+
+    var setupTimingPattern = function() {
+
+      for (var r = 8; r < _moduleCount - 8; r += 1) {
+        if (_modules[r][6] != null) {
+          continue;
+        }
+        _modules[r][6] = (r % 2 == 0);
+      }
+
+      for (var c = 8; c < _moduleCount - 8; c += 1) {
+        if (_modules[6][c] != null) {
+          continue;
+        }
+        _modules[6][c] = (c % 2 == 0);
+      }
+    };
+
+    var setupPositionAdjustPattern = function() {
+
+      var pos = QRUtil.getPatternPosition(_typeNumber);
+
+      for (var i = 0; i < pos.length; i += 1) {
+
+        for (var j = 0; j < pos.length; j += 1) {
+
+          var row = pos[i];
+          var col = pos[j];
+
+          if (_modules[row][col] != null) {
+            continue;
+          }
+
+          for (var r = -2; r <= 2; r += 1) {
+
+            for (var c = -2; c <= 2; c += 1) {
+
+              if (r == -2 || r == 2 || c == -2 || c == 2
+                  || (r == 0 && c == 0) ) {
+                _modules[row + r][col + c] = true;
+              } else {
+                _modules[row + r][col + c] = false;
+              }
+            }
+          }
+        }
+      }
+    };
+
+    var setupTypeNumber = function(test) {
+
+      var bits = QRUtil.getBCHTypeNumber(_typeNumber);
+
+      for (var i = 0; i < 18; i += 1) {
+        var mod = (!test && ( (bits >> i) & 1) == 1);
+        _modules[Math.floor(i / 3)][i % 3 + _moduleCount - 8 - 3] = mod;
+      }
+
+      for (var i = 0; i < 18; i += 1) {
+        var mod = (!test && ( (bits >> i) & 1) == 1);
+        _modules[i % 3 + _moduleCount - 8 - 3][Math.floor(i / 3)] = mod;
+      }
+    };
+
+    var setupTypeInfo = function(test, maskPattern) {
+
+      var data = (_errorCorrectionLevel << 3) | maskPattern;
+      var bits = QRUtil.getBCHTypeInfo(data);
+
+      // vertical
+      for (var i = 0; i < 15; i += 1) {
+
+        var mod = (!test && ( (bits >> i) & 1) == 1);
+
+        if (i < 6) {
+          _modules[i][8] = mod;
+        } else if (i < 8) {
+          _modules[i + 1][8] = mod;
+        } else {
+          _modules[_moduleCount - 15 + i][8] = mod;
+        }
+      }
+
+      // horizontal
+      for (var i = 0; i < 15; i += 1) {
+
+        var mod = (!test && ( (bits >> i) & 1) == 1);
+
+        if (i < 8) {
+          _modules[8][_moduleCount - i - 1] = mod;
+        } else if (i < 9) {
+          _modules[8][15 - i - 1 + 1] = mod;
+        } else {
+          _modules[8][15 - i - 1] = mod;
+        }
+      }
+
+      // fixed module
+      _modules[_moduleCount - 8][8] = (!test);
+    };
+
+    var mapData = function(data, maskPattern) {
+
+      var inc = -1;
+      var row = _moduleCount - 1;
+      var bitIndex = 7;
+      var byteIndex = 0;
+      var maskFunc = QRUtil.getMaskFunction(maskPattern);
+
+      for (var col = _moduleCount - 1; col > 0; col -= 2) {
+
+        if (col == 6) col -= 1;
+
+        while (true) {
+
+          for (var c = 0; c < 2; c += 1) {
+
+            if (_modules[row][col - c] == null) {
+
+              var dark = false;
+
+              if (byteIndex < data.length) {
+                dark = ( ( (data[byteIndex] >>> bitIndex) & 1) == 1);
+              }
+
+              var mask = maskFunc(row, col - c);
+
+              if (mask) {
+                dark = !dark;
+              }
+
+              _modules[row][col - c] = dark;
+              bitIndex -= 1;
+
+              if (bitIndex == -1) {
+                byteIndex += 1;
+                bitIndex = 7;
+              }
+            }
+          }
+
+          row += inc;
+
+          if (row < 0 || _moduleCount <= row) {
+            row -= inc;
+            inc = -inc;
+            break;
+          }
+        }
+      }
+    };
+
+    var createBytes = function(buffer, rsBlocks) {
+
+      var offset = 0;
+
+      var maxDcCount = 0;
+      var maxEcCount = 0;
+
+      var dcdata = new Array(rsBlocks.length);
+      var ecdata = new Array(rsBlocks.length);
+
+      for (var r = 0; r < rsBlocks.length; r += 1) {
+
+        var dcCount = rsBlocks[r].dataCount;
+        var ecCount = rsBlocks[r].totalCount - dcCount;
+
+        maxDcCount = Math.max(maxDcCount, dcCount);
+        maxEcCount = Math.max(maxEcCount, ecCount);
+
+        dcdata[r] = new Array(dcCount);
+
+        for (var i = 0; i < dcdata[r].length; i += 1) {
+          dcdata[r][i] = 0xff & buffer.getBuffer()[i + offset];
+        }
+        offset += dcCount;
+
+        var rsPoly = QRUtil.getErrorCorrectPolynomial(ecCount);
+        var rawPoly = qrPolynomial(dcdata[r], rsPoly.getLength() - 1);
+
+        var modPoly = rawPoly.mod(rsPoly);
+        ecdata[r] = new Array(rsPoly.getLength() - 1);
+        for (var i = 0; i < ecdata[r].length; i += 1) {
+          var modIndex = i + modPoly.getLength() - ecdata[r].length;
+          ecdata[r][i] = (modIndex >= 0)? modPoly.getAt(modIndex) : 0;
+        }
+      }
+
+      var totalCodeCount = 0;
+      for (var i = 0; i < rsBlocks.length; i += 1) {
+        totalCodeCount += rsBlocks[i].totalCount;
+      }
+
+      var data = new Array(totalCodeCount);
+      var index = 0;
+
+      for (var i = 0; i < maxDcCount; i += 1) {
+        for (var r = 0; r < rsBlocks.length; r += 1) {
+          if (i < dcdata[r].length) {
+            data[index] = dcdata[r][i];
+            index += 1;
+          }
+        }
+      }
+
+      for (var i = 0; i < maxEcCount; i += 1) {
+        for (var r = 0; r < rsBlocks.length; r += 1) {
+          if (i < ecdata[r].length) {
+            data[index] = ecdata[r][i];
+            index += 1;
+          }
+        }
+      }
+
+      return data;
+    };
+
+    var createData = function(typeNumber, errorCorrectionLevel, dataList) {
+
+      var rsBlocks = QRRSBlock.getRSBlocks(typeNumber, errorCorrectionLevel);
+
+      var buffer = qrBitBuffer();
+
+      for (var i = 0; i < dataList.length; i += 1) {
+        var data = dataList[i];
+        buffer.put(data.getMode(), 4);
+        buffer.put(data.getLength(), QRUtil.getLengthInBits(data.getMode(), typeNumber) );
+        data.write(buffer);
+      }
+
+      // calc num max data.
+      var totalDataCount = 0;
+      for (var i = 0; i < rsBlocks.length; i += 1) {
+        totalDataCount += rsBlocks[i].dataCount;
+      }
+
+      if (buffer.getLengthInBits() > totalDataCount * 8) {
+        throw 'code length overflow. ('
+          + buffer.getLengthInBits()
+          + '>'
+          + totalDataCount * 8
+          + ')';
+      }
+
+      // end code
+      if (buffer.getLengthInBits() + 4 <= totalDataCount * 8) {
+        buffer.put(0, 4);
+      }
+
+      // padding
+      while (buffer.getLengthInBits() % 8 != 0) {
+        buffer.putBit(false);
+      }
+
+      // padding
+      while (true) {
+
+        if (buffer.getLengthInBits() >= totalDataCount * 8) {
+          break;
+        }
+        buffer.put(PAD0, 8);
+
+        if (buffer.getLengthInBits() >= totalDataCount * 8) {
+          break;
+        }
+        buffer.put(PAD1, 8);
+      }
+
+      return createBytes(buffer, rsBlocks);
+    };
+
+    _this.addData = function(data, mode) {
+
+      mode = mode || 'Byte';
+
+      var newData = null;
+
+      switch(mode) {
+      case 'Numeric' :
+        newData = qrNumber(data);
+        break;
+      case 'Alphanumeric' :
+        newData = qrAlphaNum(data);
+        break;
+      case 'Byte' :
+        newData = qr8BitByte(data);
+        break;
+      case 'Kanji' :
+        newData = qrKanji(data);
+        break;
+      default :
+        throw 'mode:' + mode;
+      }
+
+      _dataList.push(newData);
+      _dataCache = null;
+    };
+
+    _this.isDark = function(row, col) {
+      if (row < 0 || _moduleCount <= row || col < 0 || _moduleCount <= col) {
+        throw row + ',' + col;
+      }
+      return _modules[row][col];
+    };
+
+    _this.getModuleCount = function() {
+      return _moduleCount;
+    };
+
+    _this.make = function() {
+      if (_typeNumber < 1) {
+        var typeNumber = 1;
+
+        for (; typeNumber < 40; typeNumber++) {
+          var rsBlocks = QRRSBlock.getRSBlocks(typeNumber, _errorCorrectionLevel);
+          var buffer = qrBitBuffer();
+
+          for (var i = 0; i < _dataList.length; i++) {
+            var data = _dataList[i];
+            buffer.put(data.getMode(), 4);
+            buffer.put(data.getLength(), QRUtil.getLengthInBits(data.getMode(), typeNumber) );
+            data.write(buffer);
+          }
+
+          var totalDataCount = 0;
+          for (var i = 0; i < rsBlocks.length; i++) {
+            totalDataCount += rsBlocks[i].dataCount;
+          }
+
+          if (buffer.getLengthInBits() <= totalDataCount * 8) {
+            break;
+          }
+        }
+
+        _typeNumber = typeNumber;
+      }
+
+      makeImpl(false, getBestMaskPattern() );
+    };
+
+    _this.createTableTag = function(cellSize, margin) {
+
+      cellSize = cellSize || 2;
+      margin = (typeof margin == 'undefined')? cellSize * 4 : margin;
+
+      var qrHtml = '';
+
+      qrHtml += '<table style="';
+      qrHtml += ' border-width: 0px; border-style: none;';
+      qrHtml += ' border-collapse: collapse;';
+      qrHtml += ' padding: 0px; margin: ' + margin + 'px;';
+      qrHtml += '">';
+      qrHtml += '<tbody>';
+
+      for (var r = 0; r < _this.getModuleCount(); r += 1) {
+
+        qrHtml += '<tr>';
+
+        for (var c = 0; c < _this.getModuleCount(); c += 1) {
+          qrHtml += '<td style="';
+          qrHtml += ' border-width: 0px; border-style: none;';
+          qrHtml += ' border-collapse: collapse;';
+          qrHtml += ' padding: 0px; margin: 0px;';
+          qrHtml += ' width: ' + cellSize + 'px;';
+          qrHtml += ' height: ' + cellSize + 'px;';
+          qrHtml += ' background-color: ';
+          qrHtml += _this.isDark(r, c)? '#000000' : '#ffffff';
+          qrHtml += ';';
+          qrHtml += '"/>';
+        }
+
+        qrHtml += '</tr>';
+      }
+
+      qrHtml += '</tbody>';
+      qrHtml += '</table>';
+
+      return qrHtml;
+    };
+
+    _this.createSvgTag = function(cellSize, margin, alt, title) {
+
+      var opts = {};
+      if (typeof arguments[0] == 'object') {
+        // Called by options.
+        opts = arguments[0];
+        // overwrite cellSize and margin.
+        cellSize = opts.cellSize;
+        margin = opts.margin;
+        alt = opts.alt;
+        title = opts.title;
+      }
+
+      cellSize = cellSize || 2;
+      margin = (typeof margin == 'undefined')? cellSize * 4 : margin;
+
+      // Compose alt property surrogate
+      alt = (typeof alt === 'string') ? {text: alt} : alt || {};
+      alt.text = alt.text || null;
+      alt.id = (alt.text) ? alt.id || 'qrcode-description' : null;
+
+      // Compose title property surrogate
+      title = (typeof title === 'string') ? {text: title} : title || {};
+      title.text = title.text || null;
+      title.id = (title.text) ? title.id || 'qrcode-title' : null;
+
+      var size = _this.getModuleCount() * cellSize + margin * 2;
+      var c, mc, r, mr, qrSvg='', rect;
+
+      rect = 'l' + cellSize + ',0 0,' + cellSize +
+        ' -' + cellSize + ',0 0,-' + cellSize + 'z ';
+
+      qrSvg += '<svg version="1.1" xmlns="http://www.w3.org/2000/svg"';
+      qrSvg += !opts.scalable ? ' width="' + size + 'px" height="' + size + 'px"' : '';
+      qrSvg += ' viewBox="0 0 ' + size + ' ' + size + '" ';
+      qrSvg += ' preserveAspectRatio="xMinYMin meet"';
+      qrSvg += (title.text || alt.text) ? ' role="img" aria-labelledby="' +
+          escapeXml([title.id, alt.id].join(' ').trim() ) + '"' : '';
+      qrSvg += '>';
+      qrSvg += (title.text) ? '<title id="' + escapeXml(title.id) + '">' +
+          escapeXml(title.text) + '</title>' : '';
+      qrSvg += (alt.text) ? '<description id="' + escapeXml(alt.id) + '">' +
+          escapeXml(alt.text) + '</description>' : '';
+      qrSvg += '<rect width="100%" height="100%" fill="white" cx="0" cy="0"/>';
+      qrSvg += '<path d="';
+
+      for (r = 0; r < _this.getModuleCount(); r += 1) {
+        mr = r * cellSize + margin;
+        for (c = 0; c < _this.getModuleCount(); c += 1) {
+          if (_this.isDark(r, c) ) {
+            mc = c*cellSize+margin;
+            qrSvg += 'M' + mc + ',' + mr + rect;
+          }
+        }
+      }
+
+      qrSvg += '" stroke="transparent" fill="black"/>';
+      qrSvg += '</svg>';
+
+      return qrSvg;
+    };
+
+    _this.createDataURL = function(cellSize, margin) {
+
+      cellSize = cellSize || 2;
+      margin = (typeof margin == 'undefined')? cellSize * 4 : margin;
+
+      var size = _this.getModuleCount() * cellSize + margin * 2;
+      var min = margin;
+      var max = size - margin;
+
+      return createDataURL(size, size, function(x, y) {
+        if (min <= x && x < max && min <= y && y < max) {
+          var c = Math.floor( (x - min) / cellSize);
+          var r = Math.floor( (y - min) / cellSize);
+          return _this.isDark(r, c)? 0 : 1;
+        } else {
+          return 1;
+        }
+      } );
+    };
+
+    _this.createImgTag = function(cellSize, margin, alt) {
+
+      cellSize = cellSize || 2;
+      margin = (typeof margin == 'undefined')? cellSize * 4 : margin;
+
+      var size = _this.getModuleCount() * cellSize + margin * 2;
+
+      var img = '';
+      img += '<img';
+      img += '\u0020src="';
+      img += _this.createDataURL(cellSize, margin);
+      img += '"';
+      img += '\u0020width="';
+      img += size;
+      img += '"';
+      img += '\u0020height="';
+      img += size;
+      img += '"';
+      if (alt) {
+        img += '\u0020alt="';
+        img += escapeXml(alt);
+        img += '"';
+      }
+      img += '/>';
+
+      return img;
+    };
+
+    var escapeXml = function(s) {
+      var escaped = '';
+      for (var i = 0; i < s.length; i += 1) {
+        var c = s.charAt(i);
+        switch(c) {
+        case '<': escaped += '&lt;'; break;
+        case '>': escaped += '&gt;'; break;
+        case '&': escaped += '&amp;'; break;
+        case '"': escaped += '&quot;'; break;
+        default : escaped += c; break;
+        }
+      }
+      return escaped;
+    };
+
+    var _createHalfASCII = function(margin) {
+      var cellSize = 1;
+      margin = (typeof margin == 'undefined')? cellSize * 2 : margin;
+
+      var size = _this.getModuleCount() * cellSize + margin * 2;
+      var min = margin;
+      var max = size - margin;
+
+      var y, x, r1, r2, p;
+
+      var blocks = {
+        '██': '█',
+        '█ ': '▀',
+        ' █': '▄',
+        '  ': ' '
+      };
+
+      var blocksLastLineNoMargin = {
+        '██': '▀',
+        '█ ': '▀',
+        ' █': ' ',
+        '  ': ' '
+      };
+
+      var ascii = '';
+      for (y = 0; y < size; y += 2) {
+        r1 = Math.floor((y - min) / cellSize);
+        r2 = Math.floor((y + 1 - min) / cellSize);
+        for (x = 0; x < size; x += 1) {
+          p = '█';
+
+          if (min <= x && x < max && min <= y && y < max && _this.isDark(r1, Math.floor((x - min) / cellSize))) {
+            p = ' ';
+          }
+
+          if (min <= x && x < max && min <= y+1 && y+1 < max && _this.isDark(r2, Math.floor((x - min) / cellSize))) {
+            p += ' ';
+          }
+          else {
+            p += '█';
+          }
+
+          // Output 2 characters per pixel, to create full square. 1 character per pixels gives only half width of square.
+          ascii += (margin < 1 && y+1 >= max) ? blocksLastLineNoMargin[p] : blocks[p];
+        }
+
+        ascii += '\n';
+      }
+
+      if (size % 2 && margin > 0) {
+        return ascii.substring(0, ascii.length - size - 1) + Array(size+1).join('▀');
+      }
+
+      return ascii.substring(0, ascii.length-1);
+    };
+
+    _this.createASCII = function(cellSize, margin) {
+      cellSize = cellSize || 1;
+
+      if (cellSize < 2) {
+        return _createHalfASCII(margin);
+      }
+
+      cellSize -= 1;
+      margin = (typeof margin == 'undefined')? cellSize * 2 : margin;
+
+      var size = _this.getModuleCount() * cellSize + margin * 2;
+      var min = margin;
+      var max = size - margin;
+
+      var y, x, r, p;
+
+      var white = Array(cellSize+1).join('██');
+      var black = Array(cellSize+1).join('  ');
+
+      var ascii = '';
+      var line = '';
+      for (y = 0; y < size; y += 1) {
+        r = Math.floor( (y - min) / cellSize);
+        line = '';
+        for (x = 0; x < size; x += 1) {
+          p = 1;
+
+          if (min <= x && x < max && min <= y && y < max && _this.isDark(r, Math.floor((x - min) / cellSize))) {
+            p = 0;
+          }
+
+          // Output 2 characters per pixel, to create full square. 1 character per pixels gives only half width of square.
+          line += p ? white : black;
+        }
+
+        for (r = 0; r < cellSize; r += 1) {
+          ascii += line + '\n';
+        }
+      }
+
+      return ascii.substring(0, ascii.length-1);
+    };
+
+    _this.renderTo2dContext = function(context, cellSize) {
+      cellSize = cellSize || 2;
+      var length = _this.getModuleCount();
+      for (var row = 0; row < length; row++) {
+        for (var col = 0; col < length; col++) {
+          context.fillStyle = _this.isDark(row, col) ? 'black' : 'white';
+          context.fillRect(row * cellSize, col * cellSize, cellSize, cellSize);
+        }
+      }
+    }
+
+    return _this;
+  };
+
+  //---------------------------------------------------------------------
+  // qrcode.stringToBytes
+  //---------------------------------------------------------------------
+
+  qrcode.stringToBytesFuncs = {
+    'default' : function(s) {
+      var bytes = [];
+      for (var i = 0; i < s.length; i += 1) {
+        var c = s.charCodeAt(i);
+        bytes.push(c & 0xff);
+      }
+      return bytes;
+    }
+  };
+
+  qrcode.stringToBytes = qrcode.stringToBytesFuncs['default'];
+
+  //---------------------------------------------------------------------
+  // qrcode.createStringToBytes
+  //---------------------------------------------------------------------
+
+  /**
+   * @param unicodeData base64 string of byte array.
+   * [16bit Unicode],[16bit Bytes], ...
+   * @param numChars
+   */
+  qrcode.createStringToBytes = function(unicodeData, numChars) {
+
+    // create conversion map.
+
+    var unicodeMap = function() {
+
+      var bin = base64DecodeInputStream(unicodeData);
+      var read = function() {
+        var b = bin.read();
+        if (b == -1) throw 'eof';
+        return b;
+      };
+
+      var count = 0;
+      var unicodeMap = {};
+      while (true) {
+        var b0 = bin.read();
+        if (b0 == -1) break;
+        var b1 = read();
+        var b2 = read();
+        var b3 = read();
+        var k = String.fromCharCode( (b0 << 8) | b1);
+        var v = (b2 << 8) | b3;
+        unicodeMap[k] = v;
+        count += 1;
+      }
+      if (count != numChars) {
+        throw count + ' != ' + numChars;
+      }
+
+      return unicodeMap;
+    }();
+
+    var unknownChar = '?'.charCodeAt(0);
+
+    return function(s) {
+      var bytes = [];
+      for (var i = 0; i < s.length; i += 1) {
+        var c = s.charCodeAt(i);
+        if (c < 128) {
+          bytes.push(c);
+        } else {
+          var b = unicodeMap[s.charAt(i)];
+          if (typeof b == 'number') {
+            if ( (b & 0xff) == b) {
+              // 1byte
+              bytes.push(b);
+            } else {
+              // 2bytes
+              bytes.push(b >>> 8);
+              bytes.push(b & 0xff);
+            }
+          } else {
+            bytes.push(unknownChar);
+          }
+        }
+      }
+      return bytes;
+    };
+  };
+
+  //---------------------------------------------------------------------
+  // QRMode
+  //---------------------------------------------------------------------
+
+  var QRMode = {
+    MODE_NUMBER :    1 << 0,
+    MODE_ALPHA_NUM : 1 << 1,
+    MODE_8BIT_BYTE : 1 << 2,
+    MODE_KANJI :     1 << 3
+  };
+
+  //---------------------------------------------------------------------
+  // QRErrorCorrectionLevel
+  //---------------------------------------------------------------------
+
+  var QRErrorCorrectionLevel = {
+    L : 1,
+    M : 0,
+    Q : 3,
+    H : 2
+  };
+
+  //---------------------------------------------------------------------
+  // QRMaskPattern
+  //---------------------------------------------------------------------
+
+  var QRMaskPattern = {
+    PATTERN000 : 0,
+    PATTERN001 : 1,
+    PATTERN010 : 2,
+    PATTERN011 : 3,
+    PATTERN100 : 4,
+    PATTERN101 : 5,
+    PATTERN110 : 6,
+    PATTERN111 : 7
+  };
+
+  //---------------------------------------------------------------------
+  // QRUtil
+  //---------------------------------------------------------------------
+
+  var QRUtil = function() {
+
+    var PATTERN_POSITION_TABLE = [
+      [],
+      [6, 18],
+      [6, 22],
+      [6, 26],
+      [6, 30],
+      [6, 34],
+      [6, 22, 38],
+      [6, 24, 42],
+      [6, 26, 46],
+      [6, 28, 50],
+      [6, 30, 54],
+      [6, 32, 58],
+      [6, 34, 62],
+      [6, 26, 46, 66],
+      [6, 26, 48, 70],
+      [6, 26, 50, 74],
+      [6, 30, 54, 78],
+      [6, 30, 56, 82],
+      [6, 30, 58, 86],
+      [6, 34, 62, 90],
+      [6, 28, 50, 72, 94],
+      [6, 26, 50, 74, 98],
+      [6, 30, 54, 78, 102],
+      [6, 28, 54, 80, 106],
+      [6, 32, 58, 84, 110],
+      [6, 30, 58, 86, 114],
+      [6, 34, 62, 90, 118],
+      [6, 26, 50, 74, 98, 122],
+      [6, 30, 54, 78, 102, 126],
+      [6, 26, 52, 78, 104, 130],
+      [6, 30, 56, 82, 108, 134],
+      [6, 34, 60, 86, 112, 138],
+      [6, 30, 58, 86, 114, 142],
+      [6, 34, 62, 90, 118, 146],
+      [6, 30, 54, 78, 102, 126, 150],
+      [6, 24, 50, 76, 102, 128, 154],
+      [6, 28, 54, 80, 106, 132, 158],
+      [6, 32, 58, 84, 110, 136, 162],
+      [6, 26, 54, 82, 110, 138, 166],
+      [6, 30, 58, 86, 114, 142, 170]
+    ];
+    var G15 = (1 << 10) | (1 << 8) | (1 << 5) | (1 << 4) | (1 << 2) | (1 << 1) | (1 << 0);
+    var G18 = (1 << 12) | (1 << 11) | (1 << 10) | (1 << 9) | (1 << 8) | (1 << 5) | (1 << 2) | (1 << 0);
+    var G15_MASK = (1 << 14) | (1 << 12) | (1 << 10) | (1 << 4) | (1 << 1);
+
+    var _this = {};
+
+    var getBCHDigit = function(data) {
+      var digit = 0;
+      while (data != 0) {
+        digit += 1;
+        data >>>= 1;
+      }
+      return digit;
+    };
+
+    _this.getBCHTypeInfo = function(data) {
+      var d = data << 10;
+      while (getBCHDigit(d) - getBCHDigit(G15) >= 0) {
+        d ^= (G15 << (getBCHDigit(d) - getBCHDigit(G15) ) );
+      }
+      return ( (data << 10) | d) ^ G15_MASK;
+    };
+
+    _this.getBCHTypeNumber = function(data) {
+      var d = data << 12;
+      while (getBCHDigit(d) - getBCHDigit(G18) >= 0) {
+        d ^= (G18 << (getBCHDigit(d) - getBCHDigit(G18) ) );
+      }
+      return (data << 12) | d;
+    };
+
+    _this.getPatternPosition = function(typeNumber) {
+      return PATTERN_POSITION_TABLE[typeNumber - 1];
+    };
+
+    _this.getMaskFunction = function(maskPattern) {
+
+      switch (maskPattern) {
+
+      case QRMaskPattern.PATTERN000 :
+        return function(i, j) { return (i + j) % 2 == 0; };
+      case QRMaskPattern.PATTERN001 :
+        return function(i, j) { return i % 2 == 0; };
+      case QRMaskPattern.PATTERN010 :
+        return function(i, j) { return j % 3 == 0; };
+      case QRMaskPattern.PATTERN011 :
+        return function(i, j) { return (i + j) % 3 == 0; };
+      case QRMaskPattern.PATTERN100 :
+        return function(i, j) { return (Math.floor(i / 2) + Math.floor(j / 3) ) % 2 == 0; };
+      case QRMaskPattern.PATTERN101 :
+        return function(i, j) { return (i * j) % 2 + (i * j) % 3 == 0; };
+      case QRMaskPattern.PATTERN110 :
+        return function(i, j) { return ( (i * j) % 2 + (i * j) % 3) % 2 == 0; };
+      case QRMaskPattern.PATTERN111 :
+        return function(i, j) { return ( (i * j) % 3 + (i + j) % 2) % 2 == 0; };
+
+      default :
+        throw 'bad maskPattern:' + maskPattern;
+      }
+    };
+
+    _this.getErrorCorrectPolynomial = function(errorCorrectLength) {
+      var a = qrPolynomial([1], 0);
+      for (var i = 0; i < errorCorrectLength; i += 1) {
+        a = a.multiply(qrPolynomial([1, QRMath.gexp(i)], 0) );
+      }
+      return a;
+    };
+
+    _this.getLengthInBits = function(mode, type) {
+
+      if (1 <= type && type < 10) {
+
+        // 1 - 9
+
+        switch(mode) {
+        case QRMode.MODE_NUMBER    : return 10;
+        case QRMode.MODE_ALPHA_NUM : return 9;
+        case QRMode.MODE_8BIT_BYTE : return 8;
+        case QRMode.MODE_KANJI     : return 8;
+        default :
+          throw 'mode:' + mode;
+        }
+
+      } else if (type < 27) {
+
+        // 10 - 26
+
+        switch(mode) {
+        case QRMode.MODE_NUMBER    : return 12;
+        case QRMode.MODE_ALPHA_NUM : return 11;
+        case QRMode.MODE_8BIT_BYTE : return 16;
+        case QRMode.MODE_KANJI     : return 10;
+        default :
+          throw 'mode:' + mode;
+        }
+
+      } else if (type < 41) {
+
+        // 27 - 40
+
+        switch(mode) {
+        case QRMode.MODE_NUMBER    : return 14;
+        case QRMode.MODE_ALPHA_NUM : return 13;
+        case QRMode.MODE_8BIT_BYTE : return 16;
+        case QRMode.MODE_KANJI     : return 12;
+        default :
+          throw 'mode:' + mode;
+        }
+
+      } else {
+        throw 'type:' + type;
+      }
+    };
+
+    _this.getLostPoint = function(qrcode) {
+
+      var moduleCount = qrcode.getModuleCount();
+
+      var lostPoint = 0;
+
+      // LEVEL1
+
+      for (var row = 0; row < moduleCount; row += 1) {
+        for (var col = 0; col < moduleCount; col += 1) {
+
+          var sameCount = 0;
+          var dark = qrcode.isDark(row, col);
+
+          for (var r = -1; r <= 1; r += 1) {
+
+            if (row + r < 0 || moduleCount <= row + r) {
+              continue;
+            }
+
+            for (var c = -1; c <= 1; c += 1) {
+
+              if (col + c < 0 || moduleCount <= col + c) {
+                continue;
+              }
+
+              if (r == 0 && c == 0) {
+                continue;
+              }
+
+              if (dark == qrcode.isDark(row + r, col + c) ) {
+                sameCount += 1;
+              }
+            }
+          }
+
+          if (sameCount > 5) {
+            lostPoint += (3 + sameCount - 5);
+          }
+        }
+      };
+
+      // LEVEL2
+
+      for (var row = 0; row < moduleCount - 1; row += 1) {
+        for (var col = 0; col < moduleCount - 1; col += 1) {
+          var count = 0;
+          if (qrcode.isDark(row, col) ) count += 1;
+          if (qrcode.isDark(row + 1, col) ) count += 1;
+          if (qrcode.isDark(row, col + 1) ) count += 1;
+          if (qrcode.isDark(row + 1, col + 1) ) count += 1;
+          if (count == 0 || count == 4) {
+            lostPoint += 3;
+          }
+        }
+      }
+
+      // LEVEL3
+
+      for (var row = 0; row < moduleCount; row += 1) {
+        for (var col = 0; col < moduleCount - 6; col += 1) {
+          if (qrcode.isDark(row, col)
+              && !qrcode.isDark(row, col + 1)
+              &&  qrcode.isDark(row, col + 2)
+              &&  qrcode.isDark(row, col + 3)
+              &&  qrcode.isDark(row, col + 4)
+              && !qrcode.isDark(row, col + 5)
+              &&  qrcode.isDark(row, col + 6) ) {
+            lostPoint += 40;
+          }
+        }
+      }
+
+      for (var col = 0; col < moduleCount; col += 1) {
+        for (var row = 0; row < moduleCount - 6; row += 1) {
+          if (qrcode.isDark(row, col)
+              && !qrcode.isDark(row + 1, col)
+              &&  qrcode.isDark(row + 2, col)
+              &&  qrcode.isDark(row + 3, col)
+              &&  qrcode.isDark(row + 4, col)
+              && !qrcode.isDark(row + 5, col)
+              &&  qrcode.isDark(row + 6, col) ) {
+            lostPoint += 40;
+          }
+        }
+      }
+
+      // LEVEL4
+
+      var darkCount = 0;
+
+      for (var col = 0; col < moduleCount; col += 1) {
+        for (var row = 0; row < moduleCount; row += 1) {
+          if (qrcode.isDark(row, col) ) {
+            darkCount += 1;
+          }
+        }
+      }
+
+      var ratio = Math.abs(100 * darkCount / moduleCount / moduleCount - 50) / 5;
+      lostPoint += ratio * 10;
+
+      return lostPoint;
+    };
+
+    return _this;
+  }();
+
+  //---------------------------------------------------------------------
+  // QRMath
+  //---------------------------------------------------------------------
+
+  var QRMath = function() {
+
+    var EXP_TABLE = new Array(256);
+    var LOG_TABLE = new Array(256);
+
+    // initialize tables
+    for (var i = 0; i < 8; i += 1) {
+      EXP_TABLE[i] = 1 << i;
+    }
+    for (var i = 8; i < 256; i += 1) {
+      EXP_TABLE[i] = EXP_TABLE[i - 4]
+        ^ EXP_TABLE[i - 5]
+        ^ EXP_TABLE[i - 6]
+        ^ EXP_TABLE[i - 8];
+    }
+    for (var i = 0; i < 255; i += 1) {
+      LOG_TABLE[EXP_TABLE[i] ] = i;
+    }
+
+    var _this = {};
+
+    _this.glog = function(n) {
+
+      if (n < 1) {
+        throw 'glog(' + n + ')';
+      }
+
+      return LOG_TABLE[n];
+    };
+
+    _this.gexp = function(n) {
+
+      while (n < 0) {
+        n += 255;
+      }
+
+      while (n >= 256) {
+        n -= 255;
+      }
+
+      return EXP_TABLE[n];
+    };
+
+    return _this;
+  }();
+
+  //---------------------------------------------------------------------
+  // qrPolynomial
+  //---------------------------------------------------------------------
+
+  function qrPolynomial(num, shift) {
+
+    if (typeof num.length == 'undefined') {
+      throw num.length + '/' + shift;
+    }
+
+    var _num = function() {
+      var offset = 0;
+      while (offset < num.length && num[offset] == 0) {
+        offset += 1;
+      }
+      var _num = new Array(num.length - offset + shift);
+      for (var i = 0; i < num.length - offset; i += 1) {
+        _num[i] = num[i + offset];
+      }
+      return _num;
+    }();
+
+    var _this = {};
+
+    _this.getAt = function(index) {
+      return _num[index];
+    };
+
+    _this.getLength = function() {
+      return _num.length;
+    };
+
+    _this.multiply = function(e) {
+
+      var num = new Array(_this.getLength() + e.getLength() - 1);
+
+      for (var i = 0; i < _this.getLength(); i += 1) {
+        for (var j = 0; j < e.getLength(); j += 1) {
+          num[i + j] ^= QRMath.gexp(QRMath.glog(_this.getAt(i) ) + QRMath.glog(e.getAt(j) ) );
+        }
+      }
+
+      return qrPolynomial(num, 0);
+    };
+
+    _this.mod = function(e) {
+
+      if (_this.getLength() - e.getLength() < 0) {
+        return _this;
+      }
+
+      var ratio = QRMath.glog(_this.getAt(0) ) - QRMath.glog(e.getAt(0) );
+
+      var num = new Array(_this.getLength() );
+      for (var i = 0; i < _this.getLength(); i += 1) {
+        num[i] = _this.getAt(i);
+      }
+
+      for (var i = 0; i < e.getLength(); i += 1) {
+        num[i] ^= QRMath.gexp(QRMath.glog(e.getAt(i) ) + ratio);
+      }
+
+      // recursive call
+      return qrPolynomial(num, 0).mod(e);
+    };
+
+    return _this;
+  };
+
+  //---------------------------------------------------------------------
+  // QRRSBlock
+  //---------------------------------------------------------------------
+
+  var QRRSBlock = function() {
+
+    var RS_BLOCK_TABLE = [
+
+      // L
+      // M
+      // Q
+      // H
+
+      // 1
+      [1, 26, 19],
+      [1, 26, 16],
+      [1, 26, 13],
+      [1, 26, 9],
+
+      // 2
+      [1, 44, 34],
+      [1, 44, 28],
+      [1, 44, 22],
+      [1, 44, 16],
+
+      // 3
+      [1, 70, 55],
+      [1, 70, 44],
+      [2, 35, 17],
+      [2, 35, 13],
+
+      // 4
+      [1, 100, 80],
+      [2, 50, 32],
+      [2, 50, 24],
+      [4, 25, 9],
+
+      // 5
+      [1, 134, 108],
+      [2, 67, 43],
+      [2, 33, 15, 2, 34, 16],
+      [2, 33, 11, 2, 34, 12],
+
+      // 6
+      [2, 86, 68],
+      [4, 43, 27],
+      [4, 43, 19],
+      [4, 43, 15],
+
+      // 7
+      [2, 98, 78],
+      [4, 49, 31],
+      [2, 32, 14, 4, 33, 15],
+      [4, 39, 13, 1, 40, 14],
+
+      // 8
+      [2, 121, 97],
+      [2, 60, 38, 2, 61, 39],
+      [4, 40, 18, 2, 41, 19],
+      [4, 40, 14, 2, 41, 15],
+
+      // 9
+      [2, 146, 116],
+      [3, 58, 36, 2, 59, 37],
+      [4, 36, 16, 4, 37, 17],
+      [4, 36, 12, 4, 37, 13],
+
+      // 10
+      [2, 86, 68, 2, 87, 69],
+      [4, 69, 43, 1, 70, 44],
+      [6, 43, 19, 2, 44, 20],
+      [6, 43, 15, 2, 44, 16],
+
+      // 11
+      [4, 101, 81],
+      [1, 80, 50, 4, 81, 51],
+      [4, 50, 22, 4, 51, 23],
+      [3, 36, 12, 8, 37, 13],
+
+      // 12
+      [2, 116, 92, 2, 117, 93],
+      [6, 58, 36, 2, 59, 37],
+      [4, 46, 20, 6, 47, 21],
+      [7, 42, 14, 4, 43, 15],
+
+      // 13
+      [4, 133, 107],
+      [8, 59, 37, 1, 60, 38],
+      [8, 44, 20, 4, 45, 21],
+      [12, 33, 11, 4, 34, 12],
+
+      // 14
+      [3, 145, 115, 1, 146, 116],
+      [4, 64, 40, 5, 65, 41],
+      [11, 36, 16, 5, 37, 17],
+      [11, 36, 12, 5, 37, 13],
+
+      // 15
+      [5, 109, 87, 1, 110, 88],
+      [5, 65, 41, 5, 66, 42],
+      [5, 54, 24, 7, 55, 25],
+      [11, 36, 12, 7, 37, 13],
+
+      // 16
+      [5, 122, 98, 1, 123, 99],
+      [7, 73, 45, 3, 74, 46],
+      [15, 43, 19, 2, 44, 20],
+      [3, 45, 15, 13, 46, 16],
+
+      // 17
+      [1, 135, 107, 5, 136, 108],
+      [10, 74, 46, 1, 75, 47],
+      [1, 50, 22, 15, 51, 23],
+      [2, 42, 14, 17, 43, 15],
+
+      // 18
+      [5, 150, 120, 1, 151, 121],
+      [9, 69, 43, 4, 70, 44],
+      [17, 50, 22, 1, 51, 23],
+      [2, 42, 14, 19, 43, 15],
+
+      // 19
+      [3, 141, 113, 4, 142, 114],
+      [3, 70, 44, 11, 71, 45],
+      [17, 47, 21, 4, 48, 22],
+      [9, 39, 13, 16, 40, 14],
+
+      // 20
+      [3, 135, 107, 5, 136, 108],
+      [3, 67, 41, 13, 68, 42],
+      [15, 54, 24, 5, 55, 25],
+      [15, 43, 15, 10, 44, 16],
+
+      // 21
+      [4, 144, 116, 4, 145, 117],
+      [17, 68, 42],
+      [17, 50, 22, 6, 51, 23],
+      [19, 46, 16, 6, 47, 17],
+
+      // 22
+      [2, 139, 111, 7, 140, 112],
+      [17, 74, 46],
+      [7, 54, 24, 16, 55, 25],
+      [34, 37, 13],
+
+      // 23
+      [4, 151, 121, 5, 152, 122],
+      [4, 75, 47, 14, 76, 48],
+      [11, 54, 24, 14, 55, 25],
+      [16, 45, 15, 14, 46, 16],
+
+      // 24
+      [6, 147, 117, 4, 148, 118],
+      [6, 73, 45, 14, 74, 46],
+      [11, 54, 24, 16, 55, 25],
+      [30, 46, 16, 2, 47, 17],
+
+      // 25
+      [8, 132, 106, 4, 133, 107],
+      [8, 75, 47, 13, 76, 48],
+      [7, 54, 24, 22, 55, 25],
+      [22, 45, 15, 13, 46, 16],
+
+      // 26
+      [10, 142, 114, 2, 143, 115],
+      [19, 74, 46, 4, 75, 47],
+      [28, 50, 22, 6, 51, 23],
+      [33, 46, 16, 4, 47, 17],
+
+      // 27
+      [8, 152, 122, 4, 153, 123],
+      [22, 73, 45, 3, 74, 46],
+      [8, 53, 23, 26, 54, 24],
+      [12, 45, 15, 28, 46, 16],
+
+      // 28
+      [3, 147, 117, 10, 148, 118],
+      [3, 73, 45, 23, 74, 46],
+      [4, 54, 24, 31, 55, 25],
+      [11, 45, 15, 31, 46, 16],
+
+      // 29
+      [7, 146, 116, 7, 147, 117],
+      [21, 73, 45, 7, 74, 46],
+      [1, 53, 23, 37, 54, 24],
+      [19, 45, 15, 26, 46, 16],
+
+      // 30
+      [5, 145, 115, 10, 146, 116],
+      [19, 75, 47, 10, 76, 48],
+      [15, 54, 24, 25, 55, 25],
+      [23, 45, 15, 25, 46, 16],
+
+      // 31
+      [13, 145, 115, 3, 146, 116],
+      [2, 74, 46, 29, 75, 47],
+      [42, 54, 24, 1, 55, 25],
+      [23, 45, 15, 28, 46, 16],
+
+      // 32
+      [17, 145, 115],
+      [10, 74, 46, 23, 75, 47],
+      [10, 54, 24, 35, 55, 25],
+      [19, 45, 15, 35, 46, 16],
+
+      // 33
+      [17, 145, 115, 1, 146, 116],
+      [14, 74, 46, 21, 75, 47],
+      [29, 54, 24, 19, 55, 25],
+      [11, 45, 15, 46, 46, 16],
+
+      // 34
+      [13, 145, 115, 6, 146, 116],
+      [14, 74, 46, 23, 75, 47],
+      [44, 54, 24, 7, 55, 25],
+      [59, 46, 16, 1, 47, 17],
+
+      // 35
+      [12, 151, 121, 7, 152, 122],
+      [12, 75, 47, 26, 76, 48],
+      [39, 54, 24, 14, 55, 25],
+      [22, 45, 15, 41, 46, 16],
+
+      // 36
+      [6, 151, 121, 14, 152, 122],
+      [6, 75, 47, 34, 76, 48],
+      [46, 54, 24, 10, 55, 25],
+      [2, 45, 15, 64, 46, 16],
+
+      // 37
+      [17, 152, 122, 4, 153, 123],
+      [29, 74, 46, 14, 75, 47],
+      [49, 54, 24, 10, 55, 25],
+      [24, 45, 15, 46, 46, 16],
+
+      // 38
+      [4, 152, 122, 18, 153, 123],
+      [13, 74, 46, 32, 75, 47],
+      [48, 54, 24, 14, 55, 25],
+      [42, 45, 15, 32, 46, 16],
+
+      // 39
+      [20, 147, 117, 4, 148, 118],
+      [40, 75, 47, 7, 76, 48],
+      [43, 54, 24, 22, 55, 25],
+      [10, 45, 15, 67, 46, 16],
+
+      // 40
+      [19, 148, 118, 6, 149, 119],
+      [18, 75, 47, 31, 76, 48],
+      [34, 54, 24, 34, 55, 25],
+      [20, 45, 15, 61, 46, 16]
+    ];
+
+    var qrRSBlock = function(totalCount, dataCount) {
+      var _this = {};
+      _this.totalCount = totalCount;
+      _this.dataCount = dataCount;
+      return _this;
+    };
+
+    var _this = {};
+
+    var getRsBlockTable = function(typeNumber, errorCorrectionLevel) {
+
+      switch(errorCorrectionLevel) {
+      case QRErrorCorrectionLevel.L :
+        return RS_BLOCK_TABLE[(typeNumber - 1) * 4 + 0];
+      case QRErrorCorrectionLevel.M :
+        return RS_BLOCK_TABLE[(typeNumber - 1) * 4 + 1];
+      case QRErrorCorrectionLevel.Q :
+        return RS_BLOCK_TABLE[(typeNumber - 1) * 4 + 2];
+      case QRErrorCorrectionLevel.H :
+        return RS_BLOCK_TABLE[(typeNumber - 1) * 4 + 3];
+      default :
+        return undefined;
+      }
+    };
+
+    _this.getRSBlocks = function(typeNumber, errorCorrectionLevel) {
+
+      var rsBlock = getRsBlockTable(typeNumber, errorCorrectionLevel);
+
+      if (typeof rsBlock == 'undefined') {
+        throw 'bad rs block @ typeNumber:' + typeNumber +
+            '/errorCorrectionLevel:' + errorCorrectionLevel;
+      }
+
+      var length = rsBlock.length / 3;
+
+      var list = [];
+
+      for (var i = 0; i < length; i += 1) {
+
+        var count = rsBlock[i * 3 + 0];
+        var totalCount = rsBlock[i * 3 + 1];
+        var dataCount = rsBlock[i * 3 + 2];
+
+        for (var j = 0; j < count; j += 1) {
+          list.push(qrRSBlock(totalCount, dataCount) );
+        }
+      }
+
+      return list;
+    };
+
+    return _this;
+  }();
+
+  //---------------------------------------------------------------------
+  // qrBitBuffer
+  //---------------------------------------------------------------------
+
+  var qrBitBuffer = function() {
+
+    var _buffer = [];
+    var _length = 0;
+
+    var _this = {};
+
+    _this.getBuffer = function() {
+      return _buffer;
+    };
+
+    _this.getAt = function(index) {
+      var bufIndex = Math.floor(index / 8);
+      return ( (_buffer[bufIndex] >>> (7 - index % 8) ) & 1) == 1;
+    };
+
+    _this.put = function(num, length) {
+      for (var i = 0; i < length; i += 1) {
+        _this.putBit( ( (num >>> (length - i - 1) ) & 1) == 1);
+      }
+    };
+
+    _this.getLengthInBits = function() {
+      return _length;
+    };
+
+    _this.putBit = function(bit) {
+
+      var bufIndex = Math.floor(_length / 8);
+      if (_buffer.length <= bufIndex) {
+        _buffer.push(0);
+      }
+
+      if (bit) {
+        _buffer[bufIndex] |= (0x80 >>> (_length % 8) );
+      }
+
+      _length += 1;
+    };
+
+    return _this;
+  };
+
+  //---------------------------------------------------------------------
+  // qrNumber
+  //---------------------------------------------------------------------
+
+  var qrNumber = function(data) {
+
+    var _mode = QRMode.MODE_NUMBER;
+    var _data = data;
+
+    var _this = {};
+
+    _this.getMode = function() {
+      return _mode;
+    };
+
+    _this.getLength = function(buffer) {
+      return _data.length;
+    };
+
+    _this.write = function(buffer) {
+
+      var data = _data;
+
+      var i = 0;
+
+      while (i + 2 < data.length) {
+        buffer.put(strToNum(data.substring(i, i + 3) ), 10);
+        i += 3;
+      }
+
+      if (i < data.length) {
+        if (data.length - i == 1) {
+          buffer.put(strToNum(data.substring(i, i + 1) ), 4);
+        } else if (data.length - i == 2) {
+          buffer.put(strToNum(data.substring(i, i + 2) ), 7);
+        }
+      }
+    };
+
+    var strToNum = function(s) {
+      var num = 0;
+      for (var i = 0; i < s.length; i += 1) {
+        num = num * 10 + chatToNum(s.charAt(i) );
+      }
+      return num;
+    };
+
+    var chatToNum = function(c) {
+      if ('0' <= c && c <= '9') {
+        return c.charCodeAt(0) - '0'.charCodeAt(0);
+      }
+      throw 'illegal char :' + c;
+    };
+
+    return _this;
+  };
+
+  //---------------------------------------------------------------------
+  // qrAlphaNum
+  //---------------------------------------------------------------------
+
+  var qrAlphaNum = function(data) {
+
+    var _mode = QRMode.MODE_ALPHA_NUM;
+    var _data = data;
+
+    var _this = {};
+
+    _this.getMode = function() {
+      return _mode;
+    };
+
+    _this.getLength = function(buffer) {
+      return _data.length;
+    };
+
+    _this.write = function(buffer) {
+
+      var s = _data;
+
+      var i = 0;
+
+      while (i + 1 < s.length) {
+        buffer.put(
+          getCode(s.charAt(i) ) * 45 +
+          getCode(s.charAt(i + 1) ), 11);
+        i += 2;
+      }
+
+      if (i < s.length) {
+        buffer.put(getCode(s.charAt(i) ), 6);
+      }
+    };
+
+    var getCode = function(c) {
+
+      if ('0' <= c && c <= '9') {
+        return c.charCodeAt(0) - '0'.charCodeAt(0);
+      } else if ('A' <= c && c <= 'Z') {
+        return c.charCodeAt(0) - 'A'.charCodeAt(0) + 10;
+      } else {
+        switch (c) {
+        case ' ' : return 36;
+        case '$' : return 37;
+        case '%' : return 38;
+        case '*' : return 39;
+        case '+' : return 40;
+        case '-' : return 41;
+        case '.' : return 42;
+        case '/' : return 43;
+        case ':' : return 44;
+        default :
+          throw 'illegal char :' + c;
+        }
+      }
+    };
+
+    return _this;
+  };
+
+  //---------------------------------------------------------------------
+  // qr8BitByte
+  //---------------------------------------------------------------------
+
+  var qr8BitByte = function(data) {
+
+    var _mode = QRMode.MODE_8BIT_BYTE;
+    var _data = data;
+    var _bytes = qrcode.stringToBytes(data);
+
+    var _this = {};
+
+    _this.getMode = function() {
+      return _mode;
+    };
+
+    _this.getLength = function(buffer) {
+      return _bytes.length;
+    };
+
+    _this.write = function(buffer) {
+      for (var i = 0; i < _bytes.length; i += 1) {
+        buffer.put(_bytes[i], 8);
+      }
+    };
+
+    return _this;
+  };
+
+  //---------------------------------------------------------------------
+  // qrKanji
+  //---------------------------------------------------------------------
+
+  var qrKanji = function(data) {
+
+    var _mode = QRMode.MODE_KANJI;
+    var _data = data;
+
+    var stringToBytes = qrcode.stringToBytesFuncs['SJIS'];
+    if (!stringToBytes) {
+      throw 'sjis not supported.';
+    }
+    !function(c, code) {
+      // self test for sjis support.
+      var test = stringToBytes(c);
+      if (test.length != 2 || ( (test[0] << 8) | test[1]) != code) {
+        throw 'sjis not supported.';
+      }
+    }('\u53cb', 0x9746);
+
+    var _bytes = stringToBytes(data);
+
+    var _this = {};
+
+    _this.getMode = function() {
+      return _mode;
+    };
+
+    _this.getLength = function(buffer) {
+      return ~~(_bytes.length / 2);
+    };
+
+    _this.write = function(buffer) {
+
+      var data = _bytes;
+
+      var i = 0;
+
+      while (i + 1 < data.length) {
+
+        var c = ( (0xff & data[i]) << 8) | (0xff & data[i + 1]);
+
+        if (0x8140 <= c && c <= 0x9FFC) {
+          c -= 0x8140;
+        } else if (0xE040 <= c && c <= 0xEBBF) {
+          c -= 0xC140;
+        } else {
+          throw 'illegal char at ' + (i + 1) + '/' + c;
+        }
+
+        c = ( (c >>> 8) & 0xff) * 0xC0 + (c & 0xff);
+
+        buffer.put(c, 13);
+
+        i += 2;
+      }
+
+      if (i < data.length) {
+        throw 'illegal char at ' + (i + 1);
+      }
+    };
+
+    return _this;
+  };
+
+  //=====================================================================
+  // GIF Support etc.
+  //
+
+  //---------------------------------------------------------------------
+  // byteArrayOutputStream
+  //---------------------------------------------------------------------
+
+  var byteArrayOutputStream = function() {
+
+    var _bytes = [];
+
+    var _this = {};
+
+    _this.writeByte = function(b) {
+      _bytes.push(b & 0xff);
+    };
+
+    _this.writeShort = function(i) {
+      _this.writeByte(i);
+      _this.writeByte(i >>> 8);
+    };
+
+    _this.writeBytes = function(b, off, len) {
+      off = off || 0;
+      len = len || b.length;
+      for (var i = 0; i < len; i += 1) {
+        _this.writeByte(b[i + off]);
+      }
+    };
+
+    _this.writeString = function(s) {
+      for (var i = 0; i < s.length; i += 1) {
+        _this.writeByte(s.charCodeAt(i) );
+      }
+    };
+
+    _this.toByteArray = function() {
+      return _bytes;
+    };
+
+    _this.toString = function() {
+      var s = '';
+      s += '[';
+      for (var i = 0; i < _bytes.length; i += 1) {
+        if (i > 0) {
+          s += ',';
+        }
+        s += _bytes[i];
+      }
+      s += ']';
+      return s;
+    };
+
+    return _this;
+  };
+
+  //---------------------------------------------------------------------
+  // base64EncodeOutputStream
+  //---------------------------------------------------------------------
+
+  var base64EncodeOutputStream = function() {
+
+    var _buffer = 0;
+    var _buflen = 0;
+    var _length = 0;
+    var _base64 = '';
+
+    var _this = {};
+
+    var writeEncoded = function(b) {
+      _base64 += String.fromCharCode(encode(b & 0x3f) );
+    };
+
+    var encode = function(n) {
+      if (n < 0) {
+        // error.
+      } else if (n < 26) {
+        return 0x41 + n;
+      } else if (n < 52) {
+        return 0x61 + (n - 26);
+      } else if (n < 62) {
+        return 0x30 + (n - 52);
+      } else if (n == 62) {
+        return 0x2b;
+      } else if (n == 63) {
+        return 0x2f;
+      }
+      throw 'n:' + n;
+    };
+
+    _this.writeByte = function(n) {
+
+      _buffer = (_buffer << 8) | (n & 0xff);
+      _buflen += 8;
+      _length += 1;
+
+      while (_buflen >= 6) {
+        writeEncoded(_buffer >>> (_buflen - 6) );
+        _buflen -= 6;
+      }
+    };
+
+    _this.flush = function() {
+
+      if (_buflen > 0) {
+        writeEncoded(_buffer << (6 - _buflen) );
+        _buffer = 0;
+        _buflen = 0;
+      }
+
+      if (_length % 3 != 0) {
+        // padding
+        var padlen = 3 - _length % 3;
+        for (var i = 0; i < padlen; i += 1) {
+          _base64 += '=';
+        }
+      }
+    };
+
+    _this.toString = function() {
+      return _base64;
+    };
+
+    return _this;
+  };
+
+  //---------------------------------------------------------------------
+  // base64DecodeInputStream
+  //---------------------------------------------------------------------
+
+  var base64DecodeInputStream = function(str) {
+
+    var _str = str;
+    var _pos = 0;
+    var _buffer = 0;
+    var _buflen = 0;
+
+    var _this = {};
+
+    _this.read = function() {
+
+      while (_buflen < 8) {
+
+        if (_pos >= _str.length) {
+          if (_buflen == 0) {
+            return -1;
+          }
+          throw 'unexpected end of file./' + _buflen;
+        }
+
+        var c = _str.charAt(_pos);
+        _pos += 1;
+
+        if (c == '=') {
+          _buflen = 0;
+          return -1;
+        } else if (c.match(/^\s$/) ) {
+          // ignore if whitespace.
+          continue;
+        }
+
+        _buffer = (_buffer << 6) | decode(c.charCodeAt(0) );
+        _buflen += 6;
+      }
+
+      var n = (_buffer >>> (_buflen - 8) ) & 0xff;
+      _buflen -= 8;
+      return n;
+    };
+
+    var decode = function(c) {
+      if (0x41 <= c && c <= 0x5a) {
+        return c - 0x41;
+      } else if (0x61 <= c && c <= 0x7a) {
+        return c - 0x61 + 26;
+      } else if (0x30 <= c && c <= 0x39) {
+        return c - 0x30 + 52;
+      } else if (c == 0x2b) {
+        return 62;
+      } else if (c == 0x2f) {
+        return 63;
+      } else {
+        throw 'c:' + c;
+      }
+    };
+
+    return _this;
+  };
+
+  //---------------------------------------------------------------------
+  // gifImage (B/W)
+  //---------------------------------------------------------------------
+
+  var gifImage = function(width, height) {
+
+    var _width = width;
+    var _height = height;
+    var _data = new Array(width * height);
+
+    var _this = {};
+
+    _this.setPixel = function(x, y, pixel) {
+      _data[y * _width + x] = pixel;
+    };
+
+    _this.write = function(out) {
+
+      //---------------------------------
+      // GIF Signature
+
+      out.writeString('GIF87a');
+
+      //---------------------------------
+      // Screen Descriptor
+
+      out.writeShort(_width);
+      out.writeShort(_height);
+
+      out.writeByte(0x80); // 2bit
+      out.writeByte(0);
+      out.writeByte(0);
+
+      //---------------------------------
+      // Global Color Map
+
+      // black
+      out.writeByte(0x00);
+      out.writeByte(0x00);
+      out.writeByte(0x00);
+
+      // white
+      out.writeByte(0xff);
+      out.writeByte(0xff);
+      out.writeByte(0xff);
+
+      //---------------------------------
+      // Image Descriptor
+
+      out.writeString(',');
+      out.writeShort(0);
+      out.writeShort(0);
+      out.writeShort(_width);
+      out.writeShort(_height);
+      out.writeByte(0);
+
+      //---------------------------------
+      // Local Color Map
+
+      //---------------------------------
+      // Raster Data
+
+      var lzwMinCodeSize = 2;
+      var raster = getLZWRaster(lzwMinCodeSize);
+
+      out.writeByte(lzwMinCodeSize);
+
+      var offset = 0;
+
+      while (raster.length - offset > 255) {
+        out.writeByte(255);
+        out.writeBytes(raster, offset, 255);
+        offset += 255;
+      }
+
+      out.writeByte(raster.length - offset);
+      out.writeBytes(raster, offset, raster.length - offset);
+      out.writeByte(0x00);
+
+      //---------------------------------
+      // GIF Terminator
+      out.writeString(';');
+    };
+
+    var bitOutputStream = function(out) {
+
+      var _out = out;
+      var _bitLength = 0;
+      var _bitBuffer = 0;
+
+      var _this = {};
+
+      _this.write = function(data, length) {
+
+        if ( (data >>> length) != 0) {
+          throw 'length over';
+        }
+
+        while (_bitLength + length >= 8) {
+          _out.writeByte(0xff & ( (data << _bitLength) | _bitBuffer) );
+          length -= (8 - _bitLength);
+          data >>>= (8 - _bitLength);
+          _bitBuffer = 0;
+          _bitLength = 0;
+        }
+
+        _bitBuffer = (data << _bitLength) | _bitBuffer;
+        _bitLength = _bitLength + length;
+      };
+
+      _this.flush = function() {
+        if (_bitLength > 0) {
+          _out.writeByte(_bitBuffer);
+        }
+      };
+
+      return _this;
+    };
+
+    var getLZWRaster = function(lzwMinCodeSize) {
+
+      var clearCode = 1 << lzwMinCodeSize;
+      var endCode = (1 << lzwMinCodeSize) + 1;
+      var bitLength = lzwMinCodeSize + 1;
+
+      // Setup LZWTable
+      var table = lzwTable();
+
+      for (var i = 0; i < clearCode; i += 1) {
+        table.add(String.fromCharCode(i) );
+      }
+      table.add(String.fromCharCode(clearCode) );
+      table.add(String.fromCharCode(endCode) );
+
+      var byteOut = byteArrayOutputStream();
+      var bitOut = bitOutputStream(byteOut);
+
+      // clear code
+      bitOut.write(clearCode, bitLength);
+
+      var dataIndex = 0;
+
+      var s = String.fromCharCode(_data[dataIndex]);
+      dataIndex += 1;
+
+      while (dataIndex < _data.length) {
+
+        var c = String.fromCharCode(_data[dataIndex]);
+        dataIndex += 1;
+
+        if (table.contains(s + c) ) {
+
+          s = s + c;
+
+        } else {
+
+          bitOut.write(table.indexOf(s), bitLength);
+
+          if (table.size() < 0xfff) {
+
+            if (table.size() == (1 << bitLength) ) {
+              bitLength += 1;
+            }
+
+            table.add(s + c);
+          }
+
+          s = c;
+        }
+      }
+
+      bitOut.write(table.indexOf(s), bitLength);
+
+      // end code
+      bitOut.write(endCode, bitLength);
+
+      bitOut.flush();
+
+      return byteOut.toByteArray();
+    };
+
+    var lzwTable = function() {
+
+      var _map = {};
+      var _size = 0;
+
+      var _this = {};
+
+      _this.add = function(key) {
+        if (_this.contains(key) ) {
+          throw 'dup key:' + key;
+        }
+        _map[key] = _size;
+        _size += 1;
+      };
+
+      _this.size = function() {
+        return _size;
+      };
+
+      _this.indexOf = function(key) {
+        return _map[key];
+      };
+
+      _this.contains = function(key) {
+        return typeof _map[key] != 'undefined';
+      };
+
+      return _this;
+    };
+
+    return _this;
+  };
+
+  var createDataURL = function(width, height, getPixel) {
+    var gif = gifImage(width, height);
+    for (var y = 0; y < height; y += 1) {
+      for (var x = 0; x < width; x += 1) {
+        gif.setPixel(x, y, getPixel(x, y) );
+      }
+    }
+
+    var b = byteArrayOutputStream();
+    gif.write(b);
+
+    var base64 = base64EncodeOutputStream();
+    var bytes = b.toByteArray();
+    for (var i = 0; i < bytes.length; i += 1) {
+      base64.writeByte(bytes[i]);
+    }
+    base64.flush();
+
+    return 'data:image/gif;base64,' + base64;
+  };
+
+  //---------------------------------------------------------------------
+  // returns qrcode function.
+
+  return qrcode;
+}();
+
+// multibyte support
+!function() {
+
+  qrcode.stringToBytesFuncs['UTF-8'] = function(s) {
+    // http://stackoverflow.com/questions/18729405/how-to-convert-utf8-string-to-byte-array
+    function toUTF8Array(str) {
+      var utf8 = [];
+      for (var i=0; i < str.length; i++) {
+        var charcode = str.charCodeAt(i);
+        if (charcode < 0x80) utf8.push(charcode);
+        else if (charcode < 0x800) {
+          utf8.push(0xc0 | (charcode >> 6),
+              0x80 | (charcode & 0x3f));
+        }
+        else if (charcode < 0xd800 || charcode >= 0xe000) {
+          utf8.push(0xe0 | (charcode >> 12),
+              0x80 | ((charcode>>6) & 0x3f),
+              0x80 | (charcode & 0x3f));
+        }
+        // surrogate pair
+        else {
+          i++;
+          // UTF-16 encodes 0x10000-0x10FFFF by
+          // subtracting 0x10000 and splitting the
+          // 20 bits of 0x0-0xFFFFF into two halves
+          charcode = 0x10000 + (((charcode & 0x3ff)<<10)
+            | (str.charCodeAt(i) & 0x3ff));
+          utf8.push(0xf0 | (charcode >>18),
+              0x80 | ((charcode>>12) & 0x3f),
+              0x80 | ((charcode>>6) & 0x3f),
+              0x80 | (charcode & 0x3f));
+        }
+      }
+      return utf8;
+    }
+    return toUTF8Array(s);
+  };
+
+}();
+
+(function (factory) {
+  if (typeof define === 'function' && define.amd) {
+      define([], factory);
+  } else if (typeof exports === 'object') {
+      module.exports = factory();
+  }
+}(function () {
+    return qrcode;
+}));
+
+</script>
+<script>
+let token = localStorage.getItem('admin_token') || '';
+document.getElementById('token-input').value = token;
+updateAuthState();
+
+function updateAuthState(){
+  // 向导打开期间显示"向导模式"：install_token 已内嵌安装命令，不依赖本机存的账本 token。
+  const label = token ? 'token 已保存' : (bridgeWizardOpen() ? '向导模式（install_token 内嵌命令）' : '未配置 token');
+  document.getElementById('auth-state').textContent = label;
+}
+function saveToken(){ token = document.getElementById('token-input').value.trim(); localStorage.setItem('admin_token', token); updateAuthState(); toast(token ? 'token 已保存（仅存本机 localStorage）' : 'token 已清空'); loadCaps(); refresh(); }
+function toast(msg, err){ const t = document.getElementById('toast'); t.textContent = msg; t.style.borderColor = err ? 'var(--red)' : 'var(--accent)'; t.style.display = 'block'; clearTimeout(t._timer); t._timer = setTimeout(()=>t.style.display='none', 5000); }
+function mask(s){ return s ? String(s).slice(0,4) + '…' + String(s).slice(-4) : '—'; }
+
+async function api(path, opts){
+  // opts.headers 含 Content-Type 时也必须保留鉴权头，不能整对象覆盖。
+  const headers = Object.assign({}, token ? {'Authorization': 'Bearer ' + token} : {}, (opts && opts.headers) || {});
+  const res = await fetch(path, Object.assign({}, opts || {}, {headers}));
+  if (res.status === 401) { toast('401：请在右上角填入账本 token（dispatcher.token 或 capability token）', true); throw new Error('401'); }
+  const data = await res.json().catch(()=>({}));
+  if (!res.ok) { const err = new Error(res.status); err.detail = data.detail || {}; toast((data.detail && JSON.stringify(data.detail)) || (res.status + ' ' + res.statusText), true); throw err; }
+  return data;
+}
+
+// REALM-DISC s2：capability 驱动显隐。身份真源 = GET /whoami（服务端验证
+// 后的 principal/capabilities/token_kind），绝不采信客户端自报。
+// 规则（服务端 require_caps 仍是最终裁决，此处只是入口显隐）：
+// - token_kind=dispatcher（长期过渡凭证）→ 全量入口可见（向后兼容）；
+// - capability token → 仅回显账本签发的 capability 对应入口：
+//   admin.grants → 授权管理；admin.ops → 验收器/桥管理（放量开关、安装向导）；
+// - 401/获取失败（未认证/过期）→ 全部还原可见，由服务端 401/403 兜底提示。
+let capsState = {loaded: false, isDispatcher: false, caps: []};
+function capsSatisfies(cap){
+  if (capsState.isDispatcher) return true;
+  return (capsState.caps || []).indexOf(cap) !== -1;
+}
+function applyCapsToNav(){
+  document.querySelectorAll('nav button[data-cap]').forEach(btn=>{
+    const need = btn.dataset.cap.split(' ').filter(Boolean);
+    const ok = need.some(capsSatisfies);
+    btn.classList.toggle('hidden', !ok);
+    btn.disabled = !ok;
+  });
+  const active = document.querySelector('nav button.active');
+  if (active && active.classList.contains('hidden')) {
+    const fallback = document.querySelector('nav button[data-view="overview"]');
+    if (fallback) fallback.click();
+  }
+  const banner = document.getElementById('cap-locked-banner');
+  if (capsState.loaded && !capsState.isDispatcher) {
+    const missing = Array.prototype.filter.call(
+      document.querySelectorAll('nav button[data-cap]'),
+      b => b.classList.contains('hidden')).map(b => b.dataset.cap);
+    if (missing.length) {
+      banner.textContent = '当前 token 缺少 ' + missing.join('、') +
+        ' capability，对应管理入口已隐藏；换用含相应 capability 的 token 或 dispatcher 凭证后自动恢复。';
+      banner.classList.remove('hidden');
+    } else {
+      banner.classList.add('hidden');
+    }
+  } else {
+    banner.classList.add('hidden');
+  }
+}
+async function loadCaps(){
+  if (!token) { // 未认证：还原全部入口，由服务端 401/403 兜底
+    capsState = {loaded: false, isDispatcher: false, caps: []};
+    document.querySelectorAll('nav button[data-cap]').forEach(b=>{ b.classList.remove('hidden'); b.disabled = false; });
+    document.getElementById('cap-locked-banner').classList.add('hidden');
+    return;
+  }
+  try {
+    const d = await api('/api/v1/whoami');
+    capsState = {loaded: true, isDispatcher: d.token_kind === 'dispatcher', caps: d.capabilities || []};
+  } catch(e) {
+    capsState = {loaded: false, isDispatcher: false, caps: []};
+  }
+  applyCapsToNav();
+}
+
+// 导航
+document.querySelectorAll('nav button').forEach(btn=>{
+  btn.onclick = ()=>{
+    document.querySelectorAll('nav button').forEach(b=>b.classList.remove('active'));
+    btn.classList.add('active');
+    document.querySelectorAll('main section').forEach(s=>s.classList.add('hidden'));
+    document.getElementById('view-' + btn.dataset.view).classList.remove('hidden');
+    refresh();
+  };
+});
+
+let overviewCache = null;
+async function refresh(){
+  const active = document.querySelector('nav button.active').dataset.view;
+  if (active === 'overview' || active === 'settings') { await loadOverview(); await loadRealmList(); }
+  if (active === 'hosts') await loadBridges();
+  if (active === 'grants') await loadGrants();
+  if (active === 'devices') { await loadDeviceRealms(); await loadPairingSessions(); }
+  if (active === 'verifier') await loadVerifierConfig();
+  if (active === 'bridges') { await loadBridgeAdmin(); await loadBridgeAudit(); }
+  if (active === 'federation') await loadFederation();
+}
+
+// CP-WEB-02：所有外部/配置字符串转义，绝不把桥返回的设备数据当 HTML。
+function esc(v){ const d = document.createElement('div'); d.textContent = v == null ? '—' : String(v); return d.innerHTML; }
+async function loadBridgeAdmin(){
+  const box = document.getElementById('bridge-admin-list');
+  try {
+    const d = await api('/api/v1/admin/bridges');
+    box.innerHTML = '<div class="grid">' + d.items.map(b => {
+      const statusClass = b.online ? 'ok' : 'err';
+      const statusText = b.online ? (b.status === 'busy' ? 'busy' : '在线') : '离线';
+      return '<div class="stat"><h3>' + esc(b.route) + bridgeNewBadge(b.route) + ' <span class="badge ' + statusClass + '">' + statusText + '</span></h3>' +
+        '<div>base URL：<code>' + esc(b.base_url) + '</code></div>' +
+        '<div>会话：busy ' + esc(b.busy_sessions) + ' / 共 ' + esc(b.session_count) + '</div>' +
+        '<div>最后心跳：<span data-heartbeat="' + esc(b.route) + '">' + esc(b.last_heartbeat) + '</span></div>' +
+        '<div>backend：' + esc(b.backend) + ' · 数据目录：' + esc(b.data_dir) + '</div>' +
+        '<div>token：' + esc(b.token_masked) + '（只读）</div>' +
+        '<div class="row">默认模型 <input id="model-' + esc(b.route) + '" value="' + esc(b.default_model || '') + '" placeholder="未配置">' +
+        '<button class="act" data-route="' + esc(b.route) + '" onclick="saveBridgeModel(this)">保存</button></div>' +
+        '<button class="act danger" data-route="' + esc(b.route) + '" onclick="restartBridge(this)">重启桥</button></div>';
+    }).join('') + '</div>';
+  } catch(e) { box.innerHTML = '<span class="badge err">无法读取桥配置（需 admin.ops）</span>'; }
+}
+async function saveBridgeModel(btn){
+  const route = btn.dataset.route;
+  btn.disabled = true;
+  try {
+    const d = await api('/api/v1/admin/bridges/' + encodeURIComponent(route) + '/config', {
+      method: 'PUT', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({default_model: document.getElementById('model-' + route).value})
+    });
+    toast(d.changed ? '已保存；请重启调度器生效' : '默认模型无变化');
+    await loadBridgeAudit();
+  } catch(e) {} finally { btn.disabled = false; }
+}
+async function restartBridge(btn){
+  const route = btn.dataset.route;
+  // 第一重确认，并显式展示将要被杀死的桥；第二重必须输入完整 route。
+  if (!window.confirm('高危操作：确认重启 ' + route + '？有活跃 attempt 时还需二次确认。')) return;
+  const input = window.prompt('请输入完整桥名以确认：' + route, '');
+  if (input === null) return;
+  btn.disabled = true;
+  try {
+    const d = await api('/api/v1/admin/bridges/' + encodeURIComponent(route) + '/restart', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({confirm_route: input, confirm: false})
+    });
+    handleRestartResult(d, route);
+  } catch(e) {
+    const detail = e.detail || {};
+    if (detail.code === 'active_attempts') {
+      const list = (detail.attempts || []).map(a => a.attempt_id + ' / ' + a.task_id + ' / ' + a.status).join('\n');
+      if (window.confirm('该桥仍有活跃 attempt：\n' + list + '\n\n确认中断并重试重启？')) {
+        try {
+          const d = await api('/api/v1/admin/bridges/' + encodeURIComponent(route) + '/restart', {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({confirm_route: input, confirm: true})
+          });
+          handleRestartResult(d, route);
+        } catch(retryError) {}
+      }
+    }
+  } finally { btn.disabled = false; await loadBridgeAudit(); }
+}
+function handleRestartResult(d, route){
+  if (d.manual_required) { window.alert(d.message + (d.command_example ? '\n示例：' + d.command_example : '')); return; }
+  toast('重启命令已执行：' + route + '，10 秒后健康复检');
+  setTimeout(()=>{ loadBridgeAdmin(); loadBridgeAudit(); }, 10000);
+}
+async function loadBridgeAudit(){
+  try {
+    const d = await api('/api/v1/admin/bridge-events');
+    document.getElementById('bridge-audit').innerHTML = '<table><tr><th>时间</th><th>桥</th><th>事件</th><th>操作者</th><th>前置 attempt</th><th>结果</th></tr>' +
+      d.items.map(e => '<tr><td>' + esc(e.occurred_at) + '</td><td>' + esc(e.route) + '</td><td>' + esc(e.event_type) + '</td><td>' + esc(e.actor_id) + '</td><td>' + esc(e.payload.pre_attempt_count) + '</td><td>' + esc(e.payload.result) + '</td></tr>').join('') + '</table>';
+  } catch(e) {}
+}
+// DEPLOY-UX B 段：添加桥向导。命令生成完全走服务端契约，前端不保存 install_token。
+let bwState = { bridgeId: '', installToken: '', cmd: '', waitTimer: null, waitDeadline: 0, refreshTimer: null };
+const BW_ID_RE = /^[A-Za-z0-9:_-]{1,64}$/;
+
+function bwEl(id){ return document.getElementById(id); }
+function bridgeWizardOpen(){
+  const el = document.getElementById('bridge-wizard');
+  return el && !el.classList.contains('hidden');
+}
+function openBridgeWizard(){
+  document.getElementById('bridge-wizard').classList.remove('hidden');
+  bwEl('bw-step-1').classList.remove('hidden');
+  bwEl('bw-step-2').classList.add('hidden');
+  bwEl('bw-error').classList.add('hidden');
+  bwStopWaiting();
+}
+function closeBridgeWizard(){
+  document.getElementById('bridge-wizard').classList.add('hidden');
+  bwStopWaiting();
+  if (bwState.bridgeId) { loadBridgeAdmin(); loadBridgeAudit(); }
+}
+function bridgeInstallCommand(d){
+  // 与 scripts/install-bridge.sh 参数一一对应；install_token 只做配对记号，
+  // 不作为鉴权凭证（注册签名为 Ed25519，见 REALM-DISC）。
+  const origin = window.location.origin;
+  let cmd = 'curl -sSf ' + origin + d.install_script_url + ' | bash -s --'
+    + ' --bridge-id ' + d.bridge_id
+    + ' --cli ' + d.cli
+    + ' --registry ' + bridgeRegistryBase()
+    + ' --realm ' + bridgeRealmId()
+    + ' --endpoint ' + (bwEl('bw-endpoint').value.trim() || 'http://127.0.0.1:9100')
+    + ' --install-token ' + d.install_token;
+  const host = bwEl('bw-host-name').value.trim();
+  if (host) cmd += ' --host-name ' + host;
+  if (bwEl('bw-os').value === 'windows') {
+    cmd += '\n# Windows：在 WSL 或 Git Bash 中执行；原生 PowerShell 版见 scripts/install-bridge.sh 头注释';
+  }
+  return cmd;
+}
+async function generateBridgeCommand(){
+  const bridgeId = bwEl('bw-bridge-id').value.trim();
+  const errBox = bwEl('bw-error');
+  errBox.classList.add('hidden');
+  if (!BW_ID_RE.test(bridgeId)) {
+    errBox.textContent = 'bridge_id 只允许 [A-Za-z0-9:_-] 且 ≤64 字符';
+    errBox.classList.remove('hidden');
+    return;
+  }
+  const btn = bwEl('bw-generate');
+  btn.disabled = true;
+  try {
+    const d = await api('/api/v1/admin/bridge-install-token', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({bridge_id: bridgeId, cli: bwEl('bw-cli').value})
+    });
+    bwState.bridgeId = d.bridge_id;
+    bwState.installToken = d.install_token;
+    bwState.cmd = bridgeInstallCommand(d);
+    bwEl('bw-cmd').textContent = bwState.cmd;
+    bwEl('bw-step-1').classList.add('hidden');
+    bwEl('bw-step-2').classList.remove('hidden');
+    renderBridgeQr();
+  } catch(e) {
+    if (e.message !== '401' && e.message !== '403') {
+      errBox.textContent = '签发失败：' + ((e.detail && JSON.stringify(e.detail)) || e.message);
+      errBox.classList.remove('hidden');
+    }
+  } finally { btn.disabled = false; }
+}
+function copyBridgeCommand(){
+  const done = () => toast('安装命令已复制（install_token 仅此一次，勿外发）');
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(bwState.cmd).then(done, () => fallbackCopyBridgeCommand());
+  } else fallbackBridgeCommandSelect();
+}
+function fallbackCopyBridgeCommand(){
+  fallbackBridgeCommandSelect();
+  try { document.execCommand('copy'); toast('安装命令已复制'); }
+  catch(e) { toast('复制失败，请手动全选命令复制', true); }
+}
+function fallbackBridgeCommandSelect(){
+  const range = document.createRange();
+  range.selectNodeContents(bwEl('bw-cmd'));
+  const sel = window.getSelection();
+  sel.removeAllRanges(); sel.addRange(range);
+}
+function renderBridgeQr(){
+  const box = bwEl('bw-qr');
+  box.innerHTML = '';
+  if (!bwEl('bw-qr-toggle').checked || !window.qrcode) return;
+  // qrcodejs 本地内联库；纠错 L 级即可，命令含 token 但仅一次性配对记号。
+  // 自检失败时静默回退：保留复制按钮，不展示不可扫的坏码。
+  try {
+    const qr = new window.qrcode(0, 'L');
+    qr.addData(bwState.cmd).make();
+    box.appendChild(buildQrCanvas(qr));
+  } catch(e) {
+    box.innerHTML = '<span class="muted">二维码生成不可用（' + esc(e.message) + '），请直接复制上方命令</span>';
+  }
+}
+function buildQrCanvas(qr){
+  const n = qr.getModuleCount();
+  const cell = 4, quiet = 4;
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = (n + quiet * 2) * cell;
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.fillStyle = '#000';
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++)
+    if (qr.isDark(r, c)) ctx.fillRect((c + quiet) * cell, (r + quiet) * cell, cell, cell);
+  return cv;
+}
+// 等待上线：轮询注册表代理（服务端代取，绕开浏览器 CORS），等 bridge_id 心跳出现。
+function bridgeRegistryBase(){
+  return (overviewCache && overviewCache.config && overviewCache.config.registry_url) || 'http://localhost:9400';
+}
+function bridgeRealmId(){
+  const el = document.getElementById('realm-info');
+  const m = el && el.textContent.match(/realm[-_][A-Za-z0-9-]+/);
+  return m ? m[0] : 'default';
+}
+function bwStopWaiting(){
+  if (bwState.waitTimer) { clearTimeout(bwState.waitTimer); bwState.waitTimer = null; }
+  if (bwState.refreshTimer) { clearInterval(bwState.refreshTimer); bwState.refreshTimer = null; }
+}
+async function pollBridgeOnline(){
+  const status = bwEl('bw-wait-status');
+  try {
+    const data = await api('/api/v1/admin/registry/bridges');
+    const items = data.items || data.bridges || [];
+    const hit = items.find(b => (b.bridge_id || '') === bwState.bridgeId);
+    const seen = hit && hit.last_seen ? Date.parse(hit.last_seen) : 0;
+    if (seen && (Date.now() - seen) < 90 * 1000) {
+      bwStopWaiting();
+      status.textContent = '';
+      document.getElementById('bridge-wizard').classList.add('hidden');
+      markNewBridge(bwState.bridgeId);
+      toast('桥 ' + bwState.bridgeId + ' 已上线（注册表心跳确认）');
+      window.setTimeout(() => toast('下一步：去「授权管理」为 ' + bwState.bridgeId + ' 签发 capability，并把桥 token 写入 runner.json token_file'), 2500);
+      loadBridgeAdmin(); loadBridgeAudit();
+      return;
+    }
+    status.textContent = '等待心跳… ' + (hit ? '已注册，最后心跳 ' + (hit.last_seen || '无') : '注册表尚无记录') + '（' + Math.max(0, Math.round((bwState.waitDeadline - Date.now()) / 1000)) + 's 后停止）';
+  } catch(e) {
+    status.textContent = '轮询注册表代理失败（502 或网络），继续重试…';
+  }
+  if (Date.now() > bwState.waitDeadline) {
+    bwStopWaiting();
+    status.textContent = '等待超时：请确认目标机命令已执行、注册表可达；可点「等待该桥上线」重试。';
+    return;
+  }
+  bwState.waitTimer = setTimeout(pollBridgeOnline, 5000);
+}
+function startBridgeWait(){
+  bwStopWaiting();
+  bwState.waitDeadline = Date.now() + 10 * 60 * 1000;
+  bwState.refreshTimer = setInterval(loadBridgeAdmin, 30000);
+  pollBridgeOnline();
+}
+function markNewBridge(bridgeId){
+  try {
+    const seen = JSON.parse(localStorage.getItem('new_bridges') || '[]');
+    if (!seen.includes(bridgeId)) seen.push(bridgeId);
+    localStorage.setItem('new_bridges', JSON.stringify(seen.slice(-50)));
+  } catch(e) {}
+}
+function consumeNewBridge(bridgeId){
+  try {
+    const seen = JSON.parse(localStorage.getItem('new_bridges') || '[]');
+    const i = seen.indexOf(bridgeId);
+    if (i >= 0) { seen.splice(i, 1); localStorage.setItem('new_bridges', JSON.stringify(seen)); return true; }
+  } catch(e) {}
+  return false;
+}
+function bridgeNewBadge(bridgeId){
+  return consumeNewBridge(bridgeId) ? ' <span class="badge ok">新</span>' : '';
+}
+bwEl('bw-generate').addEventListener('click', generateBridgeCommand);
+bwEl('bw-copy').addEventListener('click', copyBridgeCommand);
+bwEl('bw-wait').addEventListener('click', startBridgeWait);
+bwEl('bw-qr-toggle').addEventListener('change', renderBridgeQr);
+
+// ADR-DEVICE-ENROLLMENT-001：添加设备（统一设备入网协议）
+let dvState = { sessionId: '', code: '', link: '', qrText: '', countdownTimer: null, expiresAt: 0 };
+function dvEl(id){ return document.getElementById(id); }
+async function loadDeviceRealms(){
+  const sel = dvEl('dv-realm');
+  try {
+    const d = await api('/api/v1/admin/realms');
+    const realms = d.realms || [];
+    sel.innerHTML = realms.map(r =>
+      '<option value="' + esc(r.realm_id) + '">' + esc(r.name) +
+      (r.realm_display ? '（' + esc(r.realm_display) + '）' : '') + '</option>').join('');
+    if (!realms.length) sel.innerHTML = '<option value="default">default</option>';
+  } catch(e) {
+    sel.innerHTML = '<option value="default">default</option>';
+  }
+}
+function dvStopCountdown(){
+  if (dvState.countdownTimer) { clearInterval(dvState.countdownTimer); dvState.countdownTimer = null; }
+}
+function dvStartCountdown(expiresAtIso){
+  dvStopCountdown();
+  dvState.expiresAt = Date.parse(expiresAtIso) || 0;
+  const tick = () => {
+    const left = Math.max(0, Math.round((dvState.expiresAt - Date.now()) / 1000));
+    const el = dvEl('dv-countdown');
+    if (left <= 0) { el.textContent = '已过期'; el.className = 'badge err'; dvStopCountdown(); return; }
+    el.textContent = '有效期剩余 ' + left + 's';
+    el.className = 'badge' + (left < 60 ? ' err' : ' ok');
+  };
+  tick();
+  dvState.countdownTimer = setInterval(tick, 1000);
+}
+async function generatePairingCode(){
+  const errBox = dvEl('dv-error');
+  errBox.classList.add('hidden');
+  const btn = dvEl('dv-generate');
+  btn.disabled = true;
+  try {
+    const hosts = dvEl('dv-hosts').value.split(',').map(s => s.trim()).filter(Boolean);
+    const d = await api('/api/v1/pairing/sessions', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        realm_id: dvEl('dv-realm').value,
+        target_role: dvEl('dv-role').value,
+        visible_hosts: hosts,
+        ttl_seconds: parseInt(dvEl('dv-ttl').value, 10) || 300
+      })
+    });
+    dvState.sessionId = d.session_id;
+    dvState.code = d.pairing_code;
+    dvState.link = d.deep_link;
+    dvState.qrText = d.qr_payload;
+    dvEl('dv-code').textContent = d.pairing_code;
+    dvEl('dv-link').textContent = d.deep_link;
+    dvEl('dv-result').classList.remove('hidden');
+    renderPairingQr();
+    dvStartCountdown(d.expires_at);
+    loadPairingSessions();
+  } catch(e) {
+    if (e.message !== '401' && e.message !== '403') {
+      errBox.textContent = '生成失败：' + ((e.detail && JSON.stringify(e.detail)) || e.message);
+      errBox.classList.remove('hidden');
+    }
+  } finally { btn.disabled = false; }
+}
+function renderPairingQr(){
+  const box = dvEl('dv-qr');
+  box.innerHTML = '';
+  if (!window.qrcode) { box.innerHTML = '<span class="muted">二维码库不可用</span>'; return; }
+  try {
+    const qr = new window.qrcode(0, 'L');
+    qr.addData(dvState.qrText).make();
+    box.appendChild(buildQrCanvas(qr));
+  } catch(e) {
+    box.innerHTML = '<span class="muted">二维码生成失败（' + esc(e.message) + '），请复制短码/深链</span>';
+  }
+}
+function dvCopy(text, label){
+  const done = () => toast(label + '已复制（配对码仅此一次展示，勿外发）');
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done, () => toast('复制失败，请手动复制', true));
+  } else toast('请手动复制：' + text);
+}
+async function revokePairing(){
+  if (!dvState.sessionId) return;
+  if (!window.confirm('确认撤销该配对码？撤销后不可兑换。')) return;
+  try {
+    await api('/api/v1/pairing/revoke', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({session_id: dvState.sessionId})
+    });
+    toast('配对码已撤销');
+    dvStopCountdown();
+    dvEl('dv-result').classList.add('hidden');
+    loadPairingSessions();
+  } catch(e) {}
+}
+async function loadPairingSessions(){
+  const box = dvEl('dv-sessions');
+  try {
+    const d = await api('/api/v1/pairing/sessions');
+    const items = d.items || [];
+    if (!items.length) { box.innerHTML = '<span class="muted">暂无配对会话</span>'; return; }
+    box.innerHTML = '<table><tr><th>创建时间</th><th>Realm</th><th>角色</th><th>可见主机</th><th>已用/上限</th><th>过期时间</th><th>状态</th><th>发起人</th></tr>' +
+      items.map(s => {
+        const status = s.revoked_at ? '<span class="badge err">已撤销</span>'
+          : (s.redeemed_at ? '<span class="badge ok">已兑换</span>'
+          : (s.alive ? '<span class="badge ok">待兑换</span>' : '<span class="badge">已过期</span>'));
+        return '<tr><td>' + esc(s.created_at) + '</td><td>' + esc(s.realm_id) + '</td>' +
+          '<td>' + esc(s.target_role) + '</td><td>' + esc((s.visible_hosts || []).join(', ')) + '</td>' +
+          '<td>' + esc(s.use_count) + '/' + esc(s.max_uses) + '</td>' +
+          '<td>' + esc(s.expires_at) + '</td><td>' + status + '</td>' +
+          '<td>' + esc(s.created_by) + '</td></tr>';
+      }).join('') + '</table>';
+  } catch(e) {
+    box.innerHTML = '<span class="badge err">无权读取（需 admin.ops）</span>';
+  }
+}
+dvEl('dv-generate').addEventListener('click', generatePairingCode);
+dvEl('dv-revoke').addEventListener('click', revokePairing);
+dvEl('dv-copy-code').addEventListener('click', () => dvCopy(dvState.code, '短码'));
+dvEl('dv-copy-link').addEventListener('click', () => dvCopy(dvState.link, '深链'));
+
+// ADR-REALM-v1 §7-6：realm 列表 + 开通向导
+async function loadRealmList(){
+  const box = document.getElementById('realm-list');
+  try{
+    const d = await api('/api/v1/admin/realms');
+    const rows = (d.realms || []).map(r =>
+      '<tr><td>' + esc(r.name) + '</td><td>' + esc(r.realm_display || '—') + '</td>' +
+      '<td>' + esc(r.realm_id) + '</td><td>' + esc(r.realm_epoch) + '</td>' +
+      '<td>' + (r.task_count == null ? '—' : r.task_count) + '</td>' +
+      '<td>' + (r.member_count == null ? '—' : r.member_count) + '</td>' +
+      '<td>' + esc(r.created_at || '—') + '</td>' +
+      '<td>' + (r.has_token ? '<span class="badge ok">已签发</span>' : '<span class="badge">未签发</span>') + '</td></tr>'
+    ).join('');
+    box.innerHTML = '<table><tr><th>名称</th><th>展示名</th><th>realm_id</th><th>epoch</th><th>任务数</th><th>成员数</th><th>创建时间</th><th>token</th></tr>' +
+      (rows || '') + '</table>' + (rows ? '' : '<div class="muted">暂无 realm（default 未注册时显示空）。</div>');
+  }catch(e){
+    box.innerHTML = '<span class="badge err">无权读取（需 admin.ops）</span>';
+  }
+}
+function openRealmProvision(){
+  document.getElementById('rw-step-1').classList.remove('hidden');
+  document.getElementById('rw-step-2').classList.add('hidden');
+  document.getElementById('rw-error').classList.add('hidden');
+  document.getElementById('rw-name').value = '';
+  document.getElementById('rw-display').value = '';
+  document.getElementById('realm-wizard').classList.remove('hidden');
+}
+function closeRealmProvision(){
+  document.getElementById('realm-wizard').classList.add('hidden');
+}
+async function provisionRealm(){
+  const errBox = document.getElementById('rw-error');
+  errBox.classList.add('hidden');
+  const btn = document.getElementById('rw-provision');
+  btn.disabled = true;
+  try{
+    const d = await api('/api/v1/admin/realms', {method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({name: document.getElementById('rw-name').value.trim(),
+                            display: document.getElementById('rw-display').value.trim() || null})});
+    if (d.token) {
+      document.getElementById('rw-token').textContent = d.token;
+      document.getElementById('rw-step-1').classList.add('hidden');
+      document.getElementById('rw-step-2').classList.remove('hidden');
+    } else {
+      toast('realm 已存在（幂等返回，未重复签发 token）');
+      closeRealmProvision();
+    }
+    loadRealmList(); loadOverview();
+  }catch(e){
+    if (e.message !== '401' && e.message !== '403') {
+      errBox.textContent = '开通失败：' + ((e.detail && JSON.stringify(e.detail)) || e.message);
+      errBox.classList.remove('hidden');
+    }
+  } finally { btn.disabled = false; }
+}
+function copyRealmToken(){
+  const txt = document.getElementById('rw-token').textContent;
+  const done = () => toast('token 已复制（仅此一次，勿外发）');
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(done, () => toast('复制失败，请手动全选复制', true));
+  } else {
+    const range = document.createRange();
+    range.selectNodeContents(document.getElementById('rw-token'));
+    const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+    try { document.execCommand('copy'); done(); } catch(e) { toast('复制失败，请手动全选复制', true); }
+  }
+}
+document.getElementById('rw-provision').addEventListener('click', provisionRealm);
+document.getElementById('rw-copy').addEventListener('click', copyRealmToken);
+
+async function loadFederation(){
+  try {
+    const d = await api('/api/v1/admin/federation');
+    document.getElementById('federation-realm').innerHTML = '<b>' + esc(d.realm.realm_id) + '</b> · epoch ' + esc(d.realm.realm_epoch) +
+      '<div>设备 ' + esc(d.device_count) + ' 台，已配对 ' + esc(d.paired_device_count) + ' 台</div>' +
+      d.bridges.map(b => '<div>' + esc(b.route) + '：' + (b.available ? '设备聚合正常' : '不可用（' + esc(b.error) + '）') + '</div>').join('');
+    document.getElementById('federation-devices').innerHTML = '<table><tr><th>桥</th><th>bridge_id / device_id</th><th>角色</th><th>配对状态</th><th>最后活动</th></tr>' +
+      d.devices.map(v => '<tr><td>' + esc(v.route) + '</td><td>' + esc(v.bridge_id) + '</td><td>' + esc(v.role) + '</td><td>' + esc(v.pairing_status) + '</td><td>' + esc(v.last_activity) + '</td></tr>').join('') + '</table>';
+  } catch(e) { document.getElementById('federation-realm').textContent = '联邦信息不可用（需 admin.ops）'; }
+}
+
+async function loadOverview(){
+  try{
+    const d = await api('/api/v1/admin/overview');
+    overviewCache = d;
+    // 版本行（开源版本化 2026-11-26）：版本 + commit + 部署时间
+    const v = d.version || {};
+    const vs = document.getElementById('server-version');
+    if (vs) vs.textContent = 'server ' + (v.server_version || '?') +
+      ' · commit ' + String(v.git_commit || '?').slice(0, 12) +
+      ' · deployed ' + (v.deployed_at || '?');
+    // realm 信息卡
+    const r = d.realm;
+    document.getElementById('realm-info').innerHTML =
+      '<b>' + r.realm_id + '</b>（epoch ' + r.realm_epoch + '）' +
+      '<div class="muted">signed manifest：P0-1 未交付，预留展示位；当前显示 realm_state 静态配置。generated_at ' + d.generated_at + '</div>';
+    // 任务统计
+    document.getElementById('task-stats').innerHTML = Object.entries(d.task_status_counts)
+      .map(([k,v])=>'<div class="stat"><b>' + v + '</b><span class="muted">' + k + '</span></div>').join('')
+      || '<div class="muted">暂无任务</div>';
+    // inbox
+    const ic = d.inbox_counts;
+    document.getElementById('inbox-counts').innerHTML = ic.error ? ('<span class="badge err">inbox 不可用</span> ' + ic.error)
+      : Object.entries(ic).map(([k,v])=>'<span class="badge" style="margin-right:8px">' + k + ': ' + v + '</span>').join('');
+    // 调度器健康
+    const h = d.scheduler_health;
+    document.getElementById('scheduler-health').innerHTML = h.ok
+      ? '<span class="badge ok">ok</span> db_ok=' + h.db_ok + '  tasks=' + (h.counts?h.counts.tasks:'-') + '  MR=' + (h.counts?h.counts.merge_requests:'-')
+      : '<span class="badge err">异常</span> ' + (h.error || '');
+    // 设置
+    const c = d.config;
+    document.getElementById('settings-info').innerHTML =
+      '<div>registry：' + c.registry_url + '</div>' +
+      '<div>ledger api port：' + c.ledger_api_port + '</div>' +
+      '<div>realm（env）：' + (c.ledger_realm || '未设置（单库模式）') + '</div>' +
+      '<div>LEDGER_DB：' + (c.db_configured ? '已配置' : '未配置') + '</div>';
+  }catch(e){}
+}
+
+async function loadBridges(){
+  const base = (overviewCache && overviewCache.config.registry_url) || 'http://localhost:9400';
+  document.getElementById('registry-url').textContent = base;
+  const box = document.getElementById('bridges');
+  box.innerHTML = '<span class="muted">加载中…</span>';
+  try{
+    const res = await fetch('/api/v1/admin/registry/bridges', {headers: token ? {'Authorization': 'Bearer ' + token} : {}});
+    const data = await res.json().catch(()=>({}));
+    const items = data.items || data.bridges || [];
+    const now = Date.now();
+    const rows = items.map(b=>{
+      const seen = b.last_seen ? Date.parse(b.last_seen) : 0;
+      const offline = !seen || (now - seen) > 90 * 1000;
+      return '<tr class="' + (offline ? 'offline' : '') + '">' +
+        '<td>' + (b.bridge_id || '-') + '</td><td>' + (b.host || b.host_id || '-') + '</td>' +
+        '<td>' + (b.endpoint || '-') + '</td><td>' + (b.status || '-') + '</td>' +
+        '<td>' + (b.last_seen || '-') + '</td>' +
+        '<td><button class="act" data-bridge="' + (b.bridge_id||'') + '" onclick="drainBridge(this)">排空</button></td></tr>';
+    }).join('');
+    box.innerHTML = '<table><tr><th>bridge_id</th><th>host</th><th>endpoint</th><th>status</th><th>last_seen</th><th></th></tr>' + (rows || '') + '</table>'
+      + (rows ? '' : '<div class="muted">注册表无 bridge 数据（或端点未开放，只读展示）。</div>');
+  }catch(e){
+    box.innerHTML = '<span class="badge err">注册表不可达</span> <span class="muted">只读展示</span>';
+  }
+}
+
+async function drainBridge(btn){
+  const base = (overviewCache && overviewCache.config.registry_url) || 'http://localhost:9400';
+  const id = btn.dataset.bridge;
+  btn.disabled = true;
+  try{
+    const res = await fetch(base + '/api/v1/realms/default/bridges/' + id + '/drain',
+      {method:'POST', headers: Object.assign({'Content-Type':'application/json'}, token ? {'Authorization':'Bearer ' + token} : {})});
+    toast(res.ok ? ('排空请求已发送：' + id) : ('排空端点不可用（HTTP ' + res.status + '）— 本页只读兜底'), !res.ok);
+  }catch(e){ toast('排空请求失败：注册表未提供该端点', true); }
+  btn.disabled = false;
+}
+
+async function loadGrants(){
+  try{
+    const d = await api('/api/v1/admin/grants');
+    const rows = d.items.map(g=>
+      '<tr><td>' + g.grant_id + '</td><td>' + g.principal_id + '</td><td>' + g.principal_type + '</td>' +
+      '<td>' + (g.capability.join(', ') || '—') + '</td>' +
+      '<td>' + (g.expires_at || '长期') + '</td>' +
+      '<td><span class="badge ' + (g.alive ? 'ok' : 'err') + '">' + (g.alive ? '有效' : (g.revoked_at ? '已吊销' : '已过期')) + '</span></td>' +
+      '<td><button class="act danger" ' + (g.alive ? '' : 'disabled') + ' onclick="revokeGrant(\'' + g.grant_id + '\')">吊销</button></td></tr>').join('');
+    document.getElementById('grants').innerHTML =
+      '<table><tr><th>grant_id</th><th>principal</th><th>type</th><th>capability</th><th>有效期</th><th>状态</th><th></th></tr>' + rows + '</table>'
+      + (rows ? '' : '<div class="muted">暂无授权记录。</div>');
+  }catch(e){
+    document.getElementById('grants').innerHTML = '<span class="badge err">无权读取（需 admin.ops）</span>';
+    document.querySelectorAll('#view-grants button.act').forEach(b=>b.disabled = true);
+  }
+}
+
+async function issueGrant(){
+  const principal_id = document.getElementById('g-principal').value.trim();
+  const body = {
+    principal_id,
+    principal_type: document.getElementById('g-type').value,
+    role: document.getElementById('g-role').value,
+    ttl_days: parseFloat(document.getElementById('g-ttl').value) || null,
+  };
+  if (!principal_id) { toast('principal_id 必填', true); return; }
+  try{
+    const d = await api('/api/v1/admin/grants', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+    toast(d.created ? ('已签发 ' + d.grant.grant_id) : '幂等命中：已存在同权限存活 grant，返回既有记录');
+    loadGrants();
+  }catch(e){}
+}
+
+async function revokeGrant(id){
+  try{
+    const d = await api('/api/v1/admin/grants/' + id, {method:'DELETE'});
+    toast(d.revoked ? '已吊销 ' + id : '该 grant 已吊销（幂等）');
+    loadGrants();
+  }catch(e){}
+}
+
+// RC-13 C：验收器配置页。读写只走 B 段统一契约，不直写数据库/旧 PUT 路由。
+const VERIFIER_API = '/api/v1/admin/verifier-llm';
+const VERIFIER_GATES = ['g15_recovery_judge', 'recovery_triage', 'g2_judge'];
+const VERIFIER_TIERS = ['low', 'high'];
+const VERIFIER_FIELDS = [
+  ['model_id', '模型 ID'], ['gateway_url', '网关 URL'],
+  ['concurrency_limit', '并发'], ['timeout_s', '超时(s)'],
+  ['per_call_budget_usd', '单次预算(USD)'], ['daily_budget_usd', '日预算(USD)']
+];
+let verifierData = null;
+let verifierFormDirty = false;
+let verifierLoadSequence = 0;
+
+function verifierEl(id){ return document.getElementById(id); }
+function verifierStatus(msg, kind){
+  const el = verifierEl('verifier-status');
+  el.textContent = msg;
+  el.className = 'notice' + (kind ? ' ' + kind : '');
+}
+function verifierIsObject(v){ return v !== null && typeof v === 'object' && !Array.isArray(v); }
+function verifierList(v){
+  if (Array.isArray(v)) return v;
+  return verifierIsObject(v) ? Object.values(v) : [];
+}
+function verifierConfigValue(v, key){
+  if (!verifierIsObject(v)) return undefined;
+  if (v[key] !== undefined) return v[key];
+  const values = verifierIsObject(v.values) ? v.values : {};
+  if (values[key] !== undefined) return values[key];
+  const overrides = verifierIsObject(v.overrides) ? v.overrides : {};
+  return overrides[key];
+}
+function verifierHasValue(v, key){ return verifierConfigValue(v, key) !== undefined && verifierConfigValue(v, key) !== null; }
+function verifierLayer(gate, tier, layers){
+  if (!verifierIsObject(layers)) return null;
+  if (gate === 'global') return layers.global || null;
+  if (gate === 'builtin') return layers.builtin || layers.default || null;
+  const gateLayers = layers.gates || layers.gate || {};
+  if (tier === null) {
+    return Array.isArray(gateLayers)
+      ? gateLayers.find(v => v && v.gate === gate) || null
+      : gateLayers[gate] || null;
+  }
+  const tierLayers = layers.tiers || layers.tier || {};
+  const gateTiers = Array.isArray(tierLayers)
+    ? tierLayers.find(v => v && v.gate === gate) || {}
+    : tierLayers[gate] || {};
+  return Array.isArray(gateTiers)
+    ? gateTiers.find(v => v && v.risk_tier === tier) || null
+    : gateTiers[tier] || null;
+}
+function verifierResolved(gate, tier, resolved){
+  if (!verifierIsObject(resolved) || !verifierIsObject(resolved[gate])) return null;
+  const gateData = resolved[gate];
+  if (tier === null) return gateData.global || gateData.gate || gateData;
+  return gateData.tiers?.[tier] || gateData.tier?.[tier] || gateData[tier] || null;
+}
+// B 段若提供完整 resolution_chain 就优先展示，否则按已知层级组装。两种
+// resolved 形态（每层 chain 数组 / 最终 cfg+source）均可读取，不制造命中事实。
+function verifierChain(item, layers, gate, tier){
+  if (Array.isArray(item)) return item;
+  if (!verifierIsObject(item)) return [];
+  if (Array.isArray(item.chain)) return item.chain;
+  if (Array.isArray(item.resolution_chain)) return item.resolution_chain;
+  const effective = item.effective || item;
+  const source = effective.source || item.source;
+  const order = tier === null ? ['gate', 'global', 'builtin'] : ['tier', 'gate', 'global', 'builtin'];
+  return order.map(scope => {
+    const layer = scope === 'global' ? layers.global
+      : scope === 'builtin' ? (layers.builtin || layers.default || (source === 'builtin' ? effective : null))
+      : scope === 'gate' ? verifierLayer(gate, null, layers)
+      : verifierLayer(gate, tier, layers);
+    if (layer) return {...layer, scope, matched: source === scope};
+    return {scope, matched: source === scope, inherited: true, version: null};
+  });
+}
+function verifierLayerLabel(entry){
+  const scope = entry.scope || entry.level || 'unknown';
+  const suffix = scope === 'gate' ? ` · ${entry.gate || ''}` :
+    scope === 'tier' ? ` · ${entry.gate || ''} / ${entry.risk_tier || ''}` : '';
+  return scope + suffix;
+}
+function verifierFieldCell(entry, key){
+  const explicit = verifierIsObject(entry) && (verifierHasValue(entry, key) || verifierHasValue(entry.values, key) || verifierHasValue(entry.overrides, key));
+  const value = verifierConfigValue(entry, key);
+  const text = explicit ? String(value) : '继承';
+  const matched = entry.matched === true || entry.hit === true;
+  const badge = matched ? ' <span class="badge ok">生效</span>' : '';
+  const version = explicit && entry.version !== null && entry.version !== undefined ? `<small>version ${esc(entry.version)}</small>` : '';
+  return `<td><span class="config-value">${esc(text)}${version}</span>${badge}</td>`;
+}
+function renderVerifierResolution(data){
+  const layers = data.layers || {};
+  const resolved = data.resolved || data.effective || {};
+  const gates = Array.from(new Set([...VERIFIER_GATES, ...Object.keys(layers.gates || layers.gate || {})])).filter(Boolean);
+  const rows = [];
+  gates.forEach(gate => {
+    [null, ...VERIFIER_TIERS].forEach(tier => {
+      const item = verifierResolved(gate, tier, resolved);
+      const chain = verifierChain(item, layers, gate, tier);
+      if (!chain.length) return;
+      const tierLabel = tier === null ? '未指定 risk_tier' : tier;
+      rows.push(`<tr><td colspan="${VERIFIER_FIELDS.length + 2}"><b>${esc(gate)}</b> · ${esc(tierLabel)} <span class="muted">tier → gate → global → 内置默认</span></td></tr>`);
+      chain.forEach(entry => {
+        rows.push('<tr><td>' + esc(verifierLayerLabel(entry)) + '</td>' +
+          VERIFIER_FIELDS.map(([key]) => verifierFieldCell(entry, key)).join('') +
+          '<td>' + esc(entry.source || entry.updated_by || '—') + '</td></tr>');
+      });
+    });
+  });
+  verifierEl('verifier-resolution').innerHTML = rows.length
+    ? '<table><thead><tr><th>层级</th>' + VERIFIER_FIELDS.map(([, label]) => '<th>' + esc(label) + '</th>').join('') + '<th>来源/操作者</th></tr></thead><tbody>' + rows.join('') + '</tbody></table>'
+    : '<div class="notice">服务端未返回解析链；配置仍可编辑，但不会在前端猜测各层命中值。</div>';
+}
+function renderVerifierModels(data){
+  const models = verifierList(data.models || data.available_models)
+    .map(v => typeof v === 'string' ? v : v?.id || v?.model_id).filter(Boolean);
+  const builtin = ['glm-5.3-flash', 'zcode', 'kimi-k2.8'];
+  verifierEl('verifier-model-options').innerHTML = Array.from(new Set([...builtin, ...models]))
+    .map(v => `<option value="${esc(v)}"></option>`).join('');
+}
+function selectedVerifierConfig(data){
+  if (!data) return {};
+  const scope = verifierEl('v-scope').value;
+  const gate = verifierEl('v-gate').value;
+  const tier = verifierEl('v-risk-tier').value;
+  if (scope === 'global') return data.config || data.global || verifierLayer('global', null, data.layers) || {};
+  if (scope === 'gate') return verifierLayer(gate, null, data.layers) || {};
+  return verifierLayer(gate, tier, data.layers) || {};
+}
+function populateVerifierForm(force){
+  if (verifierFormDirty && !force) return;
+  const cfg = selectedVerifierConfig(verifierData) || {};
+  const mapping = {
+    'v-model-id': 'model_id', 'v-gateway-url': 'gateway_url',
+    'v-concurrency': 'concurrency_limit', 'v-timeout': 'timeout_s',
+    'v-per-call-budget': 'per_call_budget_usd', 'v-daily-budget': 'daily_budget_usd'
+  };
+  Object.entries(mapping).forEach(([id, key]) => {
+    const v = verifierConfigValue(cfg, key);
+    verifierEl(id).value = v === null || v === undefined ? '' : v;
+  });
+  const version = cfg.version ?? verifierData?.version;
+  verifierEl('verifier-config-version').textContent = version === null || version === undefined
+    ? (Object.keys(cfg).length ? '当前覆盖' : '无此层覆盖') : 'version ' + version;
+  verifierFormDirty = false;
+}
+function updateVerifierScope(repopulate){
+  const scope = verifierEl('v-scope').value;
+  verifierEl('v-gate').disabled = scope === 'global';
+  verifierEl('v-risk-tier').disabled = scope !== 'tier';
+  verifierEl('v-gate-hint').textContent = scope === 'global' ? '全局覆盖不绑定验收门' : '覆盖指定验收门的全部风险等级';
+  verifierEl('v-tier-hint').textContent = scope === 'tier' ? '当前为精确 tier 覆盖；standard 及以上仍由策略门强制人工' : '仅 tier 覆盖需要；不改变人工审批策略';
+  if (repopulate) populateVerifierForm(true);
+}
+function showVerifierAuthGuide(status){
+  const guide = verifierEl('verifier-auth-guide');
+  guide.classList.remove('hidden');
+  verifierEl('verifier-auth-message').textContent = status === 403
+    ? '当前 token 缺少 admin.ops；请换用有配置管理权限的 token。'
+    : '未认证或 token 已失效；请在右上角填入具有 admin.ops 权限的 token。';
+  verifierStatus('认证/权限不足。填写有效 token 后重试；已填写的表单内容会保留。', 'err');
+}
+function clearVerifierAuthGuide(){ verifierEl('verifier-auth-guide').classList.add('hidden'); }
+function markVerifierDirty(){ verifierFormDirty = true; }
+function readVerifierNumber(id, integer){
+  const input = verifierEl(id);
+  if (input.value.trim() === '') return null;
+  const value = Number(input.value);
+  if (!Number.isFinite(value) || (integer && !Number.isInteger(value))) {
+    input.setCustomValidity(integer ? '请输入整数' : '请输入有效数字');
+    input.reportValidity();
+    throw new Error('invalid_number');
+  }
+  input.setCustomValidity('');
+  return value;
+}
+function verifierPayload(){
+  const scope = verifierEl('v-scope').value;
+  const body = {scope, model_id: verifierEl('v-model-id').value.trim()};
+  if (scope !== 'global') body.gate = verifierEl('v-gate').value;
+  if (scope === 'tier') body.risk_tier = verifierEl('v-risk-tier').value;
+  const gateway = verifierEl('v-gateway-url').value.trim();
+  if (gateway) body.gateway_url = gateway;
+  [['v-concurrency', 'concurrency_limit', true], ['v-timeout', 'timeout_s', true],
+   ['v-per-call-budget', 'per_call_budget_usd', false], ['v-daily-budget', 'daily_budget_usd', false]]
+    .forEach(([id, key, integer]) => { body[key] = readVerifierNumber(id, integer); });
+  if (body.per_call_budget_usd !== null && body.daily_budget_usd !== null &&
+      body.per_call_budget_usd > body.daily_budget_usd) {
+    verifierEl('v-daily-budget').setCustomValidity('日预算不能小于单次预算');
+    verifierEl('v-daily-budget').reportValidity();
+    throw new Error('invalid_budget');
+  }
+  return body;
+}
+async function loadVerifierConfig(options = {}){
+  const sequence = ++verifierLoadSequence;
+  verifierEl('verifier-reload').disabled = true;
+  if (!verifierFormDirty || options.force) verifierStatus('正在读取当前配置与解析链…');
+  try {
+    const data = await api(VERIFIER_API);
+    if (sequence !== verifierLoadSequence) return;
+    verifierData = data;
+    clearVerifierAuthGuide();
+    renderVerifierModels(data);
+    renderVerifierResolution(data);
+    verifierEl('verifier-realm').textContent = 'realm：' + (data.realm_id || 'default');
+    updateVerifierScope(false);
+    populateVerifierForm(Boolean(options.force));
+    verifierStatus('配置已加载。选择覆盖范围可编辑对应层；空白数值字段表示继承。', 'ok');
+    return true;
+  } catch(e) {
+    if (sequence !== verifierLoadSequence) return false;
+    if (e.message === '401' || e.message === '403') showVerifierAuthGuide(Number(e.message));
+    else verifierStatus('读取验收器配置失败：' + (e.message || '网络错误') + '。未用本地默认值冒充服务端配置。', 'err');
+    return false;
+  } finally {
+    if (sequence === verifierLoadSequence) verifierEl('verifier-reload').disabled = false;
+  }
+}
+async function saveVerifierConfig(event){
+  event.preventDefault();
+  const form = verifierEl('verifier-form');
+  if (!form.reportValidity()) return;
+  let body;
+  try { body = verifierPayload(); } catch(e) { return; }
+  const button = verifierEl('verifier-save');
+  const result = verifierEl('verifier-save-result');
+  button.disabled = true;
+  result.classList.add('hidden');
+  try {
+    const data = await api(VERIFIER_API, {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+    });
+    verifierFormDirty = false;
+    result.textContent = JSON.stringify(data, null, 2);
+    result.className = 'notice ok';
+    toast('验收器配置已保存：' + body.scope + '，version ' + (data.version ?? data.config?.version ?? data.new?.version ?? '见响应'));
+    const reloaded = await loadVerifierConfig({force: true});
+    if (reloaded) verifierStatus('保存成功，已重新读取服务端配置与解析链。', 'ok');
+    else verifierStatus('保存成功，但随后重读失败；上方保存响应为服务端确认，请稍后重新加载。', 'err');
+  } catch(e) {
+    verifierFormDirty = true;
+    if (e.message === '401' || e.message === '403') showVerifierAuthGuide(Number(e.message));
+    else verifierStatus('保存失败；表单草稿已保留，请根据服务端错误修正后重试。', 'err');
+  } finally { button.disabled = false; }
+}
+verifierEl('verifier-form').addEventListener('submit', saveVerifierConfig);
+verifierEl('verifier-form').addEventListener('input', markVerifierDirty);
+verifierEl('v-scope').addEventListener('change', () => updateVerifierScope(true));
+verifierEl('v-gate').addEventListener('change', () => populateVerifierForm(true));
+verifierEl('v-risk-tier').addEventListener('change', () => populateVerifierForm(true));
+verifierEl('verifier-reload').addEventListener('click', () => {
+  if (verifierFormDirty && !window.confirm('重新加载会放弃当前未保存的表单草稿，继续？')) return;
+  loadVerifierConfig({force: true});
+});
+verifierEl('verifier-auth-link').addEventListener('click', event => {
+  event.preventDefault();
+  verifierEl('token-input').focus();
+  verifierEl('token-input').scrollIntoView({behavior: 'smooth', block: 'center'});
+});
+
+loadCaps();
+refresh();
+setInterval(()=>{
+  const active = document.querySelector('nav button.active').dataset.view;
+  if (active === 'hosts') loadBridges();
+  if (active === 'bridges') { loadBridgeAdmin(); loadBridgeAudit(); }
+  if (active === 'federation') loadFederation();
+}, 30000);
+
+// ---------------------------------------------------------------------------
+// qrcodejs 迷你本地内联版（自包含零依赖重实现）。Byte 模式 + 纠错 L/M/Q/H，
+// 版本自动 1-40，掩码 8 选 1。API 与经典 qrcodejs 对齐：
+// new qrcode(typeNumber, errorLevel) → addData(str).make() → isDark(r,c) / getModuleCount()
+(function(){
+  const GF = 256, PRIM = 0x11d, EXP = new Uint8Array(GF * 2), LOG = new Uint8Array(GF);
+  (function(){ let x = 1; for (let i = 0; i < 255; i++) { EXP[i] = x; LOG[x] = i; x <<= 1; if (x & 0x100) x ^= PRIM; } for (let i = 255; i < GF * 2; i++) EXP[i] = EXP[i - 255]; })();
+  const gmul = (a, b) => (a && b) ? EXP[LOG[a] + LOG[b]] : 0;
+  function rsGenPoly(n){
+    let poly = [1];
+    for (let i = 0; i < n; i++) {
+      const next = new Array(poly.length + 1).fill(0);
+      for (let j = 0; j < poly.length; j++) { next[j] = gmul(poly[j], EXP[i]); next[j + 1] ^= poly[j]; }
+      poly = next;
+    }
+    return poly;
+  }
+  function rsEncode(data, ecLen){
+    const gen = rsGenPoly(ecLen), res = new Array(ecLen).fill(0);
+    for (let i = 0; i < data.length; i++) {
+      const factor = data[i] ^ res[0];
+      res.shift(); res.push(0);
+      if (factor) for (let j = 0; j < res.length; j++) res[j] ^= gmul(gen[j + 1] || 0, factor);
+    }
+    return res;
+  }
+  // 容量表 [总数据码字, L, M, Q, H]，L/M/Q/H = [块数, 每块数据码]
+  const CAP = [
+    [26,[1,19],[1,16],[1,13],[1,9]],[44,[1,34],[1,28],[1,22],[1,16]],
+    [70,[1,55],[1,44],[2,17],[2,13]],[100,[1,80],[2,32],[2,24],[4,9]],
+    [134,[1,108],[2,43],[2,15],[2,11]],[172,[2,68],[4,27],[4,19],[4,15]],
+    [196,[2,78],[4,31],[2,14],[4,13]],[242,[2,97],[2,38],[4,18],[4,14]],
+    [292,[2,116],[3,36],[4,16],[4,12]],[346,[2,68],[4,43],[6,19],[6,15]],
+    [404,[4,81],[1,50],[4,22],[3,12]],[466,[2,92],[6,36],[4,20],[7,14]],
+    [532,[4,107],[8,37],[8,20],[12,11]],[581,[3,115],[8,45],[11,10],[11,11]],
+    [655,[5,87],[8,47],[5,24],[11,11]],[733,[5,98],[8,45],[15,19],[7,11]],
+    [815,[1,107],[3,50],[1,24],[3,12]],[901,[5,120],[3,52],[15,24],[17,12]],
+    [991,[3,113],[3,54],[17,22],[17,11]],[1085,[3,107],[4,58],[17,19],[17,11]],
+    [1156,[4,116],[2,65],[17,18],[7,11]],[1258,[2,111],[4,64],[7,20],[11,12]],
+    [1364,[4,121],[4,67],[11,16],[11,12]],[1474,[3,117],[5,68],[11,24],[3,12]],
+    [1588,[5,106],[5,78],[3,18],[3,13]],[1706,[5,114],[5,79],[4,16],[10,14]],
+    [1828,[5,122],[8,69],[1,14],[3,15]],[1921,[3,135],[8,64],[5,17],[7,14]],
+    [2051,[5,150],[8,66],[6,18],[11,14]],[2185,[4,67],[6,73],[6,19],[7,14]],
+    [2323,[4,85],[7,74],[7,20],[7,14]],[2465,[5,109],[8,69],[5,21],[5,15]],
+    [2611,[5,120],[8,70],[7,22],[7,16]],[2761,[4,133],[6,75],[12,23],[12,17]],
+    [2876,[2,122],[6,73],[10,25],[6,17]],[3034,[6,135],[6,79],[10,23],[6,17]],
+    [3196,[6,150],[6,81],[6,25],[6,18]],[3362,[6,63],[6,83],[6,27],[6,18]],
+    [3532,[6,117],[6,85],[6,27],[6,18]],[3706,[6,106],[6,86],[6,28],[6,19]]];
+  const ALIGN = [[],[6,18],[6,22],[6,26],[6,30],[6,34],[6,22,38],[6,24,42],[6,26,46],
+    [6,28,50],[6,30,54],[6,32,58],[6,34,62],[6,26,46,66],[6,26,48,70],[6,26,50,74],
+    [6,30,54,78],[6,30,56,82],[6,30,58,86],[6,34,62,90],[6,28,50,72,94],[6,26,50,74,98],
+    [6,30,54,78,102],[6,28,54,80,106],[6,32,58,84,110],[6,30,58,86,114],[6,34,62,90,118],
+    [6,26,50,74,98,122],[6,30,54,78,102,126],[6,26,52,78,104,130],[6,30,56,82,108,134],
+    [6,34,60,86,112,138],[6,30,58,86,114,142],[6,34,62,90,118,146],[6,30,54,78,102,126,150],
+    [6,24,50,76,102,128,154],[6,28,54,80,106,132,158],[6,32,58,84,110,136,162],[6,26,54,82,110,138,166],
+    [6,30,58,86,114,142,170]];
+  const ECW = [[7,10,13,17],[10,16,22,28],[15,26,36,44],[20,36,52,64],[26,48,72,88],
+    [36,64,96,112],[40,72,108,130],[48,88,132,156],[60,110,160,192],[72,130,192,224],
+    [80,150,224,264],[96,176,260,308],[104,198,288,352],[120,216,320,384],
+    [132,240,360,432],[144,280,408,480],[168,308,448,532],[180,338,504,588],
+    [196,364,546,650],[224,416,600,700],[224,442,644,750],[252,476,690,816],
+    [270,504,750,900],[300,560,810,960],[312,588,870,1050],[336,644,952,1110],
+    [360,700,1020,1200],[390,728,1050,1260],[420,784,1140,1350],[450,812,1200,1440],
+    [480,868,1290,1530],[510,924,1350,1620],[540,980,1440,1710],[570,1036,1530,1800],
+    [600,1120,1680,1980],[630,1204,1770,2100],[660,1260,1860,2220],
+    [720,1316,1950,2310],[750,1372,2040,2430]];
+  const maskApply = (mask, r, c) => {
+    if (mask === 0) return (r + c) % 2 === 0;
+    if (mask === 1) return r % 2 === 0;
+    if (mask === 2) return c % 3 === 0;
+    if (mask === 3) return (r + c) % 3 === 0;
+    if (mask === 4) return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0;
+    if (mask === 5) return ((r * c) % 2 + (r * c) % 3) === 0;
+    if (mask === 6) return (((r * c) % 2 + (r * c) % 3) % 2) === 0;
+    return (((r + c) % 2 + (r * c) % 3) % 2) === 0;
+  };
+  const penalty = m => {
+    const n = m.length; let p = 0;
+    for (let r = 0; r < n; r++) { let run = 1; for (let c = 1; c < n; c++) { if (m[r][c] === m[r][c - 1]) { run++; if (run === 5) p += 3; else if (run > 5) p++; } else run = 1; } }
+    for (let c = 0; c < n; c++) { let run = 1; for (let r = 1; r < n; r++) { if (m[r][c] === m[r - 1][c]) { run++; if (run === 5) p += 3; else if (run > 5) p++; } else run = 1; } }
+    for (let r = 0; r < n - 1; r++) for (let c = 0; c < n - 1; c++) if (m[r][c] === m[r][c + 1] && m[r][c] === m[r + 1][c] && m[r][c] === m[r + 1][c + 1]) p += 3;
+    let dark = 0; for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (m[r][c]) dark++;
+    p += Math.floor(Math.abs(dark * 20 - n * n * 10) / (n * n)) * 10;
+    return p;
+  };
+
+  window.qrcode = function(typeNumber, errorLevel){
+    const eclMap = {L:0, M:1, Q:2, H:3};
+    this.errorLevel = eclMap[errorLevel] !== undefined ? eclMap[errorLevel] : 0;
+    this.data = [];
+    this.addData = function(s){ this.data.push(String(s)); return this; };
+    this.make = function(){
+      const bytes = [];
+      this.data.forEach(s => { for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c > 255) throw new Error('qrcode: 仅支持单字节字符（请用 ASCII 安装命令）'); bytes.push(c); } });
+      let ver = 1;
+      while (ver <= 40 && (4 + (ver < 10 ? 8 : 16) + bytes.length * 8) > CAP[ver - 1][0] * 8) ver++;
+      if (ver > 40) throw new Error('qrcode: 数据过长');
+      this.typeNumber = ver;
+      const cap = CAP[ver - 1], ecl = this.errorLevel, totalData = cap[0];
+      const spec = cap[1 + ecl];
+      const blocks = spec[0];
+      const ecLen = ECW[ver - 1][ecl];
+      const shortLen = Math.floor(totalData / blocks), longCount = totalData % blocks;
+      const dataBlocks = [];
+      for (let i = 0; i < blocks; i++) dataBlocks.push({ len: shortLen + (i < longCount ? 1 : 0), data: [], ec: [] });
+      const capacityBits = totalData * 8, bitBuf = [];
+      const pushBits = (val, n) => { for (let i = n - 1; i >= 0; i--) bitBuf.push((val >> i) & 1); };
+      pushBits(0x4, 4);                                    // Byte 模式指示符
+      pushBits(bytes.length, ver < 10 ? 8 : 16);
+      bytes.forEach(b => pushBits(b, 8));
+      pushBits(0, Math.min(4, capacityBits - bitBuf.length));
+      while (bitBuf.length % 8) pushBits(0, 1);
+      const pad = [0xec, 0x11]; let pi = 0;
+      while (bitBuf.length < capacityBits) pushBits(pad[pi++ % 2], 8);
+      let bitPos = 0;
+      dataBlocks.forEach(b => { for (let i = 0; i < b.len; i++) { let v = 0; for (let j = 0; j < 8; j++) v = (v << 1) | bitBuf[bitPos++]; b.data.push(v); } });
+      dataBlocks.forEach(b => { b.ec = rsEncode(b.data, ecLen); });
+      const seq = [];
+      const maxLen = Math.max.apply(null, dataBlocks.map(b => b.len));
+      for (let i = 0; i < maxLen; i++) dataBlocks.forEach(b => { if (i < b.len) seq.push(b.data[i]); });
+      for (let i = 0; i < ecLen; i++) dataBlocks.forEach(b => seq.push(b.ec[i]));
+      this.moduleCount = 17 + 4 * ver;
+      const n = this.moduleCount, m = [];
+      for (let r = 0; r < n; r++) { m[r] = []; for (let c = 0; c < n; c++) m[r][c] = null; }
+      const setF = (r, c, v) => { if (r >= 0 && r < n && c >= 0 && c < n) m[r][c] = v; };
+      const finder = (r0, c0) => { for (let r = -1; r < 8; r++) for (let c = -1; c < 8; c++) setF(r0 + r, c0 + c, (r >= 0 && r <= 6 && c >= 0 && c <= 6 && (r === 0 || r === 6 || c === 0 || c === 6 || (r >= 2 && r <= 4 && c >= 2 && c <= 4))) ? 1 : 0); };
+      finder(0, 0); finder(0, n - 7); finder(n - 7, 0);
+      const ap = ALIGN[ver - 1];
+      for (let i = 0; i < ap.length; i++) for (let j = 0; j < ap.length; j++) {
+        if ((i === 0 && j === 0) || (i === 0 && j === ap.length - 1) || (i === ap.length - 1 && j === 0)) continue;
+        const r0 = ap[i] - 2, c0 = ap[j] - 2;
+        for (let r = 0; r < 5; r++) for (let c = 0; c < 5; c++) if (m[r0 + r][c0 + c] === null) m[r0 + r][c0 + c] = (r === 0 || r === 4 || c === 0 || c === 4 || (r === 2 && c === 2)) ? 1 : 0;
+      }
+      for (let i = 8; i < n - 8; i++) { if (m[6][i] === null) m[6][i] = i % 2 === 0 ? 1 : 0; if (m[i][6] === null) m[i][6] = i % 2 === 0 ? 1 : 0; }
+      setF(n - 8, 8, 1);
+      // 骨架结构快照：finder/校正图形/时序轨/dark 模块/分隔符。
+      // 这些是规范固定图样，与数据和掩码无关；掩码评分后据此重建，
+      // 避免提前写入的格式信息位（依最终掩码才能确定）污染评分或残留脏格。
+      const skeleton = [];
+      for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (m[r][c] !== null) skeleton.push([r, c, m[r][c]]);
+      // 格式信息 BCH(15,5)，两副本；先放占位，掩码选定后重放
+      const bch = v => { let d = v << 10; const len = x => x.toString(2).length; while (len(d) > 10) d ^= 0x537 << (len(d) - 11); return ((v << 10) | d) ^ 0x5412; };
+      const putFmt = fmt => {
+        for (let i = 0; i < 15; i++) {
+          const bit = (fmt >> i) & 1;
+          if (i < 6) setF(i, 8, bit); else if (i === 6) setF(7, 8, bit); else setF(14 - i, 8, bit);
+          if (i < 8) setF(n - 1 - i, 8, bit); else setF(8, 14 - i + 1, bit);
+        }
+        setF(8, n - 8, 1);
+      };
+      putFmt(bch((this.errorLevel << 3)));
+      if (ver >= 7) {
+        const vb = v => { let d = v << 12; const len = x => x.toString(2).length; while (len(d) > 12) d ^= 0x1f25 << (len(d) - 13); return (v << 12) | d; };
+        const vbits = vb(ver);
+        for (let i = 0; i < 18; i++) { const bit = (vbits >> i) & 1, r = Math.floor(i / 3), c = i % 3 + n - 11; setF(r, c, bit); setF(c, r, bit); }
+      }
+      const resBits = [];
+      seq.forEach(b => { for (let i = 7; i >= 0; i--) resBits.push((b >> i) & 1); });
+      const dataCells = [];
+      let row = n - 1, inc = -1;
+      for (let c = n - 1; c > 0; c -= 2) {
+        if (c === 6) c = 5;
+        for (let i = 0; i < n; i++) {
+          for (let dc = 0; dc < 2; dc++) { const cc = c - dc; if (m[row][cc] === null) dataCells.push([row, cc]); }
+          row += inc;
+          if (row < 0 || row >= n) { row -= inc; inc = -inc; break; }
+        }
+      }
+      const applyData = (target, mask) => {
+        for (let i = 0; i < dataCells.length; i++) {
+          const r = dataCells[i][0], c = dataCells[i][1];
+          const bit = i < resBits.length ? resBits[i] : 0;
+          target[r][c] = maskApply(mask, r, c) ? 1 - bit : bit;
+        }
+      };
+      let bestMask = 0, bestScore = Infinity;
+      for (let mask = 0; mask < 8; mask++) {
+        const t = m.map(r => r.slice());
+        applyData(t, mask);
+        const score = penalty(t);
+        if (score < bestScore) { bestScore = score; bestMask = mask; }
+      }
+      // 最终：清场 → 骨架重建 → 数据 + 最优掩码 → 最终格式/版本信息
+      for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) m[r][c] = null;
+      skeleton.forEach(([r, c, v]) => { m[r][c] = v; });
+      applyData(m, bestMask);
+      putFmt(bch((this.errorLevel << 3) | bestMask));
+      // 校验位自检：finder 中心必须亮；失败说明 RS/交错/掩码实现有缺陷，
+      // 此时让 make() 抛错，向导二维码渲染自然回退为纯复制按钮，绝不展示坏码。
+      if (!m[3][3] || !m[0][0]) throw new Error('qrcode: 自检失败（finder 中心异常），请改用复制命令');
+      if (ver >= 7) {
+        const vb = v => { let d = v << 12; const len = x => x.toString(2).length; while (len(d) > 12) d ^= 0x1f25 << (len(d) - 13); return (v << 12) | d; };
+        const vbits = vb(ver);
+        for (let i = 0; i < 18; i++) { const bit = (vbits >> i) & 1, r = Math.floor(i / 3), c = i % 3 + n - 11; setF(r, c, bit); setF(c, r, bit); }
+      }
+      setF(n - 8, 8, 1);
+      this.modules = m;
+      return this;
+    };
+    this.isDark = (r, c) => !!this.modules[r][c];
+    this.getModuleCount = () => this.moduleCount;
+    return this;
+  };
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,1119 @@
+"""sessions / messages / profile / prompts / search 端点（M2：对话）。"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import logging
+import time
+import uuid
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Query
+from fastapi.responses import JSONResponse
+
+from . import backend, jsonl_store, session_meta
+from . import kimi_native_listing
+
+_WEEK = 7 * 86400
+
+
+def _jsonl_active_after_delete(scan: dict, meta: dict) -> bool:
+    """软删除的会话 jsonl 是否在删除之后仍有新活动。
+
+    deleted_at>0：mtime > deleted_at 即恢复；
+    deleted_at==0（旧数据无此键）：mtime 在最近 7 天内也恢复（一次性兜底）。"""
+    mtime = scan.get("mtime", 0.0)
+    deleted_at = meta.get("deleted_at") or 0.0
+    if deleted_at:
+        return mtime > deleted_at
+    return (time.time() - mtime) < _WEEK
+from .config import envelope
+
+# 注意：必须在进程启动后解析（launchd kickstart 后 BRIDGE_BACKEND 才确定），
+# 不能在 import 期固化 registry 引用
+def _registry():
+    return backend.registry()
+
+router = APIRouter(prefix="/api/v1")
+
+
+# ---------- 搜索（kimi 原生 /search 的 bridge 实现：标题 + 转录内容子串匹配） ----------
+
+def _snippet(text: str, query: str, radius: int = 60) -> str:
+    i = text.lower().find(query.lower())
+    if i < 0:
+        return ""
+    start = max(0, i - radius)
+    end = min(len(text), i + len(query) + radius)
+    return ("…" if start > 0 else "") + text[start:end].replace("\n", " ") + ("…" if end < len(text) else "")
+
+
+def _search_claude(query: str, page_size: int, scope: str = "all") -> list[dict]:
+    q = query.lower()
+    out: list[dict] = []
+    seen: set[str] = set()
+
+    def emit(s: dict, snippet: str):
+        if s["id"] in seen or len(out) >= page_size:
+            return
+        seen.add(s["id"])
+        meta = session_meta.get(s["id"])
+        out.append({
+            "session_id": s["id"],
+            "session_title": meta["title"] or s["title"] or s["last_prompt"][:50] or "（未命名会话）",
+            "workspace_id": s["workspace_id"],
+            "snippet": snippet,
+            "updated_at": s["updated_at"],
+        })
+
+    sessions = jsonl_store.list_sessions()  # 扫描缓存加持，未变更文件零开销
+    if scope == "title":
+        # 仅标题模式：只匹配展示标题（与 emit 的 session_title 同一字符串），跳过内容扫描
+        for s in sessions:
+            title = (session_meta.get(s["id"])["title"] or s["title"]
+                     or s["last_prompt"][:50] or "（未命名会话）")
+            if q in title.lower():
+                emit(s, _snippet(title, query))
+        return out
+    # 1) 标题/last_prompt 命中优先
+    for s in sessions:
+        text = " ".join([s["title"], s["last_prompt"]])
+        sn = _snippet(text, query)
+        if sn:
+            emit(s, sn)
+    # 2) 内容搜索：按最新在前逐文件扫原始行（JSON 转义不影响中文子串匹配），
+    #    每条会话取首个命中，凑满 page_size 即止
+    for s in sessions:
+        if len(out) >= page_size or s["id"] in seen:
+            continue
+        path = jsonl_store.find_session_file(s["id"])
+        if not path:
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if q not in line.lower():
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    msg = d.get("message") or {}
+                    parts = [b.get("text", "") for b in (msg.get("content") or [])
+                             if isinstance(b, dict) and b.get("type") == "text"]
+                    text = "\n".join(p for p in parts if p)
+                    sn = _snippet(text, query)
+                    if sn:
+                        emit(s, sn)
+                    break  # 每条会话一个命中即可
+        except OSError:
+            continue
+    return out
+
+
+async def _search_codex(query: str, page_size: int, scope: str = "all") -> list[dict]:
+    """codex 侧无本地转录可 grep：先标题/preview 匹配；scope!=title 且命中不足再对候选读消息补内容匹配。"""
+    res = await backend.list_sessions(page_size=200)
+    q = query.lower()
+    out = []
+    candidates = []
+    for t in res:
+        text = " ".join([t.get("title") or "", t.get("last_prompt") or ""])
+        sn = _snippet(text, query)
+        if sn:
+            out.append({
+                "session_id": t["id"],
+                "session_title": t.get("title") or t.get("last_prompt", "")[:50] or "（未命名会话）",
+                "workspace_id": t.get("workspace_id", ""),
+                "snippet": sn,
+                "updated_at": t.get("updated_at", ""),
+            })
+        elif scope != "title":
+            candidates.append(t)
+        if len(out) >= page_size:
+            break
+    if scope != "title":
+        for t in candidates:
+            if len(out) >= page_size:
+                break
+            try:
+                page = await backend.read_messages(t["id"], page_size=50)
+                for m in page[0]:
+                    sn = _snippet(m.get("text", ""), query)
+                    if sn:
+                        out.append({
+                            "session_id": t["id"],
+                            "session_title": t.get("title") or "（未命名会话）",
+                            "workspace_id": t.get("workspace_id", ""),
+                            "snippet": sn,
+                            "updated_at": t.get("updated_at", ""),
+                        })
+                        break
+            except Exception:
+                continue
+    return out[:page_size]
+
+
+def _search_kimi(query: str, page_size: int, scope: str = "all") -> list[dict]:
+    """FIX-20261121-6：kimi 会话搜索——标题（session_meta）+ 桥存消息档内容。
+
+    此前 kimi 落入 _search_claude 扫 claude jsonl，kimi 会话（ACP 自存、
+    桥侧只有 session_meta + BRIDGE_DIR/messages 消息档）永远搜不到。"""
+    from .config import BRIDGE_DIR
+    q = query.lower()
+    out: list[dict] = []
+    seen: set[str] = set()
+    metas = [m for m in session_meta.list_all() if not m["deleted"]]
+
+    def emit(m: dict, snippet: str):
+        if m["session_id"] in seen or len(out) >= page_size:
+            return
+        seen.add(m["session_id"])
+        out.append({
+            "session_id": m["session_id"],
+            "session_title": m["title"] or "（未命名会话）",
+            "workspace_id": ("__agent_dispatch__" if m["owner_agent_id"]
+                             else m["workspace_id"] or ""),
+            "snippet": snippet,
+            "updated_at": datetime.fromtimestamp(
+                m["_mtime"] or m["created_at"] or time.time(),
+                timezone.utc).isoformat(),
+        })
+
+    # 1) 标题命中优先
+    for m in metas:
+        if sn := _snippet(m["title"] or "", query):
+            emit(m, sn)
+    # 2) 内容搜索：BRIDGE_DIR/messages/{sid}.jsonl 逐行扫（桥存消息档）
+    if scope != "title" and len(out) < page_size:
+        msg_dir = BRIDGE_DIR / "messages"
+        for m in metas:
+            if len(out) >= page_size or m["session_id"] in seen:
+                continue
+            path = msg_dir / f"{m['session_id']}.jsonl"
+            try:
+                with path.open("r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if q not in line.lower():
+                            continue
+                        try:
+                            d = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        text = "\n".join(
+                            b.get("text", "") for b in (d.get("content") or [])
+                            if isinstance(b, dict) and b.get("type") == "text")
+                        if sn := _snippet(text, query):
+                            emit(m, sn)
+                        break
+            except OSError:
+                continue
+    return out[:page_size]
+
+
+@router.post("/search")
+async def search(body: dict):
+    """kimi 原生 /search 的 bridge 版：标题 + 内容子串搜索（app 依赖此端点跨主机搜索）。
+    scope="title" 仅搜标题（跳过内容扫描，官方 kimi 服务端不识别该字段时由 app 端过滤）。"""
+    query = (body.get("query") or "").strip()
+    page_size = min(int(body.get("page_size") or 20), 50)
+    scope = (body.get("scope") or "all").lower()
+    if not query:
+        return envelope({"items": []})
+    if backend.is_codex():
+        items = await _search_codex(query, page_size, scope)
+    elif backend.is_kimi():
+        items = await asyncio.to_thread(_search_kimi, query, page_size, scope)
+    else:
+        items = await asyncio.to_thread(_search_claude, query, page_size, scope)
+    return envelope({"items": items, "total": len(items)})
+
+
+# ---------- kimi 同店双视图：native 存量进列表（origin=native/bridge） ----------
+
+def _origin_of(m: dict, sid: str) -> str:
+    """桥自建（bridge_meta 有档，meta.origin 打标 bridge_owned）→ bridge；
+    其余 native 存量 → native。"""
+    if m.get("origin") == "bridge_owned":
+        return "bridge"
+    if m.get("origin"):
+        return m["origin"]
+    if (m.get("kimi_adapter") or "").startswith("kimi-agent-sdk"):
+        return "bridge"
+    return "native"
+
+
+@router.get("/sessions")
+async def list_sessions(
+    page_size: int = Query(50),
+    include_archive: bool = Query(False),
+    exclude_empty: bool = Query(False),
+    archived_only: bool = Query(False),
+    deleted_only: bool = Query(False),
+):
+    def _filter(archived: bool, deleted: bool) -> bool:
+        """会话是否应出现在当前查询结果里：
+        deleted_only → 只回 deleted；archived_only → archived 且未 deleted；
+        主列表 → 排除 archived 与 deleted（include_archive=true 时可带 archived）"""
+        if deleted_only:
+            return deleted
+        if deleted:
+            return False
+        if archived_only:
+            return archived
+        return include_archive or not archived
+
+    if backend.is_kimi():
+        # kimi ACP 会话只存在于 session_meta + 内存 registry（不落 claude jsonl），
+        # 列表全量走 meta（修复：此前落入 claude jsonl 扫描分支，返回的是 9100 的会话表）
+        items = []
+        reg = _registry()
+        # NATIVE-BUSY 2026-11-27：native 会话忙闲/待交互由原生服务持有，
+        # 桥 registry 只看得见桥发起的 turn——批量合并原生状态表，修复
+        # 双端 app 列表"运行中"标识缺失（一直显示空闲）。失败回空表不拖垮列表。
+        from . import kimi_native_proxy as _knp
+        try:
+            native_states = await asyncio.to_thread(_knp.list_session_states)
+        except Exception:
+            native_states = {}
+
+        def _native_busy(sid: str) -> bool:
+            act = (native_states.get(sid) or {}).get("activity") or ""
+            return bool(act) and act != "idle"
+
+        def _merged_pending(sid: str) -> str:
+            p = reg.pending_interaction(sid)
+            if p != "none":
+                return p
+            np_ = (native_states.get(sid) or {}).get("pending_interaction") or "none"
+            return np_ if np_ in ("approval", "question") else "none"
+
+        native_by_id = {n["id"]: n for n in kimi_native_listing.scan()}
+        for m in session_meta.list_all():
+            if not _filter(m["archived"], m["deleted"]):
+                continue
+            sid = m["session_id"]
+            origin = _origin_of(m, sid)
+            if origin == "native" and sid in getattr(reg, "sessions", {}):
+                origin = "bridge"
+            title = m["title"]
+            if not title and not m["title_pinned"]:
+                # 标题首锁（2026-11-27）：meta 无标题的 native 会话回落
+                # native 当前值并播种——覆盖"先建 meta（空标题）后进列表"
+                # 的窗口，与 native 分支播种同口径。
+                n = native_by_id.get(sid)
+                if n and n["title"]:
+                    title = session_meta.seed_native_title(
+                        sid, n["title"])["title"]
+            items.append(
+                {
+                    "id": sid,
+                    "title": title or "（未命名会话）",
+                    "last_prompt": "",  # kimi v1 转录自存于 kimi 侧，bridge 无 last_prompt
+                    "updated_at": datetime.fromtimestamp(
+                        m["_mtime"] or m["created_at"] or time.time(), timezone.utc
+                    ).isoformat(),
+                    "busy": reg.busy(sid) or _native_busy(sid),
+                    "workspace_id": (
+                        "__agent_dispatch__" if m["owner_agent_id"]
+                        else m["workspace_id"] or ""
+                    ),
+                    "dispatch_id": m["dispatch_id"],
+                    "pending_interaction": _merged_pending(sid),
+                    "origin": origin,
+                }
+            )
+        # 同店双视图（2026-11-24）：SDK 会话与 native 同落 ~/.kimi-code，
+        # native 存量不在 bridge_meta——扫 ~/.kimi-code 档案求并集。
+        # 同 ID 去重 meta 优先（信息更全：workspace_id/dispatch/title 覆盖）；
+        # meta 未打标 origin 且已注册 SDK 会话 → bridge（native 列表整店
+        # 端出时同 ID 双出现，靠 origin 供 app 合并）。
+        # HOTFIX 2026-11-25：meta 档 updated_at 也会过期——会话被 native
+        # 进程（:58627）续跑时桥看不见，meta._mtime 冻结在注册时刻，
+        # 活跃对话沉底（主控对话实证）。meta 命中 native 档案时取时间较大者。
+        for it in items:
+            n = native_by_id.get(it["id"])
+            if n and n["updated_at"]:
+                from datetime import datetime as _dt
+                cur = _dt.fromisoformat(it["updated_at"]).timestamp()
+                if n["updated_at"] > cur:
+                    it["updated_at"] = _dt.fromtimestamp(
+                        n["updated_at"], timezone.utc).isoformat()
+        seen_ids = {i["id"] for i in items}
+        for n in native_by_id.values():
+            if n["id"] in seen_ids:
+                continue
+            # 标题首锁（2026-11-27）：native 首次进列表时把当时的 native
+            # 标题播种进 meta；此后列表以 meta 为准——kimi CLI 周期性重写
+            # native 标题（state.json custom_title），桥不跟随。meta 无标题
+            # 时（空标题未播种成功/解锁后）才回落 native 当前值。
+            meta = session_meta.seed_native_title(n["id"], n["title"])
+            origin = _origin_of(meta, n["id"])
+            if origin == "native" and n["id"] in getattr(reg, "sessions", {}):
+                origin = "bridge"
+            if origin == "native" and not _filter(n["archived"], False):
+                continue
+            items.append({
+                "id": n["id"],
+                "title": meta["title"] or n["title"] or "（未命名会话）",
+                "last_prompt": n["last_prompt"],
+                "updated_at": datetime.fromtimestamp(
+                    n["updated_at"] or time.time(), timezone.utc).isoformat(),
+                "busy": reg.busy(n["id"]) or _native_busy(n["id"]),
+                "workspace_id": "",
+                "dispatch_id": "",
+                "pending_interaction": _merged_pending(n["id"]),
+                "origin": origin,
+            })
+        items.sort(key=lambda x: x["updated_at"], reverse=True)
+        return envelope({"items": items[:page_size], "total": len(items)})
+    if backend.is_codex():
+        items = await backend.list_sessions(
+            page_size, include_archive, archived_only, deleted_only)
+        return envelope({"items": items, "total": len(items)})
+    if backend.is_kimi():
+        # kimi（ACP 子进程会话）无 jsonl：从桥侧 session_meta 全量列。
+        # 热修 2026-11-16：此前落入下方 claude jsonl 分支，错返回 claude 会话表
+        # （两桥列表逐条相同已证实），kimi 派工会话永不出现、无法归调度区。
+        # FIX-6 将带测试的完整版合入，本分支行为以彼为准。
+        items = []
+        for f in session_meta.SESSIONS_META_DIR.glob("*.json"):
+            m = session_meta.get(f.stem)
+            if not m or not _filter(m["archived"], m["deleted"]):
+                continue
+            try:
+                mtime = f.stat().st_mtime
+            except OSError:
+                mtime = m.get("created_at") or 0
+            items.append({
+                "id": f.stem,
+                "title": m.get("title") or "（未命名会话）",
+                "last_prompt": "",
+                "updated_at": datetime.fromtimestamp(
+                    mtime, timezone.utc).isoformat(),
+                "busy": _registry().busy(f.stem),
+                "workspace_id": ("__agent_dispatch__" if m.get("owner_agent_id")
+                                 else (m.get("workspace_id") or "")),
+                "dispatch_id": m.get("dispatch_id") or "",
+                "pending_interaction": _registry().pending_interaction(f.stem),
+            })
+        items.sort(key=lambda x: x["updated_at"], reverse=True)
+        return envelope({"items": items[:page_size], "total": len(items)})
+    items = []
+    for s in jsonl_store.list_sessions():
+        meta = session_meta.get(s["id"])
+        if meta["deleted"] and _jsonl_active_after_delete(s, meta):
+            # 软删除后 jsonl 仍有新活动（如 claude CLI 里继续活跃）→ 自动恢复，
+            # 避免"主列表过滤 deleted → app 里彻底消失"的幽灵丢失（事故 2026-11-12）
+            meta = session_meta.update(s["id"], deleted=False, deleted_at=0.0)
+            logging.getLogger("uvicorn").warning(
+                "auto-restore deleted session %s (jsonl mtime > deleted_at)", s["id"])
+        if not _filter(meta["archived"], meta["deleted"]):
+            continue
+        items.append(
+            {
+                "id": s["id"],
+                "title": meta["title"] or s["title"],
+                "last_prompt": s["last_prompt"],
+                "updated_at": s["updated_at"],
+                "busy": _registry().busy(s["id"]),
+                "workspace_id": (
+                    "__agent_dispatch__" if meta["owner_agent_id"] else s["workspace_id"]
+                ),
+                "dispatch_id": session_meta.get(s["id"])["dispatch_id"],
+                "pending_interaction": _registry().pending_interaction(s["id"]),
+                "origin": _origin_of(session_meta.get(s["id"]), s["id"]),
+            }
+        )
+    # bridge 侧新建但尚无 jsonl 的会话（M2 才有内容）；按当前查询模式同样过滤 archived/deleted
+    known = {s["id"] for s in items}
+    for f in session_meta.SESSIONS_META_DIR.glob("*.json"):
+        sid = f.stem
+        if sid in known:
+            continue
+        m = session_meta.get(sid)
+        if not _filter(m["archived"], m["deleted"]):
+            continue
+        items.append(
+            {
+                "id": sid,
+                "title": m["title"],
+                "last_prompt": "",
+                "updated_at": datetime.fromtimestamp(
+                    m["created_at"] or time.time(), timezone.utc
+                ).isoformat(),
+                "busy": False,
+                "workspace_id": (
+                    "__agent_dispatch__" if m["owner_agent_id"] else m["workspace_id"]
+                ),
+                "dispatch_id": m["dispatch_id"],
+                "pending_interaction": _registry().pending_interaction(sid),
+                "origin": _origin_of(m, sid),
+            }
+        )
+    items = items[:page_size]
+    return envelope({"items": items, "total": len(items)})
+
+
+@router.post("/sessions")
+async def create_session(body: dict):
+    cwd = ((body.get("metadata") or {}).get("cwd")) or ""
+    want_worktree = bool((body.get("metadata") or {}).get("worktree"))
+    if want_worktree and not cwd:
+        return envelope({}, code=40001, msg="worktree 模式必须提供 cwd")
+    if backend.is_codex():
+        if want_worktree:
+            # codex 同样走 session_meta：先建 worktree，把 worktree 路径作为会话 cwd。
+            # 注意 codex 后端自建 tid（id 不是请求方的），worktree meta 需从临时 sid 迁到 tid
+            from . import worktree
+            tmp_sid = str(uuid.uuid4())
+            try:
+                info = await asyncio.to_thread(worktree.create, tmp_sid, cwd)
+            except worktree.WorktreeError as e:
+                return envelope({}, code=40001, msg=str(e))
+            res = await backend.create_session(
+                info["path"] or cwd, body.get("workspace_id") or "")
+            tid = res.get("id") or ""
+            m = session_meta.get(tmp_sid)
+            session_meta.update(
+                tid, ws_id=m["ws_id"], worktree_path=m["worktree_path"],
+                worktree_branch=m["worktree_branch"], worktree_base=m["worktree_base"],
+                worktree_state=m["worktree_state"], host_id=m["host_id"],
+                backend=os.environ.get("BRIDGE_BACKEND", "codex"),
+                dispatch_id=(body.get("metadata") or {}).get("dispatch_id") or "",
+                owner_agent_id=(body.get("metadata") or {}).get("owner_agent_id") or "",
+                # 展示标题随建会话带入：派工会话以任务标题命名，避免首条
+                # prompt 前缀（工作目录铁律）同质化无法辨认（2026-11-17）
+                title=(body.get("metadata") or {}).get("title") or "",
+                # 权限档必须随迁：claude 路径已带，此处缺失导致调度器放权
+                # （auto）被重置 manual → 接工对话每步人工批准（2026-11-16 事故）
+                permission_mode=(body.get("metadata") or {}).get("permission_mode")
+                or "manual",
+            )
+            (session_meta.SESSIONS_META_DIR / f"{tmp_sid}.json").unlink(missing_ok=True)
+            return envelope(res)
+        # codex 非 worktree 建会话（返工续现场等 plain 路径）：元数据必须落库——
+        # 否则 owner/dispatch 标记丢失，派工会话漏进普通区（2026-11-17 事故）
+        res = await backend.create_session(cwd, body.get("workspace_id") or "")
+        tid = (res or {}).get("id") or ""
+        md = body.get("metadata") or {}
+        if tid:
+            session_meta.update(
+                tid, cwd=cwd, created_at=time.time(),
+                backend=os.environ.get("BRIDGE_BACKEND", "codex"),
+                dispatch_id=md.get("dispatch_id") or "",
+                owner_agent_id=md.get("owner_agent_id") or "",
+                title=md.get("title") or "",
+                permission_mode=md.get("permission_mode") or "manual",
+            )
+        return envelope(res)
+    workspace_id = body.get("workspace_id") or (
+        jsonl_store.workspace_id_of(cwd) if cwd else ""
+    )
+    sid = str(uuid.uuid4())
+    if want_worktree:
+        from . import worktree
+        try:
+            await asyncio.to_thread(worktree.create, sid, cwd)
+        except worktree.WorktreeError as e:
+            # worktree.create 失败路径会在 meta 留 failed 态记录；会话本身未建成，
+            # 删掉 meta 防污染会话列表（审计现场在 ops.jsonl 里保留）
+            (session_meta.SESSIONS_META_DIR / f"{sid}.json").unlink(missing_ok=True)
+            return envelope({}, code=40001, msg=str(e))
+    session_meta.update(
+        sid, workspace_id=workspace_id, cwd=cwd, created_at=time.time(),
+        backend=os.environ.get("BRIDGE_BACKEND", "claude"),
+        dispatch_id=(body.get("metadata") or {}).get("dispatch_id") or "",
+        owner_agent_id=(body.get("metadata") or {}).get("owner_agent_id") or "",
+        title=(body.get("metadata") or {}).get("title") or "",
+        # 创建时带入权限档：app 侧后续任何发消息都沿用此档，
+        # 防止调度器放权会话被 app 的 manual 默认重建（每步确认事故）
+        permission_mode=(body.get("metadata") or {}).get("permission_mode") or "manual",
+    )
+    return envelope(
+        {
+            "id": sid,
+            "title": (body.get("metadata") or {}).get("title") or "",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "workspace_id": workspace_id,
+        }
+    )
+
+
+# ---------- E1 worktree ----------
+
+@router.get("/sessions/{session_id}/worktree")
+async def get_worktree(session_id: str, file: str = Query(""),
+                       files_only: bool = Query(False)):
+    """inspect + workspace diff：state/branch/base/文件级统计/untracked/冲突/patch。
+
+    patch 超预算时 truncated=true 且 patch=null（不回半截 patch），用 file 参数逐文件取。
+    files_only=true 只回 stat 不回 patch（省流量，手机端 L1 摘要用）。
+    """
+    from . import worktree
+    try:
+        d = await asyncio.to_thread(worktree.diff, session_id, file)
+        if files_only:
+            d["patch"] = None
+        summary = {
+            "changed_files": [{"path": f["path"], "add": f["add"], "del": f["del"]}
+                              for f in d.get("files", [])],
+            "total_add": sum(f["add"] or 0 for f in d.get("files", [])),
+            "total_del": sum(f["del"] or 0 for f in d.get("files", [])),
+            "untracked_count": len(d.get("untracked", [])),
+        }
+        d["summary"] = summary
+        return envelope(d)
+    except worktree.WorktreeError as e:
+        return envelope({}, code=40404, msg=str(e))
+
+
+@router.post("/sessions/{session_id}/worktree:close")
+async def close_worktree(session_id: str, body: dict):
+    """安全销毁：busy 拒；默认拒绝销毁仍有未交付内容（改动/untracked/未汇流提交）的工作区。
+
+    push=true 先 push 再销毁；分支仅在已 push 后才删（分支是业务成果，不随销毁自动删）。
+    """
+    from . import worktree
+    if _registry().busy(session_id):
+        return envelope({}, code=40912, msg="会话忙碌中，停止任务后再销毁工作区")
+    try:
+        return envelope(await asyncio.to_thread(
+            worktree.close, session_id,
+            force=bool((body or {}).get("force", False)),
+            do_push=bool((body or {}).get("push", False))))
+    except worktree.WorktreeError as e:
+        return envelope({}, code=40911, msg=str(e))
+
+
+@router.get("/sessions/{session_id}")
+async def get_session(session_id: str):
+    # backend 归属：claude/codex 共享 session meta 池，"会话存在"跨后端失真
+    # （2026-11-17 路由漂移事故），调度器重派须以此字段校验归属
+    meta_backend = session_meta.get(session_id).get("backend") or ""
+    # 不回落进程身份：共享 meta 池下"查不到归属"必须如实报未知，
+    # 否则 codex 桥会把无标记的 claude 会话说成自己的（2026-11-17 二次事故）
+    owned = meta_backend
+    if backend.is_codex():
+        tokens, limit = await backend.session_usage(session_id)
+        return envelope({"id": session_id, "backend": owned,
+                         "busy": _registry().busy(session_id),
+                         "usage": {"context_tokens": tokens, "context_limit": limit}})
+    tokens, limit = jsonl_store.session_usage(session_id)
+    # busy：调度器监控/完成检测依赖此字段——曾缺失导致 session_info 永远
+    # busy=False → 租约永不续期 + 完成翻转永不触发（2026-11-18 AUTO-1
+    # lease_expired 异常根因）。claude 走统一注册表，与列表端点同源。
+    # NATIVE-BUSY 2026-11-27：kimi native 会话忙闲以原生服务为准（同列表端点）。
+    native_busy = False
+    if backend.is_kimi():
+        from . import kimi_native_proxy as _knp
+        try:
+            _st = (await asyncio.to_thread(_knp.list_session_states)).get(session_id) or {}
+            _act = _st.get("activity") or ""
+            native_busy = bool(_act) and _act != "idle"
+        except Exception:
+            native_busy = False
+    return envelope(
+        {"id": session_id, "backend": owned,
+         "busy": _registry().busy(session_id) or native_busy,
+         "usage": {"context_tokens": tokens, "context_limit": limit}}
+    )
+
+
+@router.get("/sessions/{session_id}/messages")
+async def get_messages(
+    session_id: str,
+    page_size: int = Query(100),
+    before_id: str | None = Query(None),
+):
+    if backend.is_codex():
+        items, raw = await backend.read_messages(session_id, page_size, before_id)
+        return envelope({"items": items, "raw_count": raw})
+    if backend.is_kimi():
+        # HOTFIX 2026-11-25：native 档案在 ~/.kimi-code 的会话走 canonical
+        # 快路径——旧链 KimiSdkSession.read_messages→sdk_history 每次全量
+        # 解析 102MB wire（11-14s/请求，事件循环全阻塞，app"经常卡死"实证）。
+        # wire_canonical.read_page 毫秒级且格式即 A 正典版。
+        from . import wire_canonical as _wc
+        _dir = _wc.find_session_dir(session_id)
+        _wire = _dir / "agents" / "main" / "wire.jsonl"
+        if _dir is not None and _wire.is_file():
+            try:
+                def _read_page_sync():
+                    _records = _wc.parse_native_wire_cached(_wire)
+                    return _wc.read_page(_records, page_size=page_size or 100,
+                                         before_id=before_id)
+                # 必须离开事件循环：冷扫/大批次解析可达 10-19s（103MB 主控
+                # 会话实证），同步执行会冻结全桥——prompts 发送排队 30s 超时
+                # （mac 端"发送失败"实证）、WS/健康检查全灭。
+                recs, total = await asyncio.to_thread(_read_page_sync)
+                return envelope({"items": recs, "raw_count": total})
+            except Exception:
+                pass  # 回落旧链
+        # FIX-9102C：ACP 消息档（桥自存，见 KimiSession.read_messages）优先，
+        # 老会话无档回落 wire.jsonl 翻译。
+        sess = _registry().get(session_id)
+        if hasattr(sess, "read_messages"):
+            items, raw = await sess.read_messages(page_size, before_id)
+        else:
+            from . import kimi_messages
+            items, raw = kimi_messages.read_messages(session_id, page_size,
+                                                     before_id)
+        return envelope({"items": items, "raw_count": raw})
+    items, raw = jsonl_store.read_messages(session_id, page_size, before_id)
+    return envelope({"items": items, "raw_count": raw})
+
+
+# ---------- kimi-native-proxy-01：native 会话代理转发 ----------
+
+async def _route_native_prompt(session_id: str, content: list, body: dict):
+    """native 会话 → 代理转发原生服务；bridge/SDK 会话 → None（走原路径）。
+
+    路由判定（满足任一即 native）：
+    1. 活跃锁被 native 进程持有（kimi_native_lock 探针）——原生持有
+       = 原生能续，正因如此才走代理（替代旧 409 拒绝语义）；
+    2. origin=native：bridge_meta 打标 native，或 meta 未打标且
+       （~/.kimi-code 档案扫描命中 或 原生服务确认存在该会话）。
+
+    失败兜底：原生不可达/超时 → HTTP 503；原生 5xx → 同状态透传；
+    原生 4xx → HTTP 502 带原生 msg。任何失败都绝不回落 SDK（回落即
+    空壳，2026-11-27 实证）。
+    """
+    from . import kimi_native_lock, kimi_native_proxy
+    from . import wire_canonical as _wc
+    _wc_find_session_dir = _wc.find_session_dir
+    holder = kimi_native_lock.native_holder(session_id)
+    if holder is None:
+        meta = session_meta.get(session_id)
+        if _origin_of(meta, session_id) != "native":
+            return None
+        # meta 未打标的存量会话：SDK 注册表已接管（bridge 会话）则不走代理。
+        # HOTFIX-2 2026-11-27：注册表存在性会被失败尝试"投毒"（首次漏判
+        # 建 SDK 对象后，后续请求全被本条短路回 SDK→防御 500，主控会话
+        # 实证）。真 native 会话有 agents/main/wire.jsonl（SDK 空壳只有
+        # context.jsonl）——有真 wire 档案时注册表存在不作数。
+        _d = _wc_find_session_dir(session_id)
+        _has_native_wire = bool(
+            _d and (_d / "agents" / "main" / "wire.jsonl").is_file())
+        if (not meta.get("origin")
+                and session_id in getattr(_registry(), "sessions", {})
+                and not _has_native_wire):
+            return None
+        known = (any(n["id"] == session_id
+                     for n in kimi_native_listing.scan())
+                 or kimi_native_proxy.get_session(session_id) is not None
+                 # HOTFIX 2026-11-27：与空壳防御同口径——档案目录存在即
+                 # native。scan() TTL 缓存/原生服务瞬时不可达曾致路由
+                 # 漏判回落 SDK 被防御 500（主控会话用户实证），权威
+                 # 判定（目录存在性）必须参与路由。
+                 or _wc_find_session_dir(session_id) is not None)
+        if not known:
+            return None
+    try:
+        # 模式优先级：prompt 显式带 > 桥 meta（用户曾在 app 显式设置）> 省略
+        # （原生保持 CLI 侧所设）。此前缺省强灌 "manual"——CLI 设的放权被
+        # 每条 app 消息打回"始终询问"（2026-11-28 owner 实证）。
+        _meta = session_meta.get(session_id)
+        _mode = (body.get("permission_mode")
+                 or (_meta["permission_mode"] if _meta.get("permission_mode_set") else ""))
+        _status, parsed = await asyncio.to_thread(
+            kimi_native_proxy.send_prompt,
+            session_id, content,
+            (body.get("model") or "").strip(),
+            _mode)
+    except kimi_native_proxy.NativeProxyError as e:
+        log = logging.getLogger("uvicorn")
+        if e.status is None:
+            log.warning("native proxy unreachable for %s: %s",
+                        session_id, e.detail)
+            return JSONResponse(
+                status_code=503,
+                content=envelope(
+                    {"status": "native_unreachable"},
+                    code=50301,
+                    msg="原生 kimi 服务不可达，native 会话暂时无法续聊，"
+                        "请稍后重试（未走 SDK，避免空壳）"))
+        if e.status >= 500:
+            log.warning("native proxy %s for %s: %s",
+                        e.status, session_id, e.detail)
+            return JSONResponse(
+                status_code=e.status,
+                content=envelope(
+                    {"status": "native_error", "native_status": e.status},
+                    code=50201,
+                    msg=f"原生 kimi 服务错误（{e.status}），未走 SDK，避免空壳"))
+        # 原生 4xx（如 40001 参数校验）：透传原生 msg
+        native_msg = getattr(e, "parsed", {}).get("msg") or e.detail
+        return JSONResponse(
+            status_code=502,
+            content=envelope(
+                {"status": "native_rejected", "native_status": e.status},
+                code=50202,
+                msg=f"原生服务拒绝：{native_msg}"))
+    # 原生已受理（status: running/queued）：透传原生响应 data
+    data = parsed.get("data") if isinstance(parsed, dict) else None
+    if isinstance(data, dict):
+        data.setdefault("status", "running")
+        data["via"] = "native_proxy"
+        return envelope(data)
+    return envelope({"status": "running", "via": "native_proxy"})
+
+
+@router.post("/sessions/{session_id}/prompts")
+async def send_prompt(session_id: str, body: dict):
+    """发送 prompt。busy 时入队；image 块 file_id → base64 注入。"""
+    from . import filecache
+    content = []
+    for b in body.get("content") or []:
+        if not isinstance(b, dict):
+            continue
+        if b.get("type") == "text":
+            content.append(b)
+        elif b.get("type") == "image":
+            src = b.get("source") or {}
+            fid = src.get("file_id", "")
+            if src.get("kind") == "file" and fid:
+                try:
+                    data, mime = filecache.load(fid)
+                    import base64
+                    content.append({"type": "image", "source": {
+                        "type": "base64", "media_type": mime,
+                        "data": base64.b64encode(data).decode()}})
+                except FileNotFoundError:
+                    continue
+    if not content:
+        return envelope({"status": "error"}, code=40000, msg="empty content")
+    # kimi-native-proxy-01（2026-11-27 owner e2e 定案）：native 会话续聊
+    # 走代理转发原生服务。格式鸿沟实证：SDK 会话（context.jsonl）与
+    # native 会话（agents/main/wire.jsonl）不同构，Session.resume(native ID)
+    # 静默建 7 行空壳（零历史）。故：
+    # - origin=native（或活跃锁被 native 持有——原生持有=原生能续）→
+    #   代理转发原生服务（:58627 拥有会话与格式，续聊天经地义）；
+    # - 原生服务不可达/超时/5xx → 明确 503/409 报错，绝不回落 SDK 空壳；
+    # - origin=bridge 的 SDK 自建会话维持 SDK resume 现状不变。
+    if backend.is_kimi():
+        routed = await _route_native_prompt(session_id, content, body)
+        if routed is not None:
+            return routed
+    # kimi 无 ai-title 机制：首条 prompt 自动命名（claude 由 jsonl ai-title 提供），
+    # 否则桥会话永远"（未命名）"（2026-11-17 店小虾三单事故）
+    if backend.is_kimi():
+        # 防污染（2026-11-27）：仅桥自建（非 native）会话生效——native 走
+        # 代理后本不触发（上方已 return），此处加防御断言；且 title_pinned
+        # 的用户显式命名绝不被覆盖（空壳 bug 期间用户命令文本曾被写进
+        # meta 标题，数据污染前科）。
+        # 断言口径：meta 有档、判定为 native 且不在 SDK registry——即
+        # _route_native_prompt 本应代理却漏判到达此处的会话。bridge_owned
+        # 打标（同店档案存在也合法）与全新会话（meta 无档的新建场景）
+        # 均不算 native 证据。
+        m = session_meta.get(session_id)
+        if session_meta.exists(session_id):
+            assert not (
+                _origin_of(m, session_id) == "native"
+                and session_id not in getattr(_registry(), "sessions", {})
+            ), \
+                f"auto-name must not run for native session {session_id}"
+        if not m.get("title") and not m.get("title_pinned"):
+            first_txt = next((b.get("text", "") for b in content
+                              if b.get("type") == "text" and b.get("text")), "")
+            if first_txt:
+                session_meta.update(session_id, title=first_txt.split("\n")[0][:30])
+    sess = _registry().get(session_id)
+    status = await sess.send(
+        content=content,
+        model=body.get("model") or "",
+        plan_mode=bool(body.get("plan_mode", False)),
+        # prompt 显式带 > 桥 meta（app 显式设置过）> manual（SDK 会话无 CLI 侧）
+        permission_mode=body.get("permission_mode") or (
+            session_meta.get(session_id)["permission_mode"]
+            if session_meta.get(session_id).get("permission_mode_set") else "manual"),
+    )
+    return envelope({"status": status})
+
+
+@router.post("/sessions/{session_id}/prompts:steer")
+async def steer_prompts(session_id: str, body: dict):
+    prompt_ids = body.get("prompt_ids")
+    if (not isinstance(prompt_ids, list) or not prompt_ids
+            or not all(isinstance(pid, str) and pid for pid in prompt_ids)):
+        return envelope(code=40001,
+                        msg="prompt_ids must be a non-empty array of strings")
+    sess = _registry().sessions.get(session_id)
+    if not sess:
+        return envelope(code=40001, msg="no active turn to steer")
+    steered, msg = await sess.steer(prompt_ids)
+    if msg:
+        # kimi 排队注入：成功也带说明（无 mid-turn，当前轮结束后自动续发），
+        # steered 非空即视为成功，回 status:queued + position 供 app 显示
+        # "排队中（当前轮结束后自动注入）"；claude/codex 契约不变
+        # （msg 仅在失败时非空）。
+        if backend.is_kimi() and steered:
+            position = next(
+                (i + 1 for i, q in enumerate(sess.queue)
+                 if q.get("prompt_id") == steered[0]), 1)
+            return envelope({"steered": True, "prompt_ids": steered,
+                             "status": "queued", "position": position,
+                             "note": msg})
+        return envelope(code=40001, msg=msg)
+    return envelope({"steered": True, "prompt_ids": steered})
+
+
+@router.post("/sessions/{session_id}:undo")
+async def undo_session(session_id: str, body: dict):
+    count = int((body or {}).get("count", 1))
+    if backend.is_codex() or backend.is_kimi():
+        ok, msg = await backend.undo(session_id, count)
+        return envelope({"msg": msg}, code=0 if ok else 40911, msg="" if ok else msg)
+    sess = _registry().sessions.get(session_id)
+    if sess:
+        await sess.stop()  # 必须先停进程再动 jsonl
+        _registry().sessions.pop(session_id, None)
+    ok, msg = jsonl_store.truncate_undo(session_id, count)
+    return envelope({"msg": msg}, code=0 if ok else 40911,
+                    msg="" if ok else msg)
+
+
+@router.post("/sessions/{session_id}:fork")
+async def fork_session(session_id: str):
+    if backend.is_codex():
+        new_id = await backend.fork(session_id)
+        return envelope({"id": new_id, "new_session_id": new_id},
+                        code=0 if new_id else 40404,
+                        msg="" if new_id else "fork 失败")
+    if backend.is_kimi():
+        # FIX-20261121-7：显式拒绝，替代落入 claude jsonl 路径返回的
+        # 误导性 40404"会话不存在"（对齐 undo 的 kimi 先例）
+        return envelope({}, code=40911, msg="kimi 会话不支持 fork")
+    sess = _registry().sessions.get(session_id)
+    if sess and sess.busy:
+        return envelope({}, code=40912, msg="会话忙碌中，稍后再分叉")
+    if sess:
+        await sess.stop()
+        _registry().sessions.pop(session_id, None)
+    new_id = jsonl_store.fork_session(session_id)
+    if not new_id:
+        return envelope({}, code=40404, msg="会话不存在")
+    old = session_meta.get(session_id)
+    session_meta.update(new_id, title=old["title"], model=old["model"],
+                        plan_mode=old["plan_mode"],
+                        permission_mode=old["permission_mode"],
+                        workspace_id=old["workspace_id"], cwd=old["cwd"])
+    return envelope({"id": new_id, "new_session_id": new_id})
+
+
+@router.post("/sessions/{session_id}:compact")
+async def compact_session(session_id: str):
+    """以一次性 headless 进程跑 /compact。"""
+    import asyncio
+    from .claude_proc import CLAUDE_BIN
+    if backend.is_codex():
+        await backend.compact(session_id)
+        return envelope({})
+    if backend.is_kimi():
+        # FIX-20261121-7：显式拒绝，替代落入 claude headless 路径返回的
+        # 误导性 40910"空历史无法 compact"（kimi 会话无 claude jsonl）
+        return envelope({}, code=40911, msg="kimi 会话不支持 compact")
+    if not jsonl_store.find_session_file(session_id):
+        return envelope({}, code=40910, msg="空历史无法 compact")
+    proc = await asyncio.create_subprocess_exec(
+        CLAUDE_BIN, "-p", "/compact", "--resume", session_id,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+    await proc.wait()
+    return envelope({})
+
+
+@router.post("/sessions/{session_id}:archive")
+async def archive_session(session_id: str):
+    if backend.is_codex():
+        await backend.archive(session_id)
+        return envelope({})
+    session_meta.update(session_id, archived=True)
+    return envelope({})
+
+
+@router.post("/sessions/{session_id}:delete")
+def delete_session(session_id: str):
+    """bridge-only：软删除会话（session_meta.deleted 标志，幂等）；
+    jsonl/线程数据不动，可经 :restore 恢复。官方 kimi 服务端无此端点。"""
+    known = session_meta.exists(session_id)
+    if not known and not backend.is_codex():
+        known = bool(jsonl_store.find_session_file(session_id))
+    if not known:
+        return envelope({}, code=40404, msg="会话不存在")
+    session_meta.update(session_id, deleted=True, deleted_at=time.time())
+    return envelope({})
+
+
+@router.post("/sessions/{session_id}:restore")
+def restore_session(session_id: str):
+    """bridge-only：恢复会话（清除 deleted 与 archived 标志）"""
+    if not session_meta.exists(session_id):
+        return envelope({}, code=40404, msg="会话不存在")
+    session_meta.update(session_id, deleted=False, archived=False, deleted_at=0.0)
+    return envelope({})
+
+
+@router.get("/sessions/{session_id}/prompts")
+def list_prompts(session_id: str, status: str = Query("")):
+    if status != "queued":
+        return envelope({"queued": [], "active": None})
+    sess = _registry().sessions.get(session_id)
+    if sess:
+        return envelope(sess.queue_state())
+    # HOTFIX 2026-11-28：native 会话的 active/queued 由原生服务持有，桥
+    # registry 查不到时必须回落原生——app 靠 active 字段发现"外部启动的
+    # turn"（CLI/cron/他端发起）：active 恒 null 时 app 端 busy 永假，
+    # 打开的对话按空闲间隔慢刷，回复"看不到、切对话回来才有"（owner 实证）；
+    # 且 app 的 busy→闲判定会把列表带入的 busy 误清（徽章闪"空闲"）。
+    if backend.is_kimi():
+        from . import kimi_native_proxy as _knp
+        try:
+            code, parsed = _knp.get_prompts(session_id)
+            if code == 200 and isinstance(parsed, dict):
+                data = parsed.get("data") or {}
+                return envelope({"queued": data.get("queued") or [],
+                                 "active": data.get("active")})
+        except Exception:
+            pass  # 原生不可达不拖垮端点，回落空态
+    return envelope({"queued": [], "active": None})
+
+
+@router.get("/sessions/{session_id}/profile")
+def get_profile(session_id: str):
+    m = session_meta.get(session_id)
+    return envelope(
+        {
+            "agent_config": {
+                "plan_mode": m["plan_mode"],
+                "swarm_mode": False,
+                # 未显式设置回 ""——app 显示"随服务端"且不随 prompt 代发，
+                # 原生会话保持 CLI 侧所设（模式回退根治，见 _DEFAULTS 注释）
+                "permission_mode": m["permission_mode"] if m.get("permission_mode_set") else "",
+                "model": m["model"],
+                "thinking": "",
+                "goal_objective": "",
+            },
+            "title": m["title"],
+        }
+    )
+
+
+# 兼容 shim：部分裸跑测试（stdlib unittest，无 fastapi）的 APIRouter
+# 桩未实现 patch 方法（与既有 get/post/websocket 同法补齐）
+if not hasattr(APIRouter, "patch"):
+    APIRouter.patch = APIRouter.post
+
+
+@router.patch("/sessions/{session_id}/title")
+def rename_session_title(session_id: str, body: dict):
+    """用户显式重命名（最高优先级，任何自动路径不得覆盖）。
+
+    body {"title": "..."}：写 meta.title 并置 title_pinned=true；
+    空 title（缺失/空串/空白）= 解除锁定，回落自动（native 会话下次
+    进列表时重新播种当时的 native 标题，桥自建会话走首条 prompt
+    自动命名）。
+    """
+    title = str(body.get("title") or "").strip()
+    m = session_meta.rename(session_id, title)
+    return envelope({"id": session_id, "title": m["title"],
+                     "title_pinned": m["title_pinned"]})
+
+
+@router.post("/sessions/{session_id}/profile")
+def update_profile(session_id: str, body: dict):
+    fields = {}
+    if "title" in body:  # v0.7.0 约定：rename 走顶层 title
+        fields["title"] = body["title"]
+        jsonl_store.title_lock_set(session_id, body["title"])  # FIX-TITLE-LOCK：手动改名=重锁
+    ac = body.get("agent_config") or {}
+    for k in ("plan_mode", "permission_mode", "model"):
+        if k in ac:
+            fields[k] = ac[k]
+    if "permission_mode" in ac:
+        fields["permission_mode_set"] = True  # 显式设置标记（见 _DEFAULTS 注释）
+    m = session_meta.update(session_id, **fields)
+    return envelope(
+        {
+            "agent_config": {
+                "plan_mode": m["plan_mode"],
+                "swarm_mode": False,
+                "permission_mode": m["permission_mode"] if m.get("permission_mode_set") else "",
+                "model": m["model"],
+                "thinking": "",
+                "goal_objective": "",
+            },
+            "title": m["title"],
+        }
+    )
+# ---------- RC-02（ADR-RECOVERY-v1 §3 第二层）：turn 交付报告提取 ----------
+
+from . import delivery_report
+
+
+def _is_real_user_msg(m: dict) -> bool:
+    """turn 边界判定：真人/prompt user 行（排除 tool_result-only 的 user 行）。"""
+    if (m or {}).get("role") != "user":
+        return False
+    content = m.get("content")
+    blocks = content if isinstance(content, list) else []
+    if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+        return False
+    return bool(delivery_report._text_of_content(content).strip())
+
+
+async def _read_all_messages(session_id: str) -> tuple[list[dict], int]:
+    """三后端适配层：取会话全量消息（统一 items 形态，最新在前）。"""
+    if backend.is_codex():
+        return await backend.read_messages(session_id, 10 ** 6, None)
+    if backend.is_kimi():
+        sess = _registry().get(session_id)
+        if hasattr(sess, "read_messages"):
+            return await sess.read_messages(10 ** 6, None)
+        from . import kimi_messages
+        return kimi_messages.read_messages(session_id, 10 ** 6, None)
+    return jsonl_store.read_messages(session_id, 10 ** 6, None)
+
+
+def _slice_turn(items: list[dict], turn_id: str) -> tuple[list[dict], str]:
+    """最新在前 items 中切出 turn 消息。返回 (turn 消息按时间正序, 实际 turn_id)。
+
+    turn_id：起始 user 消息 id；"latest" 取最后一个真实 user 行开头的 turn。
+    找不到返回 ([], "")。
+    """
+    if turn_id == "latest":
+        idx = next((i for i, m in enumerate(items) if _is_real_user_msg(m)), None)
+        if idx is None:
+            return [], ""
+    else:
+        idx = next((i for i, m in enumerate(items)
+                    if (m or {}).get("id") == turn_id), None)
+        if idx is None:
+            return [], ""
+    turn = items[:idx + 1]
+    turn.reverse()  # 时间正序
+    return turn, items[idx].get("id") or ""
+
+
+@router.get("/sessions/{session_id}/turns/{turn_id}/delivery-report")
+async def get_turn_delivery_report(session_id: str, turn_id: str):
+    """整 turn 扫描提取 COTYK_DELIVERY_REPORT_V1（RC-02）。
+
+    turn_id 支持具体 user 消息 id 或 "latest"。结果落桥侧存储
+    （delivery_reports/{session}.{turn}.json），调度器（RC-03）可重复拉取。
+    """
+    items, raw_count = await _read_all_messages(session_id)
+    if not items or not raw_count:
+        result = delivery_report.extract(None)  # SOURCE_UNAVAILABLE
+        turn = ""
+    else:
+        turn_msgs, turn = _slice_turn(items, turn_id)
+        if not turn:
+            return envelope({}, code=40404, msg="turn 不存在")
+        result = delivery_report.extract(delivery_report.turn_text(turn_msgs))
+    delivery_report.save_report(session_id, turn or "latest", result)
+    return envelope({
+        "session_id": session_id,
+        "turn_id": turn or "latest",
+        "cotyk_delivery_report": result,
+    })

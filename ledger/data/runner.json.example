@@ -1,0 +1,27 @@
+{
+  "ledger_db": "data/task-ledger.db",
+  "tick_seconds": 20,
+  "bridges": {
+    "mac": {
+      "base": "http://<bridge-host>:9100",
+      "token_file": "data/bridge-mac.token"
+    },
+    "mac:codex": {
+      "base": "http://<bridge-host>:9101",
+      "token_file": "data/bridge-mac.token"
+    },
+    "mac:kimi": {
+      "base": "http://<bridge-host>:9102",
+      "token_file": "data/bridge-kimi.token"
+    },
+    "146": {
+      "base": "http://<bridge-host>:9100",
+      "token_file": "data/bridge-146.token"
+    }
+  },
+  "feishu": {
+    "app_id": "<feishu-app-id>",
+    "app_secret": "<feishu-app-secret>",
+    "chat_id": "<feishu-chat-id>"
+  }
+}

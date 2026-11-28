@@ -1,0 +1,28 @@
+# task-ledger 飞书群派工监听服务（示例，deck 主机 systemd user service）
+#
+# 安装（deck）：
+#   mkdir -p ~/.config/systemd/user
+#   cp docs/feishu-dispatch.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now feishu-dispatch
+#   journalctl --user -u feishu-dispatch -f
+#
+# 前提：~/.config/systemd/user 下服务需在用户会话外常驻（deck 重启后自启）：
+#   sudo loginctl enable-linger <deck用户名>
+# 凭证：data/runner.json 的 feishu 段（app_id/app_secret/chat_id），不写入本文件。
+
+[Unit]
+Description=task-ledger Feishu dispatch listener (派工： -> ledger)
+After=network-online.target
+
+[Service]
+Type=simple
+# 网关统一 key（FREELLMAPI_API_KEY），单一来源 ~/.openclaw/gateway.systemd.env
+EnvironmentFile=-%h/.openclaw/gateway.systemd.env
+WorkingDirectory=%h/task-ledger
+ExecStart=/usr/bin/python3 -m ledger.feishu_dispatch
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

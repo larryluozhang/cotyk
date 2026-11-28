@@ -1,0 +1,27 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "G15 二审输出 schema（docs/g15-prompts.md §4 强制）",
+  "type": "object",
+  "required": ["verdict", "reason", "six_fields"],
+  "properties": {
+    "verdict": {"enum": ["APPROVE", "REJECT", "NEEDS_EVIDENCE", "ABSTAIN"]},
+    "reason": {"type": "string"},
+    "required_evidence": {"type": "array", "items": {"type": "string"}},
+    "six_fields": {
+      "type": "object",
+      "required": ["objective_coverage", "uncovered_requirements",
+                   "counterexamples_attempted", "independent_risks",
+                   "evidence_gaps", "anomaly_flags"],
+      "properties": {
+        "objective_coverage": {"type": "array"},
+        "uncovered_requirements": {"type": "array", "items": {"type": "string"}},
+        "counterexamples_attempted": {"type": "array", "items": {"type": "string"},
+                                      "minItems": 1},
+        "independent_risks": {"type": "array", "items": {"type": "string"}},
+        "evidence_gaps": {"type": "array", "items": {"type": "string"}},
+        "anomaly_flags": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "confidence": {"description": "可记录但仅记录不进门：不进任何门禁条件、不参与路由，只留审计"}
+  }
+}

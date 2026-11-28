@@ -1,0 +1,916 @@
+"""E2.4 Validation：G0/G1/G2 门禁编排 + 聚合（绑定 SHA，全过才 awaiting_merge）。
+
+设计落点（SPEC/四轮评审）：
+- 评判不直接改 task：只交 validations，聚合器（本模块）算门禁；
+- error≠failed：runner 自身故障记 error（重跑验收），被测对象不通过记 failed（返工）；
+- 结果绑 subject_sha：agent 再提交即自动失配，须重新验收；
+- idempotency_key = aid:gate:sha:run_n（区分 HTTP 重试与真实重跑）；
+- G2 异源：用与生产者不同的 backend 开评判会话，diff+合同入 prompt，首行解析裁决；
+- 全部必需门禁 passed 且 sha 当前 → task awaiting_merge + 建 merge_requests + 通知。
+"""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import time
+import uuid
+from datetime import datetime, timezone
+
+from . import dag
+from .contract_preflight import classify_gate_failure
+from .session_allocator import SessionAllocator
+
+
+def _session_meta(bridge, sid: str) -> dict:
+    """session meta（session_info 兜底读法；旧桥无该响应时返回空 dict）。"""
+    if not bridge or not sid:
+        return {}
+    try:
+        info = bridge.session_info(sid) or {}
+    except Exception:
+        return {}
+    md = info.get("metadata")
+    if not isinstance(md, dict):
+        md = info
+    return md
+
+
+def resolve_wt_path(ledger, bridges, att) -> str:
+    """worktree 路径解析兜底链（FIX-9）。
+
+    plain 复用会话（attempt.workspace_id 空 + session meta 无 worktree_path）
+    曾致 merge_gate 解析不到 worktree、head 树算成空树（2026-11-17 DESK-5/6）。
+    链：bridge.get_worktree → session meta worktree_path → workspace_id
+    （WORKTREE_DIR 拼接）→ session meta cwd → supersedes 链。
+    att 为 dict（get_attempt）或 sqlite Row 均可。
+    """
+    def fld(k: str) -> str:
+        try:
+            v = att[k]
+        except Exception:
+            v = att.get(k) if isinstance(att, dict) else None
+        return v or ""
+
+    sid, host = fld("session_key"), fld("host_id")
+    bridge = bridges.get(host) or bridges.get(host.split(":")[0])
+    meta = _session_meta(bridge, sid)
+    if bridge and sid:
+        try:
+            p = bridge.get_worktree(sid).get("path") or ""
+        except Exception:
+            p = ""
+        if p:
+            return p
+    p = meta.get("worktree_path") or ""
+    if p:
+        return p
+    ws = fld("workspace_id")
+    if ws:
+        from .config import WORKTREE_DIR
+        # HOTFIX 2026-11-24（R7）：跨主机 workspace 路径按宿主选根目录。
+        # 原实现只查本机 WORKTREE_DIR，mac 工人（9101/9102）的 workspace
+        # 在 mac 侧存在、本机不存在 → 解析空 → no_worktree_path 卡收卷
+        # （testsuite-repair/delegation-policy 双实证）。
+        _HOST_WT_ROOTS = {
+            "mac": "/Users/cherrot/.claude-bridge/worktrees",
+            "146": "/mnt/存储/claude-bridge-worktrees",
+            "deck": "/home/deck/.claude-bridge/worktrees",
+        }
+        route_host = (fld("host_id") or "").split(":", 1)[0]
+        local = route_host in ("146", "") or route_host not in _HOST_WT_ROOTS
+        if local:
+            cand = WORKTREE_DIR / ws
+            if cand.exists():
+                return str(cand)
+        else:
+            root = _HOST_WT_ROOTS.get(route_host)
+            if root:
+                # 远端宿主：存在性由后续 G0 的 ssh 执行验证，此处不本机探测
+                return f"{root}/{ws}"
+    p = meta.get("cwd") or ""
+    if p:
+        return p
+    sup = fld("supersedes_attempt_id")
+    if sup:
+        old = ledger.conn.execute(
+            "SELECT * FROM attempts WHERE attempt_id=?", (sup,)).fetchone()
+        if old is not None:
+            return resolve_wt_path(ledger, bridges, old)
+    return ""
+
+
+def _iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def resolve_execution_location(ledger, bridges, att) -> dict:
+    """Resolve the checkout and SSH host from session evidence, not backend name.
+
+    Bridge session metadata may explicitly identify a delegated executor.  Its
+    worktree_path/cwd is preferred when that identity differs from the bridge's
+    route host; otherwise the normal bridge worktree chain remains authoritative.
+    """
+    def fld(key):
+        try:
+            return att[key] or ""
+        except (KeyError, IndexError, TypeError):
+            return att.get(key) or "" if isinstance(att, dict) else ""
+
+    route = fld("host_id")
+    sid = fld("session_key")
+    bridge = bridges.get(route) or bridges.get(route.split(":")[0])
+    meta = _session_meta(bridge, sid)
+    explicit_host = (meta.get("execution_host") or meta.get("executor_host")
+                     or meta.get("workspace_host") or meta.get("session_host")
+                     or meta.get("actual_host") or meta.get("executorHost") or "")
+    host = str(explicit_host).split(":", 1)[0] if explicit_host else ""
+    path = (meta.get("worktree_path") or meta.get("cwd") or "") if host else ""
+    if not path and host:
+        binding_id = fld("session_binding_id")
+        if not binding_id and sid:
+            row = ledger.conn.execute(
+                "SELECT id FROM task_sessions WHERE session_id=?"
+                " ORDER BY generation DESC LIMIT 1", (sid,)).fetchone()
+            binding_id = row["id"] if row else ""
+        if binding_id:
+            row = ledger.conn.execute(
+                "SELECT workspace_path FROM task_sessions WHERE id=?",
+                (binding_id,)).fetchone()
+            path = row["workspace_path"] if row else ""
+    if not path:
+        path = resolve_wt_path(ledger, bridges, att)
+    if not host:
+        host = route.split(":", 1)[0]
+    return {"host": host, "path": path,
+            "source": "session_execution_metadata" if explicit_host
+                      else "session_worktree"}
+
+
+def migrate_up(conn) -> None:
+    """FIX-18 缺口4 幂等升级：老库 validations.gate 的 CHECK 只有 G0/G1/G2，
+    新增 G-test 需重建表迁移（CHECK 无法 ALTER）。新库走 schema.sql 无需此步。"""
+    import re
+    from .core import SCHEMA
+    sql = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='validations'"
+    ).fetchone()
+    if not sql or "'G-test'" in (sql[0] or ""):
+        return
+    m = re.search(r"CREATE TABLE IF NOT EXISTS validations \(.*?\);", SCHEMA, re.S)
+    if not m:
+        return
+    new_ddl = m.group(0).replace(
+        "CREATE TABLE IF NOT EXISTS validations",
+        "CREATE TABLE validations")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for stmt in (
+            "ALTER TABLE validations RENAME TO validations_old_gtest",
+            new_ddl,
+            "INSERT OR IGNORE INTO validations SELECT * FROM validations_old_gtest",
+            "DROP TABLE validations_old_gtest",
+        ):
+            conn.execute(stmt)
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+class GateRunner:
+    """对 reviewing 的任务跑合同门禁并聚合。"""
+
+    def __init__(self, ledger, bridges, notify=None, ssh_runner=None, session_allocator=None):
+        self.L = ledger
+        self.bridges = bridges          # {host: BridgeClient}
+        self.session_allocator = session_allocator or SessionAllocator(ledger, bridges)
+        self.notify = notify or (lambda t: print(t))
+        # ssh 执行器可注入（测试用假实现）；默认真 ssh
+        self.ssh = ssh_runner or self._ssh_exec
+
+    # ---------- ssh 命令执行（G0/G1 的 runner） ----------
+    @staticmethod
+    def _ssh_exec(host_alias: str, cmd: str) -> tuple[int, str]:
+        p = subprocess.run(["ssh", "-o", "BatchMode=yes", host_alias, cmd],
+                           capture_output=True, text=True, timeout=600)
+        return p.returncode, (p.stdout + p.stderr)[-4000:]
+
+    # ---------- 主入口 ----------
+    def tick(self) -> None:
+        for r in self.L.conn.execute(
+                "SELECT task_id FROM tasks WHERE status='reviewing'"):
+            self._process(r["task_id"])
+
+    def _worker_tail_evidence(self, att: dict) -> dict | None:
+        """桥会话尾消息补 worker_source（delivery_reports 缺档时）。"""
+        sid = att.get("session_key") or ""
+        host = (att.get("host_id") or "").split(":")[0]
+        bridge = self.bridges.get(att.get("host_id") or "") or self.bridges.get(host)
+        if not (bridge and sid):
+            return None
+        try:
+            tail = (bridge.last_text(sid, n=50) or "").strip()
+        except Exception:
+            return None
+        if not tail:
+            return None
+        return {"status": "AVAILABLE", "source": "bridge_session_tail",
+                "session_key": sid, "tail_excerpt": tail[-2000:],
+                "note": "delivery_reports 缺档，以桥会话尾消息为工人证据",
+                "collected_at": _iso()}
+
+    def reviewing_hold_reasons(self, task_id: str) -> list[str]:
+        """reviewing 任务未能推进到 awaiting_merge 的具体卡点（G15-LLM-A）。
+
+        _process 的每个静默 return 在这里有对应显式诊断；inbox 卡面据此
+        显示"缺什么"而不是任务永远卡在 reviewing 无解释。
+        """
+        task = self.L.get_task(task_id)
+        if not task:
+            return []
+        if task["status"] != "reviewing":
+            return []
+        try:
+            contract = json.loads(task["contract"])
+        except json.JSONDecodeError:
+            return ["contract_not_json: 合同 JSON 无法解析，门禁无法运行"]
+        att = self.L.latest_attempt(task_id)
+        reasons: list[str] = []
+        if not att:
+            reasons.append("no_attempt: 没有任何 attempt 记录")
+            return reasons
+        if att["status"] != "completed":
+            reasons.append(
+                f"attempt_not_completed: 最新 attempt {att['attempt_id'][:8]}"
+                f" 状态 {att['status']}（收卷未完成）")
+            return reasons
+        aid = att["attempt_id"]
+        # 复用 _process 的解析链，只诊断不跑门禁；worktree 用 resolve_wt_path
+        # 全兜底链（resolve_execution_location 对空 session_key 直接短路，
+        # 诊断路径必须更宽——FIX-9 兜底链正是为这类残留 attempt 准备的）。
+        # host_id 未回填（stale attempt 旧数据）时从合同 host 回退取 bridge。
+        if not (att.get("host_id") or ""):
+            try:
+                host_fallback = ((json.loads(task["contract"]) or {})
+                                 .get("host") or "").split(":")[0]
+            except Exception:
+                host_fallback = ""
+            if host_fallback and host_fallback in self.bridges:
+                att = dict(att, host_id=host_fallback)
+        location = resolve_execution_location(self.L, self.bridges, att)
+        wt_path = resolve_wt_path(self.L, self.bridges, att) or location["path"]
+        if not wt_path:
+            reasons.append("no_worktree_path: 解析不到 worktree 路径"
+                           "（G0 快照的前置；get_worktree/session meta/"
+                           "workspace_id/cwd 兜底链全空）")
+            return reasons
+        contract = dict(contract, validation_host=location["host"])
+        head = self._head_sha(att, wt_path, contract)
+        if not head:
+            reasons.append("no_head_sha: worktree HEAD 取不到（G0 前置）")
+            return reasons
+        gates = contract.get("gates", ["G0", "G1"])
+        for gate in gates:
+            row = self.L.conn.execute(
+                "SELECT status FROM validations WHERE attempt_id=? AND gate=?"
+                " AND subject_sha=? AND stale=0"
+                " ORDER BY created_at DESC LIMIT 1",
+                (aid, gate, head)).fetchone()
+            if row is None:
+                reasons.append(f"gate_missing: {gate} 尚无当前 sha 的结果")
+            elif row["status"] == "failed":
+                reasons.append(f"gate_failed: {gate} 未过（门禁 runner 已判失败）")
+            elif row["status"] == "error":
+                reasons.append(f"gate_error: {gate} 结果 error，等下轮重跑")
+        if reasons:
+            return reasons
+        return ["gate_runner_pending: 门禁全过，等待/已建 merge_request"
+                "（若在 awaiting_merge 前停留，查 merge_requests 表）"]
+
+    def _process(self, task_id: str) -> None:
+        task = self.L.get_task(task_id)
+        try:
+            contract = json.loads(task["contract"])
+        except json.JSONDecodeError:
+            return
+        gates = contract.get("gates", ["G0", "G1"])
+        att = self.L.latest_attempt(task_id)
+        if not att or att["status"] != "completed":
+            return
+        aid = att["attempt_id"]
+        # plain 返工会话 workspace_id 为空但 session_key 有效（cwd 即 worktree），
+        # 旧守卫 att["workspace_id"] and ... 短路成空串致门禁拒跑（2026-11-17 根因）
+        wt_path = self._wt_path(aid) if (att["workspace_id"] or att["session_key"]) else ""
+        location = resolve_execution_location(self.L, self.bridges, att)
+        contract = dict(contract, validation_host=location["host"])
+        wt_path = location["path"]
+        head = self._head_sha(att, wt_path, contract)
+        # 逐门禁：缺当前 sha 的结果则跑；error 结果 5 分钟后重跑
+        # HOTFIX 2026-11-25：原逻辑"有结果即跳过"把 error 当终态——ssh 超时/
+        # 环境抖动造成的 error 永远等不到"下轮重跑"（hold 文案承诺与实现不符，
+        # testsuite-final4 G0 卡整夜实证）。重试限频防挂死场景狂刷。
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        for gate in gates:
+            row = self.L.conn.execute(
+                "SELECT status, created_at FROM validations"
+                " WHERE attempt_id=? AND gate=? AND subject_sha=? AND stale=0"
+                " ORDER BY created_at DESC LIMIT 1",
+                (aid, gate, head)).fetchone()
+            if row is not None and row["status"] != "error":
+                continue
+            if row is not None:
+                try:
+                    last = _dt.fromisoformat(row["created_at"])
+                    if _dt.now(_tz.utc) - last.astimezone(_tz.utc) < _td(minutes=5):
+                        continue
+                except (ValueError, TypeError):
+                    pass
+            self._run_gate(aid, att, gate, head, wt_path, contract)
+        # 聚合：全部必需门禁 passed（最新 run、非 stale、sha 当前）
+        summary = {}
+        for gate in gates:
+            row = self.L.conn.execute(
+                "SELECT status FROM validations WHERE attempt_id=? AND gate=?"
+                " AND subject_sha=? AND stale=0"
+                " ORDER BY created_at DESC LIMIT 1",
+                (aid, gate, head)).fetchone()
+            summary[gate] = row["status"] if row else "missing"
+        violations = self._contract_violations(aid, gates, head)
+        if violations:
+            # Direct transition to blocked: no generic changes_requested round.
+            self._record_contract_violation(task_id, aid, violations)
+            self.notify(f"⛔ 任务 {task_id[:8]} 合同越界："
+                        f"{violations[0]['output_tail']}；已停止自动重派")
+            return
+        if all(s == "passed" for s in summary.values()):
+            # T5 stale 检测（保守规则）（保守规则）：门禁全过但上游已返工（sha 前进）→
+            # 阻止进入合并审批，保持 reviewing；无快照/查不到上游 sha 不判 stale
+            stale = dag.stale_check(self.L, task_id, bridges=self.bridges,
+                                    ssh=self.ssh)
+            if stale:
+                for s in stale:
+                    dag.record_event(self.L, task_id, "dependency_invalidated",
+                                     {"upstream_task_id": s["task_id"],
+                                      "snapshot_sha": s["snapshot_sha"],
+                                      "current_sha": s["current_sha"]})
+                names = ", ".join(f"{s['task_id'][:8]} {s['snapshot_sha'][:8]}"
+                                  f"→{s['current_sha'][:8]}" for s in stale)
+                self.notify(f"🔴 任务 {task_id[:8]} 依赖的上游已返工（sha 前进）："
+                            f"{names}\n已阻止进入合并审批——需基于新基线 "
+                            f"rebase 后重跑门禁（v1 不自动 rebase）")
+                return
+            self.session_allocator.transition_task_guarded(task_id, "awaiting_merge",
+                                   actor_type="dispatcher")
+            mr = uuid.uuid4().hex
+            now = _iso()
+            self.L.conn.execute(
+                "INSERT INTO merge_requests (merge_request_id, task_id,"
+                " attempt_id, head_sha, target_branch, target_base_sha,"
+                " contract_hash, status, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (mr, task_id, aid, head,
+                 contract.get("target_branch", "main"),
+                 self._target_base(att, contract) or "",
+                 task["contract_hash"], "open", now, now))
+            self.notify(f"✅ 任务 {task_id[:8]} 门禁全过（{summary}）\n"
+                        f"head={head[:12]} merge_request={mr[:8]}\n"
+                        f"等待人工批准合并到 {contract.get('target_branch', 'main')}")
+        else:
+            # failed → 返工；error → 留 reviewing 等重跑；missing → 下一轮
+            # FIX-19b ENVIRONMENT 域（工具链/runner 环境性失败）→
+            # 接入 AUTO-2 既有预算（retry 豁免凭据 artifact）与三 scope 熔断
+            self._record_environment_failures(task_id, aid, gates, head, contract)
+            if any(s == "failed" for s in summary.values()):
+                infra = self._infra_failures(aid, gates, head)
+                from .evidence_chain import collect_evidence, collect_gate_source
+                evidence = collect_evidence(
+                    self.L, task_id, repo_path=wt_path or os.path.abspath("."),
+                    sensitive_paths=contract.get("sensitive_paths", []))
+                # HOTFIX 2026-11-24：worker_source 跨主机/缺报告时以桥会话尾
+                # 消息补源（真实证据换通道），否则三源校验拒绝打回→tick 每轮
+                # 炸→阻塞同批其他任务收卷（双 reviewing 任务实证）
+                if (evidence.get("worker_source") or {}).get("status") != "AVAILABLE":
+                    try:
+                        tail = self._worker_tail_evidence(att)
+                        if tail:
+                            evidence["worker_source"] = tail
+                    except Exception:
+                        pass
+                # git_source：门禁 runner 已 ssh 核验 head，本地无 worktree 时
+                # 以核验值为准（来源仍可追溯）
+                if head and not os.path.isdir(wt_path or ""):
+                    evidence["git_source"] = {
+                        "status": "AVAILABLE", "head_sha": head,
+                        "sensitive_paths": evidence["git_source"].get(
+                            "sensitive_paths", []),
+                        "note": "head 由门禁 runner 经 ssh 核验",
+                        "collected_at": evidence["collected_at"]}
+                # gate_source：覆盖本次聚合的全部 gate（含 G-test）
+                evidence["gate_source"] = collect_gate_source(
+                    self.L, task_id, gates=tuple(gates))
+                self.L.request_changes(
+                    task_id, f"门禁未过 {summary}", evidence,
+                    actor_type="dispatcher")
+                if infra:
+                    self._record_infra_artifacts(task_id, aid, infra)
+                    self.notify(f"🧾 任务 {task_id[:8]} 判定 contract_infra_error"
+                                f"（合同笔误，非工人失败）：已附 L1 修正建议，"
+                                f"retry 预算豁免")
+                else:
+                    self.notify(f"🔴 任务 {task_id[:8]} 门禁未过 {summary}，"
+                                f"转 changes_requested 返工")
+
+    def _contract_violations(self, aid: str, gates, head: str) -> list[dict]:
+        rows = self.L.conn.execute(
+            "SELECT gate, evidence_json FROM validations WHERE attempt_id=?"
+            " AND subject_sha=? AND stale=0 AND status='failed'",
+            (aid, head)).fetchall()
+        out = []
+        for row in rows:
+            ev = json.loads(row["evidence_json"] or "{}")
+            if ev.get("failure_class") == "contract_violation":
+                out.append({"gate": row["gate"],
+                            "output_tail": ev.get("output_tail", "")[-2000:],
+                            "invalid_paths": ev.get("invalid_paths", []),
+                            "allowed_paths": ev.get("allowed_paths", [])})
+        return out
+
+    def _record_contract_violation(self, task_id: str, aid: str,
+                                   violations: list[dict]) -> None:
+        """Scope violations require correction/steering, never blind redispatch."""
+        now = _iso()
+        for violation in violations:
+            comment = (f"[{violation['gate']} failed contract_violation] "
+                       + violation["output_tail"])
+            self.L.conn.execute(
+                "INSERT INTO artifacts (artifact_id, task_id, attempt_id,"
+                " kind, uri, meta_json, created_at) VALUES (?,?,?,?,?,?,?)",
+                (uuid.uuid4().hex, task_id, aid, "rework_feedback", "",
+                 json.dumps({"failure_class": "contract_violation",
+                             "comments": [comment]}, ensure_ascii=False), now))
+            self.L.conn.execute(
+                "INSERT INTO artifacts (artifact_id, task_id, attempt_id,"
+                " kind, uri, meta_json, created_at) VALUES (?,?,?,?,?,?,?)",
+                (uuid.uuid4().hex, task_id, aid, "contract_violation", "",
+                 json.dumps(violation, ensure_ascii=False), now))
+        self.session_allocator.transition_task_guarded(
+            task_id, "blocked", actor_type="dispatcher",
+            payload={"blocked_reason": "contract_violation",
+                     "failure_class": "contract_violation", "violations": violations})
+
+    def _infra_failures(self, aid: str, gates, head: str) -> list[dict]:
+        rows = self.L.conn.execute(
+            "SELECT gate, evidence_json FROM validations WHERE attempt_id=?"
+            " AND subject_sha=? AND stale=0 AND status='failed'"
+            " AND gate IN ('G0','G1')", (aid, head)).fetchall()
+        out = []
+        for r in rows:
+            ev = json.loads(r["evidence_json"] or "{}")
+            if ev.get("failure_class") == "contract_infra_error":
+                out.append({"gate": r["gate"], "suggestions":
+                            ev.get("suggestions", []),
+                            "output_tail": ev.get("output_tail", "")[-500:],
+                            "domain": ev.get("failure_domain", "CONTRACT")})
+        return out
+
+    def _record_infra_artifacts(self, task_id: str, aid: str,
+                                infra: list[dict]) -> None:
+        """contract_infra_error 标记（retry 豁免凭据）+ L1 修正建议 artifact。
+        FIX-19b：指纹信任的建议第 4 次起自动采纳（留痕 contract_auto_adopted）。"""
+        now = _iso()
+        for f in infra:
+            self.L.conn.execute(
+                "INSERT INTO artifacts (artifact_id, task_id, attempt_id,"
+                " kind, uri, meta_json, created_at) VALUES (?,?,?,?,?,?,?)",
+                (uuid.uuid4().hex, task_id, aid, "contract_infra_error", "",
+                 json.dumps({"gate": f["gate"],
+                             "failure_domain": f.get("domain", "CONTRACT"),
+                             "output_tail": f["output_tail"]},
+                            ensure_ascii=False), now))
+            if f["suggestions"]:
+                aid_sugg = uuid.uuid4().hex
+                self.L.conn.execute(
+                    "INSERT INTO artifacts (artifact_id, task_id, attempt_id,"
+                    " kind, uri, meta_json, created_at) VALUES (?,?,?,?,?,?,?)",
+                    (aid_sugg, task_id, aid,
+                     "contract_fix_suggestion", "",
+                     json.dumps({"field": "allowed_paths"
+                                 if f["gate"] == "G1" else "g0_command",
+                                 "reason": f"{f['gate']} infra 失败"
+                                           f"（{f['output_tail'][:120]}）",
+                                 "suggestions": f["suggestions"]},
+                                ensure_ascii=False), now))
+                # 指纹信任分级：已信任的指纹自动采纳（第 4 次起，免人工）
+                self._try_auto_adopt(task_id, aid_sugg)
+
+    def _record_environment_failures(self, task_id: str, aid: str, gates,
+                                     head: str, contract: dict) -> None:
+        """ENVIRONMENT 域失败入 artifact（retry 预算豁免凭据），并计入
+        task/backend/provider 三 scope 熔断（复用 AUTO-2 既有熔断器）。"""
+        rows = self.L.conn.execute(
+            "SELECT gate, evidence_json FROM validations WHERE attempt_id=?"
+            " AND subject_sha=? AND stale=0 AND status IN ('failed','error')"
+            " AND gate IN ('G0','G1','G-test')", (aid, head)).fetchall()
+        env = []
+        seen = self.L.conn.execute(
+            "SELECT COUNT(*) c FROM artifacts WHERE attempt_id=? AND"
+            " kind='environment_infra_error'", (aid,)).fetchone()["c"]
+        for r in rows:
+            ev = json.loads(r["evidence_json"] or "{}")
+            if ev.get("failure_domain") == "ENVIRONMENT":
+                env.append({"gate": r["gate"],
+                            "output_tail": ev.get("output_tail", "")[-500:]})
+        if not env or seen:
+            return
+        now = _iso()
+        for f in env:
+            self.L.conn.execute(
+                "INSERT INTO artifacts (artifact_id, task_id, attempt_id,"
+                " kind, uri, meta_json, created_at) VALUES (?,?,?,?,?,?,?)",
+                (uuid.uuid4().hex, task_id, aid, "environment_infra_error", "",
+                 json.dumps({"gate": f["gate"],
+                             "failure_domain": "ENVIRONMENT",
+                             "output_tail": f["output_tail"]},
+                            ensure_ascii=False), now))
+        self.notify(f"🧰 任务 {task_id[:8]} 判定 ENVIRONMENT 域基础设施失败"
+                    f"（工具链/runner 环境）：retry 预算豁免，计入熔断")
+        breakers = getattr(self, "breakers", None)
+        if breakers is not None:
+            backend = contract.get("backend", "claude")
+            for st, sk in (("task", task_id), ("backend", backend),
+                           ("provider", backend)):
+                breakers.record_failure(st, sk)
+
+    def _try_auto_adopt(self, task_id: str, artifact_id: str) -> None:
+        from ledger.contract_preflight import auto_adopt_from_artifact
+        try:
+            r = auto_adopt_from_artifact(self.L.conn, artifact_id,
+                                         preflight_ssh=self.ssh)
+        except Exception as e:
+            self.notify(f"⚠️ 任务 {task_id[:8]} 建议自动采纳探测失败（不阻塞"
+                        f"人工采纳路径）：{e}")
+            return
+        if r.get("ok"):
+            self.notify(f"🤖 任务 {task_id[:8]} 指纹信任建议自动采纳"
+                        f"（revision={r.get('revision')}，已留痕"
+                        f" contract_auto_adopted，digest 汇总通知）")
+
+    # ---------- 单门禁执行 ----------
+    def _run_gate(self, aid, att, gate, head, wt_path, contract) -> None:
+        run_n = self.L.conn.execute(
+            "SELECT COUNT(*) c FROM validations WHERE attempt_id=? AND gate=?",
+            (aid, gate)).fetchone()["c"] + 1
+        key = f"{aid}:{gate}:{head}:{run_n}"
+        rc = 0          # 异常路径无 rc：不做 infra 分类，按 error 记账
+        try:
+            if gate == "G0":
+                rc, out = self._g0(att, wt_path, contract)
+                if rc != 0 and not out.strip():
+                    out = f"G0 命令失败且无输出（rc={rc}）：{contract.get('g0_command', '')[:200]}"
+            elif gate == "G1":
+                rc, out = self._g1(att, wt_path, contract)
+            elif gate == "G2":
+                rc, out = self._g2(att, wt_path, contract)
+            elif gate == "G-test":
+                rc, out = self._gtest(att, wt_path, contract)
+            elif gate == "REL-release-assets":
+                rc, out = self._g_release_assets(att, wt_path, contract)
+            elif gate == "REL-endpoint-wiring":
+                rc, out = self._g_endpoint_wiring(att, wt_path, contract)
+            else:
+                raise ValueError(f"未知门禁 {gate}")
+            status = "passed" if rc == 0 else ("error" if rc == 2 else "failed")
+        except Exception as e:
+            status, out = "error", f"runner_error: {e}"
+            rc = 2                   # FIX-19b：异常路径按 ENVIRONMENT 域记账
+        # FIX-19 归责分离：G0/G1 infra 类失败（文件缺失/前缀拼错）改判
+        # contract_infra_error——是合同笔误不是工人失败：仍记 failed（走
+        # changes_requested 返工闭环）但附 failure_class，retry 侧预算豁免
+        failure_class, suggestions = "", []
+        failure_domain = ""          # FIX-19b 五域归责标注
+        invalid_paths = []
+        if gate == "G1" and rc != 0 and "改动越界:" in out:
+            failure_class = "contract_violation"
+            failure_domain = "CONTRACT"
+            _, suggestions = classify_gate_failure(
+                gate, out, contract.get("allowed_paths") or [])
+            invalid_paths = [item["bad"] for item in suggestions]
+            if not invalid_paths:
+                import re
+                match = re.search(r"改动越界: \[(.*?)\]", out, re.S)
+                if match:
+                    invalid_paths = re.findall(r"'([^']+)'", match.group(1))
+            suggestions = []
+        if rc != 0 and gate in ("G0", "G1") and not failure_class:
+            is_infra, suggestions = classify_gate_failure(
+                gate, out, contract.get("allowed_paths") or [])
+            if is_infra:
+                status = "failed"
+                failure_class = "contract_infra_error"
+                failure_domain = "CONTRACT"
+        if rc != 0 and not failure_class and status in ("error", "failed"):
+            # runner/环境类失败（runner_error、命令跑不起来等）→ ENVIRONMENT 域
+            failure_class = "environment_infra_error"
+            failure_domain = "ENVIRONMENT"
+        if rc != 0 and gate in ("REL-release-assets", "REL-endpoint-wiring") \
+                and not failure_class:
+            # REL 发布类门禁失败＝交付缺发布要件（CONTRACT 域，非工人实现 bug
+            # 也非环境抖动）：证据链标缺，走 changes_requested 返工闭环
+            failure_class = "release_requirement_missing"
+            failure_domain = "CONTRACT"
+        evidence = {"output_tail": out[-2000:]}
+        if invalid_paths:
+            evidence["invalid_paths"] = invalid_paths
+            evidence["allowed_paths"] = contract.get("allowed_paths") or []
+        g2_meta = getattr(self, "_last_g2_model_meta", None)
+        if gate == "G2" and g2_meta:
+            evidence["model"] = g2_meta  # provider/resolved_model/request_id/policy_version 留痕
+        if failure_class:
+            evidence["failure_class"] = failure_class
+            evidence["failure_domain"] = failure_domain
+            evidence["suggestions"] = suggestions
+        self.L.record_validation(
+            attempt_id=aid, gate=gate, status=status, subject_sha=head,
+            evaluator_type="script" if gate != "G2" else "agent",
+            evaluator_id=contract.get("judge_backend") if gate == "G2" else "gate-runner",
+            idempotency_key=key, evidence=evidence)
+
+    def _gtest(self, att, wt_path, contract) -> tuple[int, str]:
+        """FIX-18 缺口4：可选测试门禁——合同声明 test_command 时执行。
+
+        防 recovery.py 方法错位类"编译过但运行炸"事故（2026-11-18 实证毒化 4 小时）：
+        静态检查过不等于跑得起来，只有真执行一次才暴露运行时炸点。合同写法：
+        "gates": [..., "G-test"] + "test_command": "python3 -m unittest discover -q"。
+        """
+        cmd = contract.get("test_command")
+        if not cmd:
+            return 0, "no test_command configured: auto-pass"
+        cmd = self._sanitize_g0(cmd)
+        if not wt_path:
+            return 1, ("infra_error: worktree path unavailable; "
+                       "refuse to run test_command in main clone")
+        rc, out = self.ssh(contract.get("validation_host", contract["host"]), f"cd {wt_path} && {cmd}")
+        if (rc != 0 and "No such file or directory" in out
+                and "ModuleNotFoundError" not in out):
+            # 命令本身跑不起来（环境性）→ error 不占返工额度；断言失败仍算 failed
+            return 2, "infra_error(test_command_unrunnable): " + out[-500:]
+        return rc, out
+
+    @staticmethod
+    def _sanitize_g0(cmd: str) -> str:
+        """剥掉 g0 命令里硬编码的 cd <主克隆路径> 前缀。
+
+        事故 2026-11-15：门禁 runner 已 cd 进 worktree，合同 g0 里再写
+        `cd /Users/.../repo &&` 会覆盖回主克隆，新文件全部 "Can't list"，
+        环境性失败被当成交付失败烧掉重试次数。防御纵深：入口 lint（dispatch_cli）
+        + 这里运行期剥离，双保险。"""
+        parts = cmd.split("&&", 1)
+        if len(parts) == 2 and parts[0].strip().startswith("cd "):
+            return parts[1].strip()
+        return cmd
+
+    def _g_release_assets(self, att, wt_path, contract) -> tuple[int, str]:
+        """REL-release-assets：产物资产 + latest.json 指针双件套存在性检查。
+
+        rel-1.1.16 教训：工人改了打包脚本但没产出/没更新产物资产与
+        latest.json 指针，合并后发布通道空转。分发目录缺 latest.json、
+        版本/sha256 与产物不一致都判失败，输出缺失项清单。
+        """
+        from ledger.contract_preflight import (probe_release_assets,
+                                               verify_release_assets)
+        dist = ((contract.get("release_assets") or {}).get("dist_dir")
+                or "dist").strip("/") or "."
+        host = contract.get("validation_host", contract["host"])
+        if not wt_path:
+            return 2, ("infra_error: worktree path unavailable; "
+                       "refuse to check release assets in main clone")
+        facts = probe_release_assets(self.ssh, host, wt_path, dist)
+        missing = verify_release_assets(facts)
+        if missing:
+            return 1, ("REL 产物双件套缺失（%d 项）：\n- %s\n"
+                       "dist_dir=%s listing=%s"
+                       % (len(missing), "\n- ".join(missing), dist,
+                          facts.get("dir_listing")[:10]))
+        return 0, ("release assets ok: %s/latest.json version=%s sha256=%s…"
+                   % (dist, facts["version"], facts["sha256"][:16]))
+
+    def _g_endpoint_wiring(self, att, wt_path, contract) -> tuple[int, str]:
+        """REL-endpoint-wiring：交付 diff 新增 API/功能必须有端点注册/接线。
+
+        wire-canonical-01 教训：canonical 消息 API 合了但没接线到 9102
+        端点，客户端吃不到。diff 中新增 API 信号而路由表/注册函数 diff
+        为空 → 失败，judge 证据链标缺。
+        """
+        from ledger.contract_preflight import endpoint_wiring_gate_check
+        if not wt_path:
+            return 2, ("infra_error: worktree path unavailable; "
+                       "refuse to check endpoint wiring in main clone")
+        rc, diff = self.ssh(
+            contract.get("validation_host", contract["host"]),
+            self._diff_cmd(wt_path,
+                           target_branch=contract.get("target_branch", "main"))
+            + " | head -c 200000")
+        if rc != 0:
+            return rc, diff
+        res = endpoint_wiring_gate_check(diff)
+        if not res["ok"]:
+            return 1, ("端点接线缺失：\n- " + "\n- ".join(res["missing"])
+                       + "\n新增 API 信号（前 10）：\n- "
+                       + "\n- ".join(res["apis"][:10]))
+        if res["apis"]:
+            return 0, ("endpoint wiring ok: %d 处新增 API，接线命中 %d 处"
+                       % (len(res["apis"]), len(res["wiring_hits"])))
+        return 0, "no new API in diff: auto-pass"
+
+    def _g0(self, att, wt_path, contract) -> tuple[int, str]:
+        cmd = contract.get("g0_command")
+        if not cmd:
+            return 0, "no g0_command configured: auto-pass"
+        cmd = self._sanitize_g0(cmd)
+        if not wt_path:
+            # worktree 路径解析不出时拒绝运行而不是回退主克隆：
+            # 在主克隆跑 g0 对新文件类交付必然假失败（环境性失败误判）
+            return 1, ("infra_error: worktree path unavailable; "
+                       "refuse to run g0 in main clone")
+        rc, out = self.ssh(contract.get("validation_host", contract["host"]), f"cd {wt_path} && {cmd}")
+        if rc != 0 and ("Can't list" in out or "can't open file" in out
+                        or "No such file or directory" in out):
+            # 环境性失败标记：调用方按 error 处理（不占返工额度，门禁可重跑）
+            return 2, "infra_error(files_not_found_in_worktree): " + out[-500:]
+        return rc, out
+
+    @staticmethod
+    def _diff_cmd(wt_path: str, names_only: bool = False,
+                  target_branch: str = "main") -> str:
+        """含 untracked 的完整变更视图，基线由合同目标分支决定。
+
+        必须 -c core.quotepath=false：git 默认把非 ASCII 路径转义成
+        "docs/Windows\\350\\275..."（C 引用式），G1 前缀匹配必误判越界
+        （2026-11-15 OPS-1 事故：中文文件名 SOP 被误杀）。"""
+        base_ref = "origin/" + (target_branch or "main")
+        base = (f"$(git -c core.quotepath=false merge-base HEAD {base_ref}"
+                " 2>/dev/null || git rev-parse HEAD)")
+        if names_only:
+            return (f"cd {wt_path} && git -c core.quotepath=false diff"
+                    f" --name-only {base} 2>/dev/null;"
+                    " git -c core.quotepath=false ls-files -o --exclude-standard")
+        inner = ('for f in $(git -c core.quotepath=false ls-files -o'
+                 ' --exclude-standard); do'
+                 ' echo; echo "=== $f ==="; sed -n "1,120p" "$f"; done')
+        return (f"cd {wt_path} && git -c core.quotepath=false diff {base}"
+                f" 2>/dev/null; {inner}")
+
+    def _g1(self, att, wt_path, contract) -> tuple[int, str]:
+        """默认规则：变更路径 ⊆ allowed_paths（含 untracked；合同给的话）。"""
+        allowed = contract.get("allowed_paths")
+        if not allowed:
+            return 0, "no allowed_paths configured: auto-pass"
+        rc, out = self.ssh(contract.get("validation_host", contract["host"]),
+                           self._diff_cmd(wt_path, names_only=True,
+                                          target_branch=contract.get("target_branch", "main")))
+        if rc != 0:
+            return rc, out
+        # 规范化："./" 表示仓库根（匹配一切裸路径），其余按前缀匹配
+        norm = [a[2:] if a.startswith("./") else a for a in allowed]
+        bad = [p for p in out.split() if not any(p.startswith(a) for a in norm)]
+        if bad:
+            return 1, f"改动越界: {bad}"
+        return 0, f"paths ok: {out.split()}"
+
+    def _g2_prompt(self, att, wt_path, contract) -> str:
+        rc, diff = self.ssh(
+            contract.get("validation_host", contract["host"]),
+            self._diff_cmd(wt_path, target_branch=contract.get("target_branch", "main"))
+            + " | head -c 30000")
+        if not diff.strip():
+            raise RuntimeError("empty diff（无变更内容，拒绝空评判）")
+        rel_note = ""
+        if any(str(g).startswith("REL-") for g in contract.get("gates", [])):
+            rel_note = (
+                "\n本合同为发布类（REL）合同，证据链必须覆盖：①产物资产与"
+                " latest.json 指针（版本号、sha256 与产物一致）；②新增 API"
+                " 的端点注册/接线代码（路由表/注册函数 diff 非空）。缺任一"
+                "项必须判 FAIL 并在理由中写明缺失项（judge 证据链标缺）。\n")
+        return (
+            "你是异源验收评判员。请评审以下变更是否满足合同要求。\n"
+            f"合同：{contract.get('prompt', '')}\n"
+            f"约束：{json.dumps({k: contract.get(k) for k in ('allowed_paths', 'forbidden_paths', 'required_checks')}, ensure_ascii=False)}\n"
+            f"{rel_note}"
+            f"diff（截断）：\n{diff}\n\n"
+            "第一行只输出：VERDICT: PASS 或 VERDICT: FAIL。随后给理由。")
+
+    def _parse_verdict_text(self, text: str) -> tuple:
+        """从评判全文提取 (verdict, 全文)；无 VERDICT 行 → 保守 FAIL。"""
+        verdict = None
+        for line in text.splitlines():
+            if line.strip().startswith("VERDICT:"):
+                v = line.split(":", 1)[1].strip().upper()
+                verdict = "PASS" if v.startswith("PASS") else "FAIL"
+        if verdict is None:
+            verdict = "FAIL"  # 有结论但格式不对：保守判 FAIL（人工可看证据）
+        return verdict, text
+
+    def _g2(self, att, wt_path, contract) -> tuple[int, str]:
+        """异源评判：judge_backend 会话（默认）或直连 LLM（judge_mode=llm，
+        走 ModelProvider delivery_review 路由），读 diff+合同，首行 VERDICT: PASS/FAIL。"""
+        prompt = self._g2_prompt(att, wt_path, contract)
+        self._last_g2_model_meta = None
+        if contract.get("judge_mode") == "llm":
+            # RC-07a：读验收器显式配置（tier/gate/三级覆盖；无配置=builtin
+            # 走 delivery_review 现有路由，行为与之前完全一致）。
+            from ledger.verifier_config import complete_for_verifier
+            resp = complete_for_verifier(
+                "g2_judge", prompt, risk_tier=contract.get("risk_tier"))
+            self._last_g2_model_meta = resp.meta()
+            verdict, reply = self._parse_verdict_text(resp.text)
+            return (0 if verdict == "PASS" else 1), \
+                f"G2 verdict: {verdict}\n{reply[-1500:]}"
+        judge_backend = contract.get("judge_backend", "codex")
+        host = contract.get("judge_host", "mac")
+        bridge = self.bridges.get(f"{host}:{judge_backend}")
+        if bridge is None:
+            raise RuntimeError(f"无评判 bridge: {host}:{judge_backend}")
+        owner, review_attempt = self.session_allocator.review_owner(
+            att["task_id"], f"{host}:{judge_backend}", wt_path or contract["repo"])
+        allocation = self.session_allocator.ensure_session(owner, review_attempt)
+        if not allocation.ready:
+            raise RuntimeError(f"评判会话等待对账: {allocation.reason_code}")
+        self.session_allocator.bind_attempt(allocation, review_attempt, json.loads(owner["contract"]))
+        sid = allocation.session_id
+        reply = ""
+        completed = False
+        try:
+            self.session_allocator.submit_turn(allocation, review_attempt["attempt_id"], prompt)
+            result = self._await_verdict(bridge, sid)
+            if result is None:
+                raise RuntimeError("评判会话无响应（error，可重跑）")
+            verdict, reply = result
+            completed = True
+        finally:
+            if completed:
+                self.session_allocator.finish_attempt_turn(review_attempt["attempt_id"])
+            self.session_allocator.finish_review(review_attempt["attempt_id"], completed=completed)
+        if verdict is None:
+            raise RuntimeError("评判会话无响应（error，可重跑）")
+        return (0 if verdict == "PASS" else 1), f"G2 verdict: {verdict}\n{reply[-1500:]}"
+
+    def _await_verdict(self, bridge, sid, timeout_s: int = 300) -> tuple | None:
+        """返回 (verdict, 评判全文)；无响应返回 None。"""
+        seen_busy = False
+        t0 = time.time()
+        while time.time() - t0 < timeout_s:
+            if bridge.busy(sid):
+                seen_busy = True
+            elif seen_busy:
+                text = bridge.last_text(sid) or ""
+                verdict = None
+                for line in text.splitlines():
+                    if line.strip().startswith("VERDICT:"):
+                        v = line.split(":", 1)[1].strip().upper()
+                        verdict = "PASS" if v.startswith("PASS") else "FAIL"
+                if verdict is None:
+                    verdict = "FAIL"  # 有结论但格式不对：保守判 FAIL（人工可看证据）
+                return verdict, text
+            time.sleep(5)
+        return None
+
+    # ---------- 辅助 ----------
+    def _wt_path(self, aid: str) -> str:
+        row = self.L.conn.execute(
+            "SELECT * FROM attempts a WHERE a.attempt_id=?",
+            (aid,)).fetchone()
+        if row is None:
+            return ""
+        return resolve_wt_path(self.L, self.bridges, row)
+
+    def _head_sha(self, att, wt_path, contract) -> str:
+        """验收对象 = 提交 SHA + 工作区内容指纹（agent 常不提交，纯 HEAD 看不出变化）。
+
+        git hash-object --stdin 跨平台可用（不需要 sha256sum/shasum）。
+        """
+        try:
+            if wt_path:
+                rc, out = self.ssh(
+                    contract["host"],
+                    f"git -C {wt_path} rev-parse HEAD;"
+                    f" git -C {wt_path} status --porcelain | git hash-object --stdin")
+                if rc == 0 and out.strip():
+                    return "|".join(out.strip().splitlines())
+        except Exception:
+            pass
+        return att["attempt_id"]  # 拿不到指纹的退化：绑定 attempt id（绝不会误匹配）
+
+    def _target_base(self, att, contract) -> str:
+        repo = contract.get("validation_repo") or contract["repo"]
+        rc, out = self.ssh(contract.get("validation_host", contract["host"]),
+                           f"git -C {shlex.quote(repo)} rev-parse"
+                           f" {contract.get('target_branch', 'main')}")
+        return out.strip().splitlines()[-1] if rc == 0 else ""
+
+    def _latest_result(self, aid, gate, sha) -> bool:
+        return self.L.conn.execute(
+            "SELECT 1 FROM validations WHERE attempt_id=? AND gate=?"
+            " AND subject_sha=? AND stale=0 LIMIT 1",
+            (aid, gate, sha)).fetchone() is not None

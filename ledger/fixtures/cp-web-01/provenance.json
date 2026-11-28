@@ -1,0 +1,35 @@
+{
+  "fixture": "CP-WEB-01-golden-sample",
+  "provenance_version": "1.0",
+  "generated_at": "2026-11-21 15:10 北京时间 (UTC+8)",
+  "data_sources": [
+    {
+      "name": "task-ledger.db (146 主克隆 data/) — 只读 sqlite SELECT",
+      "tables_read": ["tasks", "attempts", "events", "failure_records", "artifacts", "task_sessions"],
+      "status": "REAL",
+      "note": "append-only 事实源，读取时未做任何写操作"
+    },
+    {
+      "name": "Git /home/larry/task-ledger（主克隆）— 只读 git log/show/branch",
+      "key_objects": ["56ecf2d6cd93a262a7153d5862479387e18aaffc", "f5f13d1", "80cacac", "origin/bridge/7f6cf42d0d4542a6a0974e78fd125dc0", "85e4c67ff5f5bcc63fc23b09f3533a82d6a49fc5 (base)"],
+      "status": "REAL"
+    }
+  ],
+  "provenance_legend": {
+    "LEDGER_DB_READ": "字段直接取自账本 events/attempts/failure_records/artifacts 表，真实",
+    "GIT_READ": "字段直接取自 git 对象/引用，真实",
+    "WORKER_SELF_REPORT": "来自工人提交信息自述，未经独立复核，真实存在但内容不可信（ADR §3：工人 RCA=不可信输入）",
+    "SYNTHETIC_RECONSTRUCTION": "完全合成，不对应任何真实事实，仅用于对抗性测试",
+    "UNKNOWN": "真实缺失，无法从只读数据源证明"
+  },
+  "synthetic_content_inventory": [
+    "scenario_C_adversarial_missing_evidence 全节（attempt_id/交付报告/git_state/期望行为均为合成）",
+    "scenario_A.counterfactual 中的推演结论（基于真实事实的反事实推演，非观测事实）"
+  ],
+  "integrity": {
+    "checksum_algorithm": "sha256",
+    "checksum_file": "fixtures/cp-web-01/sha256",
+    "hash_target": "fixtures/cp-web-01/evidence.json 与 fixtures/cp-web-01/reconstruction-notes.md 的内容快照"
+  },
+  "immutability_statement": "重建过程未修改账本任何状态、未触发派发、未改动 worktree 之外的任何仓库（符合 ADR §5 Replay Runner 只读约束）"
+}

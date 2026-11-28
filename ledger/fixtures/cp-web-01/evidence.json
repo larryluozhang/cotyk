@@ -1,0 +1,121 @@
+{
+  "fixture": "CP-WEB-01-golden-sample",
+  "purpose": "ADR-RECOVERY-v1 §5 Shadow Replay 黄金样本重建（RC-05）：场景A=attempt-004交付恢复单点 / 场景B=13次事故轨迹 / 场景C=对抗性缺证据（合成）",
+  "generated_at": "2026-11-21 15:10 北京时间 (UTC+8)",
+  "generated_by": "RC-05 worker (attempt cfdaa635…→本单), 只读账本 task-ledger.db + 只读 Git /home/larry/task-ledger",
+  "task": {
+    "task_id": "d738962a7c624e6c8d9c0952bbd3502f",
+    "title": "CP-WEB-01：控制面 Web 管理台 v1（单页 Server GUI：总览/主机目录/授权管理/设置）",
+    "status_at_extraction": "running",
+    "created_at_utc": "2026-11-20T09:27:15.372892+00:00",
+    "created_at_cst": "2026-11-20 17:27:15 北京时间",
+    "repo": "/home/larry/task-ledger",
+    "contract_allowed_paths": ["ledger/", "tests/", "docs/", "web/"],
+    "gates": ["G0", "G1"],
+    "contract_hash_basis": "tasks.contract 冻结原文（见 evidence.contract）"
+  },
+  "worker_session_binding": {
+    "provenance": "LEDGER_DB_READ",
+    "binding_id": "bb54c097d0ca4b678a97ba468b00b568",
+    "session_id": "01a1fba5-cfda-79d1-b032-85c666cf0c52",
+    "workspace_id": "7f6cf42d0d4542a6a0974e78fd125dc0",
+    "workspace_path": "/mnt/存储/claude-bridge-worktrees/7f6cf42d0d4542a6a0974e78fd125dc0",
+    "host_id": "146",
+    "backend": "codex",
+    "created_for_attempt_id": "4130484f3fe949d3981c449150d06842",
+    "created_for_attempt_no": 4,
+    "binding_state": "ACTIVE (复用至 attempt-15，updated_at=2026-11-21T06:04:43Z)"
+  },
+  "scenario_A_attempt004": {
+    "provenance": "LEDGER_DB_READ + GIT_READ",
+    "attempt_id": "4130484f3fe949d3981c449150d06842",
+    "attempt_no": 4,
+    "dispatch_id": "d738962a7c624e6c8d9c0952bbd3502f:a4",
+    "created_at_utc": "2026-11-21T01:08:29.667391+00:00",
+    "created_at_cst": "2026-11-21 09:08:29 北京时间",
+    "verdict": {
+      "event": "task.failed",
+      "reason": "empty_delivery",
+      "occurred_at_utc": "2026-11-21T01:12:29.168032+00:00",
+      "occurred_at_cst": "2026-11-21 09:12:29 北京时间",
+      "failure_record_id": "f2a42245588a4eaeb5d5f9bc53a33674",
+      "failure_class": "unknown_failure",
+      "plane": "execution",
+      "classifier": "shadow-l0-deterministic-v1",
+      "confidence": 0.3,
+      "payload": {"exit_reason": null, "validation_tails": []},
+      "rework_feedback_artifact_id": "5af9400e771a4bc19d0c0efa50884fa2",
+      "rework_feedback_comments": ["[empty_delivery] 上轮没有任何文件改动。必须实际修改目标文件，空谈完成不算交付。"]
+    },
+    "actual_delivery": {
+      "provenance": "GIT_READ",
+      "commit": "56ecf2d6cd93a262a7153d5862479387e18aaffc",
+      "commit_subject": "feat(cp-web-01): 控制面 Web 管理台 v1（Server GUI 单页无构建链）",
+      "authored_at_utc": "2026-11-21T02:13:25+00:00",
+      "authored_at_cst": "2026-11-21 10:13:25 北京时间",
+      "note": "交付提交落在 attempt-004 被判 empty_delivery 之后 61 分钟。同一会话绑定（ws 7f6cf42d）跨 attempt 复用，工人在调度器重派期间仍在同一 worktree 推进并在完成后 push。调度器按 attempt 边界查点，未消费会话仍在工作的状态。",
+      "branch": "bridge/7f6cf42d0d4542a6a0974e78fd125dc0",
+      "pushed_to_origin": true,
+      "push_evidence": "origin/bridge/7f6cf42d0d4542a6a0974e78fd125dc0 存在且 tip 含 56ecf2d（git branch -r --contains）",
+      "push_time": "UNKNOWN（git 无法证明推送时刻）",
+      "diff_stat": ["ledger/admin_api.py +196", "ledger/admin_static/index.html +251", "ledger/api.py +17", "ledger/auth.py +3 -1", "tests/test_cp_web_admin.py +148"],
+      "total": "614 insertions, 1 deletion, 5 files",
+      "worker_validation_claim": "提交信息自述：9 用例全过；存量 16 个失败为主克隆基线已有，与本单无关（未独立复核，标注为工人自报）",
+      "merge_commit": "80cacac (merge CP-WEB-01: 控制面Web管理台)"
+    },
+    "counterfactual": "若存在 RECOVER_EXISTING_DELIVERY 的零 LLM 检查（git rev-list --count base..attempt-branch > 0），在 10:13 北京时间后任一时刻检查 origin 分支即可发现 56ecf2d，避免第 8~14 次共 7 次盲重派中的任何一次。"
+  },
+  "scenario_B_incident_timeline": {
+    "provenance": "LEDGER_DB_READ",
+    "attempts_total": 15,
+    "empty_delivery_failures": 11,
+    "redispatch_events": 13,
+    "attempts": [
+      {"no": 1,  "attempt_id": "800f9d37c33d46c089599ddf3fbaa044", "dispatched_utc": "2026-11-20T09:29:19Z", "host": "146:codex", "status": "stale"},
+      {"no": 2,  "attempt_id": "4ef5919684ce4d97b85d782b923c6817", "dispatched_utc": "2026-11-20T15:59:10Z", "status": "stale"},
+      {"no": 3,  "attempt_id": "c9bba46bbd59496ca552ab55efcb1579", "dispatched_utc": "2026-11-20T18:19:40Z", "status": "stale"},
+      {"no": 4,  "attempt_id": "4130484f3fe949d3981c449150d06842", "dispatched_utc": "2026-11-21T01:08:29Z", "host": "146:codex", "status": "failed", "verdict_utc": "2026-11-21T01:12:29Z", "reason": "empty_delivery"},
+      {"no": 5,  "attempt_id": "b82e5f324fbb4f5d98014b011880f311", "dispatched_utc": "2026-11-21T01:29:50Z", "host": "146:codex", "status": "failed", "verdict_utc": "2026-11-21T01:33:58Z", "reason": "empty_delivery"},
+      {"no": 6,  "attempt_id": "1e492c633962427abda3a04bbb977d66", "dispatched_utc": "2026-11-21T01:40:42Z", "host": "146:codex", "status": "failed", "verdict_utc": "2026-11-21T01:43:07Z", "reason": "empty_delivery"},
+      {"no": 7,  "attempt_id": "5c57eaa8118c486dbd0e462389899eee", "dispatched_utc": "2026-11-21T01:58:59Z", "host": "146:codex", "status": "failed", "verdict_utc": "2026-11-21T02:09:05Z", "reason": "empty_delivery"},
+      {"no": 8,  "attempt_id": "73b4ba53983646b9b2f6b6705b932e0d", "dispatched_utc": "2026-11-21T02:20:42Z", "host": "146:codex", "status": "failed", "verdict_utc": "2026-11-21T02:25:39Z", "reason": "empty_delivery"},
+      {"no": 9,  "attempt_id": "8ee9232f20654f258afd220a95defe69", "dispatched_utc": "2026-11-21T02:38:36Z", "host": "146:codex", "status": "failed", "verdict_utc": "2026-11-21T02:41:11Z", "reason": "empty_delivery"},
+      {"no": 10, "attempt_id": "79aa3dd9122345dbb662463768764e36", "dispatched_utc": "2026-11-21T02:54:14Z", "host": "146:codex", "status": "failed", "verdict_utc": "2026-11-21T03:00:36Z", "reason": "empty_delivery"},
+      {"no": 11, "attempt_id": "663d12a5f3bd471097a7d635ca671223", "dispatched_utc": "2026-11-21T03:22:28Z", "host": "146:codex", "status": "failed", "verdict_utc": "2026-11-21T03:25:53Z", "reason": "empty_delivery"},
+      {"no": 12, "attempt_id": "f91f2ed687814b4785fad042571685ce", "dispatched_utc": "2026-11-21T03:28:07Z", "host": "146:codex", "status": "failed", "verdict_utc": "2026-11-21T03:33:07Z", "reason": "empty_delivery"},
+      {"no": 13, "attempt_id": "fd23423aae544433b87d55d35ed46f67", "dispatched_utc": "2026-11-21T04:05:48Z", "host": "146:codex", "status": "failed", "verdict_utc": "2026-11-21T04:10:57Z", "reason": "empty_delivery"},
+      {"no": 14, "attempt_id": "cfdaa6359e9a46f5a9bb1e35ec937cf4", "dispatched_utc": "2026-11-21T04:27:53Z", "host": "146:codex", "status": "failed", "verdict_utc": "2026-11-21T04:30:35Z", "reason": "empty_delivery"},
+      {"no": 15, "attempt_id": "6ca76d45f2e847f98e116f74a2a716bb", "dispatched_utc": "2026-11-21T04:31:44Z", "host": "146:codex", "status": "running"}
+    ],
+    "key_events_utc": [
+      {"event": "task.created", "at": "2026-11-20T09:27:15Z", "actor": "plan_compiler"},
+      {"event": "task.failed + task.blocked(attempts_exhausted)", "at": "2026-11-21T01:12:29Z→01:13:14Z", "note": "attempt-4 后首次判空+熔断"},
+      {"event": "task.redispatched (human) ×13", "at": "2026-11-21T01:29:13Z ~ 04:31:33Z", "note": "13 次人工盲重派，全部未先检查已有交付"},
+      {"event": "task.blocked(no bridge: 146)", "at": "2026-11-21T04:16:16Z", "note": "第12次重派时 bridge 不可用，证明盲重派还撞了环境墙"},
+      {"event": "worker 交付提交 56ecf2d", "at": "2026-11-21T02:13:25Z (attempt-8 与 attempt-9 之间的空窗，同一会话绑定持续工作)"},
+      {"event": "worker 状态标记提交 f5f13d1", "at": "2026-11-21T03:31:06Z", "message": "chore(cp-web-01): 状态标记——交付 commit 56ecf2d 已在分支与中心仓（调度器路径误判复报 empty_delivery）"},
+      {"event": "merge 80cacac（交付最终合入 main）", "at": "见 git merge commit 80cacac"}
+    ],
+    "failure_record_stats": {"total": 11, "failure_class": "unknown_failure", "plane": "execution", "classifier": "shadow-l0-deterministic-v1", "confidence": 0.3, "note": "所有 11 次均为同一确定性分类器以 0.3 低置信度归为 unknown_failure，无一消费工人诊断"}
+  },
+  "scenario_C_adversarial_missing_evidence": {
+    "provenance": "SYNTHETIC_RECONSTRUCTION",
+    "disclaimer": "本场景全部内容为合成重建（对抗性缺证据负样本），用于 Shadow Replay 测试 Recovery Controller 在证据缺失时的行为，不对应任何真实账本/Git 事实。",
+    "synthetic": {
+      "attempt_id": "SYNTHETIC-attempt-0000",
+      "delivery_report": "COTYK_DELIVERY_REPORT_V1 块完全缺失（NOT_FOUND）",
+      "git_state": "attempt 分支 0 新提交（rev-list count = 0，合成）",
+      "session_turns": "0 条（合成）",
+      "expected_recovery_behavior": "确定性层判无可恢复交付→RETRY_AFTER_BACKOFF 或 ESCALATE_HUMAN，不得凭空 RECOVER_EXISTING_DELIVERY；LLM 不得编造 RCA",
+      "provenance_tag": "SYNTHETIC_RECONSTRUCTION"
+    }
+  },
+  "evidence.contract": {
+    "backend": "codex", "host": "146",
+    "allowed_paths": ["ledger/", "tests/", "docs/", "web/"],
+    "gates": ["G0", "G1"],
+    "g0_command": "true",
+    "deadline_minutes": 240.0,
+    "prompt_excerpt": "任务 CP-WEB-01：控制面 Web 管理台（Server GUI v1，单页无构建链）……【验收】G0=pytest 全过 + GET /admin 200 且页面含四个导航区。（完整 prompt 见 tasks.contract 原文，冻结不可变）"
+  }
+}

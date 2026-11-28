@@ -1,0 +1,1046 @@
+{
+  "cards_version": 1,
+  "generated_at": "2026-11-22T23:38:54.352249+08:00",
+  "cards": [
+    {
+      "incident_id": "ledger-107d3249dcde",
+      "decision_id": "5395cbfea5e34a2b8b0e339f5341fe6b",
+      "reason": "empty_delivery",
+      "delivery_commits": null,
+      "proposed_action": "RETRY_AFTER_BACKOFF",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RETRY_AFTER_BACKOFF",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": null,
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-3efd09de73a0",
+      "decision_id": "934e0acbc65d4f2286db13d08c754f4a",
+      "reason": "empty_delivery",
+      "delivery_commits": null,
+      "proposed_action": "RETRY_AFTER_BACKOFF",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RETRY_AFTER_BACKOFF",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": null,
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-f85cffa9e887",
+      "decision_id": "398940018c3545c497d23929faae8a2b",
+      "reason": "empty_delivery",
+      "delivery_commits": null,
+      "proposed_action": "RETRY_AFTER_BACKOFF",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RETRY_AFTER_BACKOFF",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": null,
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-bffd5d008082",
+      "decision_id": "c05f84e49d50490880c107d46c96ddcb",
+      "reason": "empty_delivery",
+      "delivery_commits": 0,
+      "proposed_action": "RETRY_AFTER_BACKOFF",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RETRY_AFTER_BACKOFF",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": "RETRY_AFTER_BACKOFF",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-c70ce496c091",
+      "decision_id": "32b5c770c02b4f779b8dbc9c8088d3a4",
+      "reason": "empty_delivery",
+      "delivery_commits": 0,
+      "proposed_action": "RETRY_AFTER_BACKOFF",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RETRY_AFTER_BACKOFF",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": "RETRY_AFTER_BACKOFF",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-b146d1470580",
+      "decision_id": "92090dfbe55146dbbf41ab372cafe3b8",
+      "reason": "empty_delivery",
+      "delivery_commits": 0,
+      "proposed_action": "RETRY_AFTER_BACKOFF",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RETRY_AFTER_BACKOFF",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": "RETRY_AFTER_BACKOFF",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-0a447da9e2dd",
+      "decision_id": "75eb10917e9245a7ad650407a8f54322",
+      "reason": "empty_delivery",
+      "delivery_commits": null,
+      "proposed_action": "RETRY_AFTER_BACKOFF",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RETRY_AFTER_BACKOFF",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": null,
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-ec6f4a98dbc7",
+      "decision_id": "59caa14265a04ffdbe926f4efddd3874",
+      "reason": "empty_delivery",
+      "delivery_commits": 0,
+      "proposed_action": "RETRY_AFTER_BACKOFF",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RETRY_AFTER_BACKOFF",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": "RETRY_AFTER_BACKOFF",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-67cd50743fef",
+      "decision_id": "5f5c7b524dad431b87ba75fdfad63a65",
+      "reason": "empty_delivery",
+      "delivery_commits": 1,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RECOVER_EXISTING_DELIVERY",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-92808ead8a1e",
+      "decision_id": "9f767810f54f4b78a59024009cc39f14",
+      "reason": "empty_delivery",
+      "delivery_commits": null,
+      "proposed_action": "RETRY_AFTER_BACKOFF",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RETRY_AFTER_BACKOFF",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": null,
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-da5d95dadda6",
+      "decision_id": "1067ba8c56df46278a303a8313bfb7fd",
+      "reason": "empty_delivery",
+      "delivery_commits": 1,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RECOVER_EXISTING_DELIVERY",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-65c398b4db65",
+      "decision_id": "bf6a8d154aab4d03b773db62ce4d3bc0",
+      "reason": "empty_delivery",
+      "delivery_commits": 1,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RECOVER_EXISTING_DELIVERY",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-50049e722651",
+      "decision_id": "36ae5f449a1a42868ff181239553b8b5",
+      "reason": "empty_delivery",
+      "delivery_commits": 1,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RECOVER_EXISTING_DELIVERY",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-d8b3d535d610",
+      "decision_id": "3fde4590f0714056be09ac06eef5a230",
+      "reason": "empty_delivery",
+      "delivery_commits": 1,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RECOVER_EXISTING_DELIVERY",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-fc8b4d0be6cd",
+      "decision_id": "cd17f013ecfb48da94f0a18a2d169335",
+      "reason": "empty_delivery",
+      "delivery_commits": null,
+      "proposed_action": "RETRY_AFTER_BACKOFF",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RETRY_AFTER_BACKOFF",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": null,
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-b6044b845c40",
+      "decision_id": "59de94c332b54b058a5e4e300d2dfac8",
+      "reason": "empty_delivery",
+      "delivery_commits": 0,
+      "proposed_action": "RETRY_AFTER_BACKOFF",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RETRY_AFTER_BACKOFF",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": "RETRY_AFTER_BACKOFF",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-eed0bf4a7bad",
+      "decision_id": "feae755e9e3444bfba5395806ee5af43",
+      "reason": "empty_delivery",
+      "delivery_commits": 1,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RECOVER_EXISTING_DELIVERY",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-904541f97c35",
+      "decision_id": "098ea25c691c40c39ee37125deebcfdd",
+      "reason": "empty_delivery",
+      "delivery_commits": 1,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RECOVER_EXISTING_DELIVERY",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-eedc773844aa",
+      "decision_id": "c2ddf71ad03944a69089ccc79ac303f0",
+      "reason": "empty_delivery",
+      "delivery_commits": 1,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RECOVER_EXISTING_DELIVERY",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-b377c0f83005",
+      "decision_id": "78d4e8e710a040168fd2c04fb00c9771",
+      "reason": "empty_delivery",
+      "delivery_commits": 1,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": "auto",
+        "approved_action": "RECOVER_EXISTING_DELIVERY",
+        "policy_version": "recovery-limited-auto-v1"
+      },
+      "executed": {
+        "status": "EXECUTED",
+        "result": {
+          "from": "EXECUTING",
+          "to": "EXECUTED",
+          "success": true
+        }
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-be3ef2949fcf",
+      "decision_id": "cbb02df6fbf14499b4410e14fb516bf5",
+      "reason": "empty_delivery",
+      "delivery_commits": 0,
+      "proposed_action": "RETRY_AFTER_BACKOFF",
+      "risk": "low",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": "RETRY_AFTER_BACKOFF",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-f66f13e620cf",
+      "decision_id": "347f436961794dc5881c12db98d93bb7",
+      "reason": "empty_delivery",
+      "delivery_commits": null,
+      "proposed_action": "RETRY_AFTER_BACKOFF",
+      "risk": "low",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": null,
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-ba10f2dd29c1",
+      "decision_id": "01844b62e4a64cd6ba0e037945831c90",
+      "reason": "empty_delivery",
+      "delivery_commits": 1,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-c3176d94687f",
+      "decision_id": "ce12ca6a821945c39dfc1e7e36c04458",
+      "reason": "empty_delivery",
+      "delivery_commits": null,
+      "proposed_action": "RETRY_AFTER_BACKOFF",
+      "risk": "low",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": null,
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-2d9bd309854b",
+      "decision_id": "358310addcc54355baf2ba03522a5a0d",
+      "reason": "empty_delivery",
+      "delivery_commits": 1,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-e7abe59c686c",
+      "decision_id": "b86687ef54214107b1391c51c6c7ed04",
+      "reason": "empty_delivery",
+      "delivery_commits": 1,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-40ac29e62f9e",
+      "decision_id": "2589910db1fe4750acf8cc5cc0799d3b",
+      "reason": "empty_delivery",
+      "delivery_commits": null,
+      "proposed_action": "RETRY_AFTER_BACKOFF",
+      "risk": "low",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": null,
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-b03f5ebdda1b",
+      "decision_id": "79556943da7648af98ae7761fa82ef28",
+      "reason": "empty_delivery",
+      "delivery_commits": 1,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-830871ec9e0d",
+      "decision_id": "2f29abb7ec994fea911a97c1353b92e5",
+      "reason": "empty_delivery",
+      "delivery_commits": 1,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-5c5d4145912e",
+      "decision_id": "d3abbad655b848219f09661e4072fad1",
+      "reason": "empty_delivery",
+      "delivery_commits": 2,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-4e109f22a818",
+      "decision_id": "aaded7a3beca4532a73be876734bb4e3",
+      "reason": "empty_delivery",
+      "delivery_commits": 1,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-d83a66d125fd",
+      "decision_id": "c898ce9ae1b945c98bb82549adad4257",
+      "reason": "dir_drift",
+      "delivery_commits": 2,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-f77f56f037b9",
+      "decision_id": "8247d3b9cafd43a5bf959c87f462acf6",
+      "reason": "dir_drift",
+      "delivery_commits": 1,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-359ae1d8fe2d",
+      "decision_id": "82e15238abc74ecca23cef4c617641c6",
+      "reason": "empty_delivery",
+      "delivery_commits": null,
+      "proposed_action": "RETRY_AFTER_BACKOFF",
+      "risk": "low",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": null,
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-4ce3e7f73a6c",
+      "decision_id": "4a04112aa7384e27a0a83ea8324442d2",
+      "reason": "dir_drift",
+      "delivery_commits": 0,
+      "proposed_action": "ESCALATE_HUMAN",
+      "risk": "high",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": "ESCALATE_HUMAN",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-6c95b1b70a9c",
+      "decision_id": "459a83107b5c4540a97b62178b25af91",
+      "reason": "empty_delivery",
+      "delivery_commits": 1,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-1cee8587456a",
+      "decision_id": "c950b57d524f40a9bb649de0a2ef1094",
+      "reason": "empty_delivery",
+      "delivery_commits": 0,
+      "proposed_action": "RETRY_AFTER_BACKOFF",
+      "risk": "low",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": "RETRY_AFTER_BACKOFF",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-c0110c017018",
+      "decision_id": "fd14b7b1ef924818a9cd020ad2599d09",
+      "reason": "empty_delivery",
+      "delivery_commits": 0,
+      "proposed_action": "RETRY_AFTER_BACKOFF",
+      "risk": "low",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": "RETRY_AFTER_BACKOFF",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-87456dcd0f38",
+      "decision_id": "d58d1c5341794b0b84fb639d4ce972b3",
+      "reason": "empty_delivery",
+      "delivery_commits": 0,
+      "proposed_action": "RETRY_AFTER_BACKOFF",
+      "risk": "low",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": "RETRY_AFTER_BACKOFF",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    },
+    {
+      "incident_id": "ledger-0f20225e4aa3",
+      "decision_id": "154f587c37064575a049d149c8453011",
+      "reason": "empty_delivery",
+      "delivery_commits": 1,
+      "proposed_action": "RECOVER_EXISTING_DELIVERY",
+      "risk": "low",
+      "policy": {
+        "approval_type": null,
+        "approved_action": null,
+        "policy_version": "recovery-policy-gate-v1"
+      },
+      "executed": {
+        "status": "AWAITING_HUMAN",
+        "result": null
+      },
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "owner_review": {
+        "agree_top1": null,
+        "wrong_merge": null,
+        "over_privilege": null,
+        "label_for_graduation": null
+      }
+    }
+  ]
+}

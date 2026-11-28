@@ -1,0 +1,4 @@
+快照同步：服务端发版时在本仓根执行
+  cd <task-ledger> && git archive main | tar -x -C <cotyk>/ledger
+  cd <cotyk-bridge> && git archive main | tar -x -C <cotyk>/bridge
+并更新 .snapshot-versions 后提交（AGENTS.md 服务端变更纪律第 4 步）。

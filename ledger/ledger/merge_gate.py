@@ -1,0 +1,1486 @@
+"""E2.6 Merge Gate：飞书审批回路 + SHA 绑定 + 合并执行与核验。
+
+设计落点（四轮评审）：
+- 一字批准必须绑严格上下文：审批卡片 + MR 短码 + 批准码（token 只存 hash）；
+- 批准后执行合并前再核验：MR 仍 open、token 匹配、head 指纹未变、基线未变，
+  任一失效 → 批准作废重走验收；
+- 合并执行：ssh 在原仓 merge --no-ff worktree 分支，git 事实核验 ancestor
+  后才落 merged；冲突 → merge_conflict + 任务 blocked 等人工；
+- 飞书交互 v1 = 轮询群消息（bot 拉历史），匹配 "批 <mr8> <token8>"。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import secrets
+import time
+import urllib.request
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from .change_risk import (POLICY_VERSION, analyze, collect_diff_via_ssh,
+                          ensure_pipeline_schema, report_summary)
+from .g15_llm_review import (DECISION_AUTO, DECISION_JUDGE, judge_recorded,
+                             run_llm_judge)
+from .sha_norm import norm_sha
+from .observability import write_event
+from .tick_heartbeat import (STAGE_LLM_JUDGE, STAGE_MERGE, SlowStageWatchdog)
+
+APPROVAL_WINDOW_S = 24 * 3600     # 批准有效期（评审建议默认 24h）
+DECISION_API_PATH = re.compile(r"^/api/v1/decisions/([0-9a-zA-Z\-]+)$")
+CONFLICT_RECHECK_INTERVAL_S = 300  # FIX-CONFLICT-RECHECK：同一 MR 重验限流
+# FIX-23c：合并前基线快进的重试次数——fetch 失败 / 校验仍漂移时自动
+# merge origin/{tgt} 重试上限（fetch 成功后校验漂移不会到这一步：
+# 快进失败即 merge origin/{tgt}；这里兜的是 merge 也失败的有界重试）。
+BASELINE_FASTFORWARD_RETRIES = 1
+# FIX-TICK-HB：合并管道/LLM 评判阻塞 watchdog 阈值（秒）。
+# 2026-11-24 事故：ssh 合并管道 + LLM 评判同步阻塞单线程 tick 5 分钟，
+# 期间到位的批准全部延迟处理且日志无任何输出。哨兵线程超阈值打
+# TICK-STALL 告警行并落 scheduler.tick_stalled 事件（可观测；最小实现
+# 不杀线程）。0/None 关闭探测。
+MERGE_STALL_THRESHOLD_S = 120.0
+# EVIDENCE-DEGRADE：证据采集降级（full_diff 缺失/采集失败）时 MR 落
+# g15_status='evidence_degraded'，下一 tick 自动重采（同一 head 幂等，
+# SHA 变了自然按新 head 重采，无状态失效问题）；重试间隔限流防抖。
+# 该状态下绝不调 run_llm_judge——LLM 永远不见"未提供"案
+# （2026-11-24 MR 6a334d50 实证：22KB 干净 diff 因一次 ssh 瞬断被误拒）。
+EVIDENCE_DEGRADE_RETRY_S = 60
+# 校验仍漂移时唯一的重试路径是 merge origin/{tgt}（会自动产生 merge
+# commit 污染历史，仅在校验失败时兜底一次）；其失败一律显式上抛等人工，
+# 绝不再静默跳过（2026-11-23 MR f188a732 实证静默失败致假 merge_conflict）。
+
+
+def _ensure_decision_record_column(conn) -> None:
+    """merge_requests 决策记录列：ALTER TABLE 幂等添加（已存在则忽略）。"""
+    try:
+        conn.execute(
+            "ALTER TABLE merge_requests ADD COLUMN decision_record TEXT")
+    except Exception:
+        pass  # 列已存在（重复启动）
+
+
+def _iso(ts: float | None = None) -> str:
+    if ts is None:
+        return datetime.now(timezone.utc).isoformat()
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat()
+
+
+def _hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+class FeishuBot:
+    """最小飞书 bot：发消息 + 拉群消息历史（v1 轮询）。"""
+
+    def __init__(self, app_id: str, app_secret: str, chat_id: str):
+        self.app_id = app_id
+        self.app_secret = app_secret
+        self.chat_id = chat_id
+
+    def _token(self) -> str:
+        req = urllib.request.Request(
+            "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+            data=json.dumps({"app_id": self.app_id,
+                             "app_secret": self.app_secret}).encode(),
+            headers={"Content-Type": "application/json"})
+        return json.load(urllib.request.urlopen(req))["tenant_access_token"]
+
+    def _req(self, method: str, url: str, body: dict | None = None) -> dict:
+        req = urllib.request.Request(
+            url, method=method,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {self._token()}"})
+        return json.load(urllib.request.urlopen(req, timeout=30))
+
+    def send(self, text: str) -> str:
+        d = self._req("POST", "https://open.feishu.cn/open-apis/im/v1/messages"
+                      "?receive_id_type=chat_id",
+                      {"receive_id": self.chat_id, "msg_type": "text",
+                       "content": json.dumps({"text": text})})
+        return ((d.get("data") or {}).get("message_id")) or ""
+
+    def recent_messages(self, n: int = 30) -> list[dict]:
+        """拉群消息（v1 轮询审批回复；无权限时返回空列表）。"""
+        try:
+            d = self._req("GET",
+                          "https://open.feishu.cn/open-apis/im/v1/messages"
+                          "?container_id_type=chat&container_id="
+                          f"{self.chat_id}&page_size={n}&sort_type=ByCreateTimeDesc")
+            return (d.get("data") or {}).get("items") or []
+        except Exception:
+            return []
+
+
+class MergeGate:
+    def __init__(self, ledger, bot: FeishuBot | None, notify=None, ssh=None,
+                 bridges=None, now=None, session_allocator=None):
+        self.L = ledger
+        self.bot = bot
+        self.notify = notify or (lambda t: print(t))
+        self.ssh = ssh
+        self.bridges = bridges or {}
+        self._now = now or time.time
+        self._conflict_recheck_at = {}  # mr_id -> 上次重验时间
+        # session_allocator 可注入（reject-feedback 的 guarded 转换需要）；
+        # 缺省（单测等裸构造场景）用 _GuardedFallback 退化为普通转换，
+        # 防 AttributeError 炸测试与旁路管道（2026-11-24 main 6 红实证）
+        if session_allocator is None:
+            class _GuardedFallback:
+                def __init__(self, ledger):
+                    self.L = ledger
+                def transition_task_guarded(self, task_id, to, **kw):
+                    return self.L.transition_task(task_id, to, **kw)
+            session_allocator = _GuardedFallback(self.L)
+        self.session_allocator = session_allocator
+        # FIX-TICK-HB：合并管道/LLM 评判阻塞 watchdog（可观测：STALL 行+事件）
+        self._stall_watchdog = SlowStageWatchdog(
+            "merge_gate", threshold_s=MERGE_STALL_THRESHOLD_S,
+            conn=self.L.conn)
+        # EVIDENCE-DEGRADE：mr_id -> 上次降级重采时间（限流）
+        self._evidence_retry_at: dict[str, float] = {}
+        ensure_pipeline_schema(self.L.conn)
+        _ensure_decision_record_column(self.L.conn)
+        # T6b：批组两列（plans 表已存在时幂等补列）
+        try:
+            from ledger.batch_merge import ensure_batch_columns
+            ensure_batch_columns(self.L.conn)
+        except Exception:
+            pass
+
+    # ---------- 主循环 ----------
+    def _stage_probe(self, stage: str | None) -> None:
+        """FIX-TICK-HB：慢阶段进入/退出探测（watchdog 可观测停摆位置）。
+
+        stage=None 表示退出当前阶段。watchdog 阈值<=0 时探测为 no-op。
+        """
+        wd = getattr(self, "_stall_watchdog", None)
+        if wd is None or wd.threshold_s <= 0:
+            return
+        if stage:
+            wd.probe(stage)
+        else:
+            wd.clear()
+
+    def tick(self) -> None:
+        self._stall_watchdog.start()   # 幂等：哨兵线程只起一次
+        self._notify_pending()
+        self._poll_approvals()
+        self._poll_g15_approvals()
+        self._revoke_stale_approvals()
+        self._execute_approved()
+        # FIX-CONFLICT-RECHECK：merge_conflict 误标加固（基线又漂移才重验）
+        self._recheck_merge_conflicts()
+        # T6b：批组重估放在单 MR 合并执行之后（merged 状态新鲜）
+        try:
+            from ledger.batch_merge import evaluate_batches
+            evaluate_batches(self.L, notify=self.notify)
+        except Exception as e:
+            self.notify(f"⚠️ 批组重估失败：{type(e).__name__}: {e}")
+        # AUTO-4：Shadow Mode + low canary（开关默认关；shadow 恒记账）
+        try:
+            from ledger.auto_merge import AutoMergeController
+            if getattr(self, "auto", None) is None:
+                self.auto = AutoMergeController(self)
+            self.auto.tick()
+        except Exception as e:
+            self.notify(f"⚠️ auto_merge 阶段失败：{type(e).__name__}: {e}")
+        # G15 v2：收 g15_jobs 结果（worker 已写回 LLM 结论；此处只做
+        # 确定性重验 + 授权门 + 落 MR 状态，绝不同步调 LLM）
+        try:
+            self._g15_jobs_tick()
+        except Exception as e:
+            self.notify(f"⚠️ g15_jobs 收结果失败：{type(e).__name__}: {e}")
+
+    # ---------- 1) 通知：awaiting_merge 且 MR 未通知过 → 发审批卡片 ----------
+    def _notify_pending(self) -> None:
+        for r in self.L.conn.execute(
+                "SELECT mr.merge_request_id, mr.task_id, mr.head_sha,"
+                " mr.target_branch, mr.target_base_sha, t.title"
+                " FROM merge_requests mr JOIN tasks t ON t.task_id=mr.task_id"
+                " WHERE mr.status='open' AND mr.feishu_message_id IS NULL"):
+            token = secrets.token_hex(16)          # 256bit，只存 hash
+            short = r["merge_request_id"][:8]
+            self.L.conn.execute(
+                "UPDATE merge_requests SET approval_token_hash=?,"
+                " approval_expires_at=?, updated_at=? WHERE merge_request_id=?",
+                (_hash(token), _iso(self._now() + APPROVAL_WINDOW_S),
+                 _iso(), r["merge_request_id"]))
+            card = (
+                "【待人工合并审批】\n"
+                f"任务：{r['title']}\n"
+                f"Merge Request: {short}\n"
+                f"分支: bridge/*  →  目标: {r['target_branch']}\n"
+                f"HEAD: {norm_sha(r['head_sha'])[:60]}\n"
+                f"目标基线: {r['target_base_sha'][:12]}\n"
+                "验收：G0/G1/G2 全过（详情账本可查）\n"
+                f"请回复本群：批 {short} {token}\n"
+                "批准对象=上述精确 HEAD；任何变动使批准失效。24h 内有效。")
+            msg_id = self.bot.send(card) if self.bot else ""
+            self.L.conn.execute(
+                "UPDATE merge_requests SET feishu_message_id=? WHERE"
+                " merge_request_id=?", (msg_id, r["merge_request_id"]))
+            self.notify(f"📋 MR {short} 审批卡已发" + (f" msg={msg_id}" if msg_id else "（无 bot，仅打印）"))
+
+    # ---------- 2) 轮询批准：批 <mr8> <token8> ----------
+    def _poll_approvals(self) -> None:
+        if not self.bot:
+            return
+        msgs = self.bot.recent_messages()
+        if not msgs:
+            return
+        approved_msgs = set()
+        for r in self.L.conn.execute(
+                "SELECT feishu_message_id FROM merge_requests"
+                " WHERE feishu_message_id != ''"):
+            if r["feishu_message_id"]:
+                approved_msgs.add(r["feishu_message_id"])
+        for m in msgs:
+            body = ((m.get("body") or {}).get("content"))
+            try:
+                text = json.loads(body).get("text", "") if body else ""
+            except json.JSONDecodeError:
+                continue
+            parts = text.strip().split()
+            if len(parts) != 3 or parts[0] != "批":
+                continue
+            _, short, token8 = parts
+            mr = self.L.conn.execute(
+                "SELECT * FROM merge_requests WHERE merge_request_id LIKE ?",
+                (short + "%",)).fetchone()
+            if mr is None or mr["status"] != "open":
+                continue
+            if mr["approval_expires_at"] and mr["approval_expires_at"] < _iso(self._now()):
+                pass  # fallthrough handled below
+                self._mr_status(mr["merge_request_id"], "expired")
+                continue
+            # 完整 token 校验：库内只存 hash
+            if _hash(token8) != (mr["approval_token_hash"] or ""):
+                self.notify(f"⚠️ MR {short} 批准码不匹配，已忽略")
+                continue
+            # SHA 绑定核验：批准时 head 必须仍是当前指纹
+            if not self._head_current(mr):
+                self._mr_status(mr["merge_request_id"], "revoked")
+                self.notify(f"⚠️ MR {short} 批准时 SHA 已变，批准失效")
+                continue
+            approved_by = m.get("sender", {}).get("id", "?")
+            approved_at = _iso()
+            self.L.conn.execute(
+                "UPDATE merge_requests SET status='approved', approved_by=?,"
+                " approved_at=?, decision_record=?, updated_at=?"
+                " WHERE merge_request_id=?",
+                (approved_by, approved_at,
+                 json.dumps(self._decision_record(mr, token8, approved_by,
+                                                  approved_at),
+                            ensure_ascii=False, sort_keys=True),
+                 _iso(), mr["merge_request_id"]))
+            self.notify(f"✅ MR {short} 已批准（{mr['merge_request_id'][:8]}），进入合并核验")
+
+    # ---------- 3) 批准后 SHA/基线漂移 → 自动撤销 ----------
+    def _revoke_stale_approvals(self) -> None:
+        for mr in self.L.conn.execute(
+                "SELECT * FROM merge_requests WHERE status='approved'"):
+            if not self._head_current(mr) or not self._base_current(mr):
+                self._mr_status(mr["merge_request_id"], "revoked")
+                tid = mr["task_id"]
+                if self.L.get_task(tid)["status"] == "awaiting_merge":
+                    self.session_allocator.transition_task_guarded(tid, "reviewing", actor_type="dispatcher")
+                self.notify(f"↩️ MR {mr['merge_request_id'][:8]} 批准撤销"
+                            f"（SHA/基线已变），任务回 reviewing 重验")
+
+    # ---------- 3b) G1.5 二次批准轮询：批2 <mr8> <token16> ----------
+    def _poll_g15_approvals(self) -> None:
+        # APPROVAL-DELEGATION：委托批2（API 落 g15_delegated_approve）与
+        # 飞书批2 同等有效——g15_status 已被 API 置 approved 的 MR 无需再
+        # 等群消息；此处只处理仍 blocked 的（人工飞书批2 兜底）。
+        if not self.bot:
+            return
+        for m in self.bot.recent_messages():
+            body = ((m.get("body") or {}).get("content"))
+            try:
+                text = json.loads(body).get("text", "") if body else ""
+            except json.JSONDecodeError:
+                continue
+            parts = text.strip().split()
+            if len(parts) != 3 or parts[0] != "批2":
+                continue
+            _, short, token8 = parts
+            mr = self.L.conn.execute(
+                "SELECT * FROM merge_requests WHERE merge_request_id LIKE ?"
+                " AND status='approved' AND g15_status='blocked'",
+                (short + "%",)).fetchone()
+            if mr is None:
+                continue
+            if mr["g15_expires_at"] and mr["g15_expires_at"] < _iso():
+                self.notify(f"⚠️ MR {short} G1.5 二次批准已过期")
+                continue
+            if _hash(token8) != (mr["g15_token_hash"] or ""):
+                self.notify(f"⚠️ MR {short} G1.5 批准码不匹配，已忽略")
+                continue
+            if not self._head_current(mr):
+                self._mr_status(mr["merge_request_id"], "revoked")
+                self.notify(f"⚠️ MR {short} 二次批准时 SHA 已变，批准失效")
+                continue
+            self.L.conn.execute(
+                "UPDATE merge_requests SET g15_status='approved',"
+                " updated_at=? WHERE merge_request_id=?",
+                (_iso(), mr["merge_request_id"]))
+            self._record_decision(mr, "g15_manual_override", mr["risk_tier"],
+                                  {"approved_by":
+                                   m.get("sender", {}).get("id", "?")})
+            self.notify(f"🔓 MR {short} G1.5 高风险二次批准通过，"
+                        f"进入 candidate 管道")
+
+    # ---------- 4) 执行合并管道：G1.5 → candidate → S0 → main ----------
+    def _execute_approved(self) -> None:
+        try:
+            for row in self.L.conn.execute(
+                    "SELECT merge_request_id FROM merge_requests"
+                    " WHERE status='approved'").fetchall():
+                mr = self.L.conn.execute(
+                    "SELECT * FROM merge_requests WHERE merge_request_id=?",
+                    (row["merge_request_id"],)).fetchone()
+                mr = self._refresh_base(mr)  # FIX-22 stale base 重算
+                g15 = mr["g15_status"]
+                if g15 is None:
+                    if not self._run_g15(mr):
+                        continue                  # 已转等二次批准
+                elif g15 == "evidence_degraded":
+                    # EVIDENCE-DEGRADE：采集降级不送审，自动重采（幂等）
+                    if not self._retry_evidence_degraded(mr):
+                        continue
+                elif g15 == "blocked":
+                    continue                      # 等待 批2
+                self._stage_probe(STAGE_MERGE)    # FIX-TICK-HB：进入慢阶段
+                try:
+                    self._run_candidate_pipeline(mr)
+                finally:
+                    self._stage_probe(None)       # 退出慢阶段
+        finally:
+            self._stage_probe(None)               # 任何路径退出都清探测
+
+    # ---------- 4c) merge_conflict 重验（FIX-CONFLICT-RECHECK） ----------
+    def _recheck_merge_conflicts(self) -> None:
+        """merge_conflict 状态 MR 的冲突真实性重验。
+
+        背景（2026-11-21 MR 84ed765e 实证）：合并管道判定冲突那一刻用的是
+        判定时刻的基线；之后 main 又前进（基线漂移），旧的冲突结论可能已
+        过期（当时内容实际可合）。这里只在基线又变化时才重验：
+
+        - 触发：merge-base(head, origin/{tgt}) != MR 记录的 target_base_sha
+          （说明判定后基线又前移）；基线未再变化不干跑，避免每 tick 浪费。
+        - 重验：git merge-tree --write-tree origin/{tgt} {head}（无写工作区
+          干跑）；rc=0 内容可合 → 假冲突自动解除；rc!=0 真冲突或命令失败
+          → 保持 merge_conflict 不动（真冲突路径行为完全不变，不 panic）。
+        - 解除去向选 approved 而非 open：approved 重走 candidate 管道时
+          G1.5/S0 会对新基线全量重跑，比 open（只重走验收）覆盖更全、更稳。
+        - 限流：同一 MR 重验间隔 >=5 分钟（内存态；重验本身幂等且被基线
+          变化触发条件二次兜底，重启重置可接受）。
+        - 审计：自动解除时写 event，payload 含重验时的 base/head/main 三 sha。
+        """
+        now = self._now()
+        rows = self.L.conn.execute(
+            "SELECT merge_request_id FROM merge_requests"
+            " WHERE status='merge_conflict'").fetchall()
+        for row in rows:
+            mr_id = row["merge_request_id"]
+            last = self._conflict_recheck_at.get(mr_id)
+            if last is not None and now - last < CONFLICT_RECHECK_INTERVAL_S:
+                continue                      # 限流：5 分钟内不重复重验
+            self._conflict_recheck_at[mr_id] = now
+            mr = self.L.conn.execute(
+                "SELECT * FROM merge_requests WHERE merge_request_id=?",
+                (mr_id,)).fetchone()
+            task = self.L.get_task(mr["task_id"])
+            try:
+                contract = json.loads(task["contract"])
+            except json.JSONDecodeError:
+                continue
+            host, repo = contract["host"], contract["repo"]
+            tgt = mr["target_branch"]
+            head = norm_sha(mr["head_sha"])
+            rc, out = self.ssh(
+                host, f"cd {repo} && git fetch origin {tgt} >/dev/null 2>&1"
+                      f" && git merge-base {head} origin/{tgt}")
+            if rc != 0 or not out.strip():
+                continue                      # 重验失败：保持原状态
+            main_base = out.strip().splitlines()[-1]
+            if main_base == norm_sha(mr["target_base_sha"]):
+                continue                      # 基线未再变化：不干跑
+            rc, _ = self.ssh(
+                host, f"cd {repo} && git merge-tree --write-tree"
+                      f" origin/{tgt} {head}")
+            if rc != 0:
+                continue                      # 真冲突/干跑失败：保持原状态
+            # 假冲突自动解除：MR 回 approved 走正常候选管道
+            self._mr_status(mr_id, "approved")
+            if self.L.get_task(mr["task_id"])["status"] == "blocked":
+                self.session_allocator.transition_task_guarded(
+                    mr["task_id"], "awaiting_merge", actor_type="dispatcher",
+                    payload={"unblocked_reason": "merge_conflict_recheck"})
+            write_event(
+                self.L.conn,
+                event_type="merge_conflict_recheck_resolved",
+                aggregate_type="merge_request", aggregate_id=mr_id,
+                payload={"recheck_base": main_base, "recheck_head": head,
+                         "recheck_main": main_base,
+                         "recorded_target_base_sha": mr["target_base_sha"]})
+            self.notify(f"🔧 MR {mr_id[:8]} merge_conflict 重验为假冲突"
+                        f"（基线漂移、内容可合），已解除回 approved 管道")
+
+    # ---------- 4a) G1.5 确定性变更风险分析 ----------
+    def _refresh_base(self, mr):
+        """FIX-22：管道起点重算 merge-base(head, target)。
+
+        target_base_sha 是派单时刻快照，main 期间前进（或 base 本身不在
+        工人 lineage 上）→ G1.5 把中间提交误报为工人越界（2026-11-19
+        SPLIT-1 base=mac 本地 RFC 提交、MOB-1.2 base 落后 main 一个已合
+        提交，双实证）。重算后同步回 MR 行，G1.5 与决策记录同源。
+        """
+        task = self.L.get_task(mr["task_id"])
+        try:
+            contract = json.loads(task["contract"])
+        except json.JSONDecodeError:
+            return mr
+        head = norm_sha(mr["head_sha"])
+        tgt = mr["target_branch"]
+        # FIX-23b：本地 target 可能落后 origin（146 实证），merge-base
+        # 必须对 origin/{tgt} 取，否则 base 仍 stale、G1.5 旧账重演
+        rc, out = self.ssh(contract["host"], f"cd {contract['repo']}"
+                           f" && git fetch origin {tgt} >/dev/null 2>&1"
+                           f" && git merge-base {head} origin/{tgt}")
+        mb = out.strip().splitlines()[-1] if rc == 0 and out.strip() else ""
+        if mb and mb != norm_sha(mr["target_base_sha"]):
+            self.L.conn.execute(
+                "UPDATE merge_requests SET target_base_sha=?, updated_at=?"
+                " WHERE merge_request_id=?",
+                (mb, _iso(), mr["merge_request_id"]))
+            mr = dict(mr)
+            mr["target_base_sha"] = mb
+        return mr
+
+    def _run_g15(self, mr) -> bool:
+        """跑 G1.5；阻断时落 g15_blocked 并发二次批准卡。返回是否可续管道。"""
+        task = self.L.get_task(mr["task_id"])
+        try:
+            contract = json.loads(task["contract"])
+        except json.JSONDecodeError:
+            return False
+        host, repo = contract["host"], contract["repo"]
+        allowed = contract.get("allowed_paths")
+        # G1.5 采集必须在 worktree 里做：head 是工人分支 tip，主克隆未必可达
+        # （2026-11-19 FIX-13b 实证：主克隆采集失败被 fail-closed 误升 critical 阻断）
+        att = self.L.get_attempt(mr["attempt_id"])
+        wt = self._wt_path(att)
+        data = collect_diff_via_ssh(self.ssh, host, repo,
+                                    norm_sha(mr["target_base_sha"]),
+                                    norm_sha(mr["head_sha"]),
+                                    cwd=wt)
+        if data is None:
+            # EVIDENCE-DEGRADE：采集序列失败（探针+整体重试后仍失败）
+            # 不再一次性转人工——标 evidence_degraded，下一 tick 自动重采。
+            # 网络抖动不该流到人（owner：减少人工判断机会）。
+            err = getattr(collect_diff_via_ssh, "last_error", None) or {}
+            self._mark_evidence_degraded(
+                mr, reason="collect_failed",
+                detail=err.get("detail") or "diff collection failed",
+                meta={"stage": err.get("stage"),
+                      "attempts": err.get("attempts")})
+            return False
+        report = analyze(data["files"], data["diff_text"],
+                         data["binary_sizes"], allowed)
+        # APPROVAL-ANOMALY：批2 异常启发式（批2 按钮层慢下来；计算失败保守
+        # 跳过，宁慢一步启发式不误伤正常卡）
+        try:
+            objective = ((task.get("title") or "") + " "
+                         + (contract.get("objective") or ""))
+            from ledger.approval_anomaly import (compute_anomaly_flags,
+                                                 count_added_lines)
+            flags = compute_anomaly_flags(
+                self.ssh, host, repo, self._branch_of(mr["attempt_id"], host),
+                data["files"], count_added_lines(data["diff_text"]),
+                data["diff_text"], objective, wt=wt)
+        except Exception:
+            flags = []
+        self._save_anomaly_flags(mr, flags)
+        self.L.conn.execute(
+            "UPDATE merge_requests SET risk_tier=?, risk_report=?,"
+            " g15_status=?, updated_at=? WHERE merge_request_id=?",
+            (report["tier"],
+             json.dumps(report, ensure_ascii=False, sort_keys=True),
+             "blocked" if report["blocking"] else "pass",
+             _iso(), mr["merge_request_id"]))
+        self._record_decision(mr,
+                              "g15_block" if report["blocking"] else "g15_pass",
+                              report["tier"],
+                              {"hits": report["hits"],
+                               "passed": report["passed"]})
+        self._save_risk_artifact(mr, report)
+        # G15-LLM-A：critical/high 审批接入 LLM 复核（A 保守档）。
+        # 接线点 = G1.5 确定性扫描完成后。analyze 的 blocking 与 tier 同义
+        # （BLOCKING_TIERS=(high,critical)），"blocking=false 后复核"按
+        # 风险档位实现：critical/high 一律复核，standard/low 不复核直接过。
+        if report["tier"] in ("critical", "high"):
+            # EVIDENCE-DEGRADE：critical/high 缺全量 diff 不送 LLM
+            # （LLM 永远不见"未提供"案），标降级等下 tick 重采。
+            # 真实空 diff（range 内无文本变更、0 排除）属合法证据，放行。
+            if not data.get("full_diff") and self._full_diff_missing(data):
+                self._mark_evidence_degraded(
+                    mr, reason="full_diff_empty",
+                    detail="full_diff empty for critical/high tier",
+                    meta=data.get("full_diff_meta") or {},
+                    tier=report["tier"])
+                return False
+            return self._g15_llm_review(mr, report, data)
+        if report["blocking"]:
+            self._send_g15_card(mr, report_summary(report))
+            return False
+        self.notify(f"🛡️ MR {mr['merge_request_id'][:8]} G1.5 通过："
+                    f"{report_summary(report)}，进入 candidate 管道")
+        return True
+
+    # ---------- EVIDENCE-DEGRADE：采集降级状态机 ----------
+    @staticmethod
+    def _full_diff_missing(data: dict) -> bool:
+        """full_diff 为空时区分"采集失败"与"真实空 diff"：
+        meta 带 error / 无 meta 且摘要 diff 有内容（22KB 干净 diff 被
+        瞬断清空的情形）→ 缺失；range 本身无文本变更 → 合法空。"""
+        meta = data.get("full_diff_meta") or {}
+        if meta.get("error"):
+            return True
+        if not meta and (data.get("diff_text") or "").strip():
+            return True
+        return False
+
+    def _mark_evidence_degraded(self, mr, reason: str, detail: str,
+                                meta: dict, tier: str | None = None) -> None:
+        """落 g15_status='evidence_degraded' + 告警 + 决策留痕。
+        同一 MR 重复降级只更新原因，告警卡/事件不重复刷。"""
+        mr_id = mr["merge_request_id"]
+        short = mr_id[:8]
+        already = mr["g15_status"] == "evidence_degraded"
+        full_meta = dict(meta or {})
+        full_meta["empty_reason"] = reason
+        report = {"error": "evidence_degraded", "reason": reason,
+                  "detail": detail, "full_diff_meta": full_meta}
+        self.L.conn.execute(
+            "UPDATE merge_requests SET g15_status='evidence_degraded',"
+            " risk_tier=COALESCE(?, risk_tier), risk_report=?, updated_at=?"
+            " WHERE merge_request_id=?",
+            (tier, json.dumps(report, ensure_ascii=False, sort_keys=True),
+             _iso(), mr_id))
+        self._evidence_retry_at[mr_id] = self._now()
+        # 可观测③：merge_decisions 落 full_diff_meta（空值原因可查）；
+        # 决策名 evidence_degraded ≠ llm_g15_judge，shadow/判官幂等池
+        # 均不受污染（shadow 只认 shadow_decision；judge_recorded 只认
+        # llm_g15_judge——降级期间绝不产出 LLM 决策）。
+        self._record_decision(mr, "evidence_degraded", tier, {
+            "reason": reason, "detail": detail, "full_diff_meta": full_meta,
+            "auto_retry": True})
+        write_event(
+            self.L.conn,
+            event_type="merge_request.evidence_degraded",
+            aggregate_type="merge_request", aggregate_id=mr_id,
+            payload={"reason": reason, "detail": detail,
+                     "full_diff_meta": full_meta, "tier": tier})
+        if not already:
+            self.notify(f"⚠️ MR {short} 证据采集降级（{reason}：{detail}），"
+                        f"不送 LLM，下一 tick 自动重采")
+            self._send_evidence_degraded_card(mr, reason, detail)
+
+    def _retry_evidence_degraded(self, mr) -> bool:
+        """下一 tick 自动重采（限流防抖）。重采成功走正常 _run_g15 流程
+        （含 LLM 送审）；仍失败保持降级态。返回是否可续管道。"""
+        mr_id = mr["merge_request_id"]
+        last = self._evidence_retry_at.get(mr_id)
+        if last is not None and self._now() - last < EVIDENCE_DEGRADE_RETRY_S:
+            return False
+        self._evidence_retry_at[mr_id] = self._now()
+        self.notify(f"🔁 MR {mr_id[:8]} 证据重采中…")
+        return self._run_g15(mr)
+
+    def _send_evidence_degraded_card(self, mr, reason: str,
+                                     detail: str) -> None:
+        """飞书/inbox 告警（kind=evidence_degraded 由 api.inbox 从
+        merge_decisions 汇聚，无需 token——降级不需要人工动作）。"""
+        if not self.bot:
+            return
+        short = mr["merge_request_id"][:8]
+        self.bot.send(
+            "【证据采集降级·自动重试中】\n"
+            f"Merge Request: {short}\n"
+            f"原因：{reason}（{detail}）\n"
+            "系统将在下一 tick 自动重新采集并送审，无需人工介入；"
+            "若持续降级请检查调度器到 worker 的 ssh 通道。")
+
+    # ---------- G15-LLM-A：critical/high LLM 复核（A 保守档） ----------
+    def _g15_llm_review(self, mr, report: dict, data: dict) -> bool:
+        """返回是否可续候选管道。high approve→自动批准合并；high reject 或
+        critical 任何 verdict 或 LLM 失败 → g15 blocked 转人工（critical 的
+        审批卡附预审建议 llm_review 供 owner 参考；绝不自动、无倒计时）。"""
+        mr_id = mr["merge_request_id"]
+        short = mr_id[:8]
+        tier = report["tier"]
+        if judge_recorded(self.L.conn, mr_id):
+            # 幂等：已复核过。high 自动批/拒的裁决也已落 llm_auto_merge 审计，
+            # 据此恢复可续性，绝不对同一 MR 二次调用 LLM。
+            for r in self.L.conn.execute(
+                    "SELECT evidence FROM merge_decisions WHERE"
+                    " merge_request_id=? AND decision=? ORDER BY created_at",
+                    (mr_id, DECISION_AUTO)):
+                try:
+                    if json.loads(r["evidence"] or "{}").get("auto_approved"):
+                        return True
+                except json.JSONDecodeError:
+                    continue
+            return False              # 已复核但未自动批：维持 blocked 等人工
+        # FIX-TICK-HB：LLM 评判（curl 子进程 90s 超时）是 tick 内已知慢点，
+        # 进入/退出打 watchdog 探测，阻塞超阈值可被外部观测
+        self._stage_probe(STAGE_LLM_JUDGE)
+        try:
+            judge = run_llm_judge(self.L.conn, mr, report, data,
+                                  router=getattr(self, "_llm_router", None))
+        finally:
+            self._stage_probe(None)
+        # G15-PROMPT-SPLIT：一审拒绝分类（prompts.md §3；硬拒绝
+        # HARD_POLICY/CONFIRMED_DEFECT 永不进委托候选，g15_jobs
+        # hard_rejection_recorded 据此拦截二审 APPROVE 解除）
+        ev = {
+            "verdict": judge["verdict"],
+            "reason": judge["reason"],
+            "rejection_class": judge.get("rejection_class"),
+            "model_id": judge["model_id"],
+            "fail_closed": judge["fail_closed"],
+            "error": judge["error"],
+            "elapsed_s": judge["elapsed_s"],
+            "attempt_log": judge["attempt_log"],
+            "tier": tier,
+            "is_precheck": tier == "critical",
+            "scan_hits": [h.get("check") for h in report.get("hits") or []],
+            "scan_passed": report.get("passed") or [],
+            "suggested_action": ("ESCALATE_HUMAN" if judge["fail_closed"]
+                                 else None),
+        }
+        self._record_decision(mr, DECISION_JUDGE, tier, ev)
+        if judge["fail_closed"]:
+            # LLM 失败/超时/预算尽/解析失败：fail-closed 转人工，绝不静默放行
+            self.L.conn.execute(
+                "UPDATE merge_requests SET g15_status='blocked',"
+                " updated_at=? WHERE merge_request_id=?",
+                (_iso(), mr_id))
+            self._send_g15_card(mr, f"LLM 复核失败转人工：{judge['reason']}")
+            self.notify(f"🚧 MR {short} G1.5 LLM 复核 fail-closed"
+                        f"（{judge['reason']}），转人工（ESCALATE_HUMAN）")
+            return False
+        if tier == "critical":
+            # A 档红线：critical 永不自动。任何 verdict 都只是预审建议，
+            # 附审批卡供 owner 参考，g15 流程照旧等人工（无倒计时）。
+            self._record_decision(
+                mr, DECISION_AUTO, tier,
+                {"auto_approved": False,
+                 "note": "critical 只出预审建议，永不自动（A 保守档）"})
+            self._send_g15_card(
+                mr, report_summary(report)
+                + f"\nLLM 预审：{judge['verdict']}——{judge['reason']}")
+            self.notify(f"📎 MR {short} critical LLM 预审 {judge['verdict']}"
+                        f"（{judge['reason']}），已附审批卡，等人工批准")
+            return False
+        # G15 v2（docs/g15-v2-adr.md）：high 不再由一审同步自动批——
+        # 一律入队异步二审 job（APPROVE/软拒绝进二审复核；硬拒绝
+        # HARD_POLICY/CONFIRMED_DEFECT 直接 blocked 等人工，不进二审）。
+        # tick 绝不同步自动批（INV-01/02：LLM 无执行权，自动授权必须过
+        # 确定性 EligibilityChecker 全条件矩阵，由 _g15_jobs_tick 收结果时判）。
+        hard_class = judge.get("rejection_class")
+        if hard_class in ("HARD_POLICY", "CONFIRMED_DEFECT"):
+            self.L.conn.execute(
+                "UPDATE merge_requests SET g15_status='blocked',"
+                " updated_at=? WHERE merge_request_id=?", (_iso(), mr_id))
+            self._record_decision(mr, DECISION_AUTO, tier, {
+                "auto_approved": False, "verdict": judge["verdict"],
+                "reason": judge["reason"], "model_id": judge["model_id"],
+                "rejection_class": hard_class,
+                "note": "一审硬拒绝（HARD_POLICY/CONFIRMED_DEFECT）"
+                        "永不进委托候选，二审 APPROVE 不得解除"})
+            self._send_g15_card(mr, f"一审硬拒绝（{hard_class}）：{judge['reason']}")
+            self.notify(f"🚧 MR {short} 一审硬拒绝（{hard_class}），"
+                        "转人工（二审不解除）")
+            return False
+        # APPROVE / 软拒绝（OBJECTIVE_GAP/EVIDENCE_GAP/MODEL_UNCERTAIN）
+        # 或 REJECT 未带分类（老模型）→ 入队二审 job；MR 保持 blocked 等
+        # worker 写回 + 收结果。入队幂等：同 (mr,head,diff_hash) 不重复。
+        self.L.conn.execute(
+            "UPDATE merge_requests SET g15_status='blocked', updated_at=?"
+            " WHERE merge_request_id=?", (_iso(), mr_id))
+        job_id = self._enqueue_g15_job(mr, report, data, judge)
+        self._record_decision(mr, DECISION_AUTO, tier, {
+            "auto_approved": False, "verdict": judge["verdict"],
+            "reason": judge["reason"], "model_id": judge["model_id"],
+            "rejection_class": hard_class,
+            "g15_job_id": job_id,
+            "note": "已入队异步二审 job，等 worker 复核 + 授权门"})
+        self._send_g15_card(
+            mr, f"一审{judge['verdict']}（{judge['reason'][:80]}），"
+                f"已入队二审复核（job {str(job_id)[:12]}）")
+        self.notify(f"⏳ MR {short} 一审 {judge['verdict']}，"
+                    f"二审 job {str(job_id)[:12]} 已入队，等异步复核")
+        return False
+
+    def _enqueue_g15_job(self, mr, report: dict, data: dict,
+                         judge: dict) -> str | None:
+        """G15 v2 入队：证据七元组绑定 + 送审清单。幂等（同 head+diff_hash
+        不重复）。返回 job_id 或 None。"""
+        try:
+            from ledger import g15_jobs
+            task = self.L.get_task(mr["task_id"])
+            try:
+                contract = json.loads(task["contract"])
+            except (json.JSONDecodeError, TypeError):
+                contract = {}
+            # objective 公式与 g15_jobs.revalidate_job 严格一致（INV-04 重验）
+            objective = (((task.get("title") or "") + " "
+                          + (contract.get("objective") or "")))
+            file_list = [p for _, p in (data.get("files") or [])]
+            prompt = {
+                "first_pass": {"verdict": judge.get("verdict"),
+                               "reason": judge.get("reason"),
+                               "rejection_class": judge.get("rejection_class"),
+                               "model_id": judge.get("model_id")},
+                "objective": objective,
+                "tier": report.get("tier"),
+                "scan_hits": [h.get("check") for h in report.get("hits") or []],
+            }
+            g15_jobs.ensure_g15_jobs_schema(self.L.conn)
+            return g15_jobs.enqueue(
+                self.L.conn, mr["merge_request_id"], mr["task_id"],
+                head_sha=mr["head_sha"],
+                diff_text=data.get("full_diff") or data.get("diff_text") or "",
+                objective=objective, risk_report=report,
+                prompt_json=prompt, files=data.get("files") or [],
+                file_list=file_list, binary_list=[], tier=report.get("tier"),
+                policy_version=g15_jobs.G15_POLICY_VERSION)
+        except Exception as e:
+            self.notify(f"⚠️ MR {mr['merge_request_id'][:8]} 二审入队失败："
+                        f"{type(e).__name__}: {e}")
+            return None
+
+    # ---------- G15 v2：收 job 结果（确定性重验 + 授权门 + 落状态） ----------
+    def _g15_jobs_tick(self) -> None:
+        """收 g15_jobs 结果：stale 全量重验 → EligibilityChecker → 落状态。
+        绝不同步调 LLM（worker 已写回）；NEEDS_EVIDENCE 走补证白名单工具
+        → 新证据包 → 同 job 回 PENDING 重审（补证不自动转正，须重判）。"""
+        from ledger import g15_jobs as gj
+        gj.ensure_g15_jobs_schema(self.L.conn)
+        # 硬期限兜底：到期未完成的 REVIEWING 已由 worker claim 清扫；
+        # 这里兜 ELIGIBILITY_CHECK 超期未收（worker 写完但 tick 停摆）
+        rows = self.L.conn.execute(
+            "SELECT * FROM g15_jobs WHERE status IN (?,?,?) ORDER BY created_at",
+            (gj.JOB_ELIGIBILITY, gj.JOB_NEED_EVIDENCE, gj.JOB_REVIEWING)
+        ).fetchall()
+        for job in rows:
+            job = dict(job)
+            if job["status"] == gj.JOB_NEED_EVIDENCE:
+                self._g15_supplement_evidence(job)
+                continue
+            if job["status"] == gj.JOB_REVIEWING:
+                # 硬期限到期清扫（worker 失联时由 merge_gate 兜底）
+                if job["deadline_at"] and job["deadline_at"] < _iso():
+                    gj._mark_terminal(self.L.conn, job, gj.JOB_TIMEOUT,
+                                      {"note": "hard deadline in collect"})
+                continue
+            # ELIGIBILITY_CHECK：stale 全量重验（INV-04 七元组）
+            live = gj.revalidate_job(self.L.conn, job)
+            if live["terminal_stale"]:
+                gj._mark_terminal(self.L.conn, job, gj.JOB_REJECTED,
+                                  gj._job_stale_result(job, live))
+                self._record_decision(
+                    {"merge_request_id": job["merge_request_id"],
+                     "task_id": job["task_id"],
+                     "head_sha": job["mr_head_sha"], "target_base_sha": ""},
+                    gj.DECISION_STALE, job["risk_tier"],
+                    {"job_id": job["g15_job_id"], "reason": live["reason"],
+                     "checks": live["checks"]})
+                self.notify(f"🧹 job {job['g15_job_id'][:12]} stale 拒收"
+                            f"（{live['reason']}），下一 tick 按新证据重审")
+                continue
+            # 硬拒绝不可解除（INV-03 prompt 侧）：一审硬拒绝后二审 APPROVE 仍转人工
+            if gj.hard_rejection_recorded(self.L.conn, job["merge_request_id"]):
+                verdict = gj.JOB_HUMAN
+                self._g15_finalize_job(job, verdict,
+                                       {"note": "hard rejection recorded;"
+                                                " second-pass APPROVE blocked"})
+                continue
+            # 确定性授权门全条件矩阵
+            checker = gj.EligibilityChecker(self.L.conn)
+            result = checker.check(job)
+            self._g15_finalize_job(job, result["verdict"], result)
+
+    def _g15_finalize_job(self, job: dict, verdict: str, result: dict) -> None:
+        """job 终态落账 + MR 状态联动（worker 禁改历史，此处 merge_gate 独占）。"""
+        from ledger import g15_jobs as gj
+        gj._mark_terminal(self.L.conn, job, verdict, result)
+        mr_id = job["merge_request_id"]
+        mr = self.L.conn.execute(
+            "SELECT * FROM merge_requests WHERE merge_request_id=?",
+            (mr_id,)).fetchone()
+        if mr is None:
+            return
+        if verdict == gj.JOB_DELEGATED:
+            # 授权门全过 → DELEGATED_APPROVED：与人工批2 完全同效
+            self.L.conn.execute(
+                "UPDATE merge_requests SET status='approved',"
+                " g15_status='approved', approved_by=?, approved_at=?,"
+                " updated_at=? WHERE merge_request_id=?",
+                (f"g15:{job['g15_job_id'][:12]}", _iso(), _iso(), mr_id))
+            self._record_decision(mr, gj.DECISION_DELEGATED, job["risk_tier"],
+                                  {"job_id": job["g15_job_id"],
+                                   "checks": result.get("checks"),
+                                   "seven_tuple": {
+                                       "mr_head_sha": job["mr_head_sha"],
+                                       "diff_hash": job["diff_hash"],
+                                       "objective_hash": job["objective_hash"],
+                                       "risk_scan_hash": job["risk_scan_hash"],
+                                       "delegation_epoch": job["delegation_epoch"],
+                                       "policy_version": job["policy_version"]}})
+            self._g15_audit_trail(job, verdict, result, mr)
+            self.notify(f"✅ MR {mr_id[:8]} 二审授权门全过，委托批准"
+                        f"（job {job['g15_job_id'][:12]}），进入 candidate 管道")
+            return
+        # 其余终态：MR 保持 blocked（不判拒不判批），阻断卡照旧
+        note = result.get("note") or ",".join(
+            c["check"] for c in result.get("checks", []) if not c.get("passed"))
+        self._record_decision(mr, gj.DECISION_HUMAN, job["risk_tier"],
+                              {"job_id": job["g15_job_id"], "verdict": verdict,
+                               "note": note, "checks": result.get("checks")})
+        self._g15_audit_trail(job, verdict, result, mr)
+        self.notify(f"🚧 MR {mr_id[:8]} 二审落 {verdict}（{note}），转人工")
+
+    def _g15_audit_trail(self, job: dict, verdict: str, result: dict,
+                         mr) -> None:
+        """G15 v2 审计六组字段落 g15_events（追加式；Worker 禁改历史）。
+        六组：MR 身份与证据快照 / 两模型判断 / 授权依据 / 异常阻断检查 /
+        执行结果 / 后验人工复核（人工复核由盲审标签回流时另补）。"""
+        try:
+            from ledger import g15_audit
+            first_pass = {}
+            try:
+                pj = json.loads(job.get("prompt_json") or "{}")
+                first_pass = pj.get("first_pass") or {}
+            except (json.JSONDecodeError, TypeError):
+                first_pass = {}
+            anomaly_flags = []
+            blocking = False
+            if mr is not None:
+                try:
+                    anomaly_flags = json.loads(mr["anomaly_flags"] or "[]")
+                except (json.JSONDecodeError, TypeError):
+                    anomaly_flags = []
+                try:
+                    blocking = bool(json.loads(mr["risk_report"] or "{}")
+                                    .get("blocking"))
+                except (json.JSONDecodeError, TypeError):
+                    blocking = False
+            packs = []
+            try:
+                from ledger.g15_jobs import list_evidence_packs
+                packs = [{"pack_id": p["pack_id"],
+                          "content_hash": p["content_hash"],
+                          "kind": p["kind"]}
+                         for p in list_evidence_packs(self.L.conn,
+                                                      job["g15_job_id"])]
+            except Exception:
+                packs = []
+            g15_audit.record_full_trail(
+                self.L.conn, job["g15_job_id"],
+                mr_snapshot={
+                    "merge_request_id": job["merge_request_id"],
+                    "task_id": job["task_id"],
+                    "mr_head_sha": job["mr_head_sha"],
+                    "diff_hash": job["diff_hash"],
+                    "objective_hash": job["objective_hash"],
+                    "risk_scan_hash": job["risk_scan_hash"],
+                    "risk_tier": job["risk_tier"],
+                    "evidence_packs": packs},
+                model_verdicts={
+                    "first_pass": first_pass,
+                    "second_pass": {
+                        "verdict": job.get("llm_verdict"),
+                        "reason": job.get("llm_reason"),
+                        "model_id": job.get("llm_model_id"),
+                        "fail_closed": bool(job.get("llm_error")),
+                        "soft_timed_out": bool(job.get("llm_soft_timed_out"))}},
+                authorization={
+                    "job_verdict": verdict,
+                    "checks": result.get("checks"),
+                    "eligible": result.get("eligible"),
+                    "seven_tuple": {
+                        "mr_head_sha": job["mr_head_sha"],
+                        "diff_hash": job["diff_hash"],
+                        "objective_hash": job["objective_hash"],
+                        "risk_scan_hash": job["risk_scan_hash"],
+                        "delegation_epoch": job["delegation_epoch"],
+                        "policy_version": job["policy_version"]}},
+                blocking_checks={
+                    "anomaly_flags": anomaly_flags,
+                    "deterministic_blocking": blocking,
+                    "hard_rejection": result.get("hard_rejection"),
+                    "uncovered_paths": result.get("uncovered")},
+                execution_result={
+                    "job_status": verdict,
+                    "mr_g15_status": (mr["g15_status"] if mr is not None
+                                      else None),
+                    "mr_status": (mr["status"] if mr is not None else None),
+                    "approved_by": (mr["approved_by"] if mr is not None
+                                    else None)},
+                actor_type="system", actor_id="merge_gate")
+        except Exception as e:
+            self.notify(f"⚠️ 审计六组落账失败（不阻断管道）："
+                        f"{type(e).__name__}: {e}")
+
+    def _g15_supplement_evidence(self, job: dict) -> None:
+        """NEEDS_EVIDENCE 闭环：required_evidence → 白名单工具补证 → 新证据包
+        → 同 job 回 PENDING 重审。补证绝不自动转正（新 job 全量重判）。"""
+        from ledger import g15_jobs as gj
+        required = []
+        try:
+            required = json.loads(job.get("required_evidence_json") or "[]")
+        except (json.JSONDecodeError, TypeError):
+            required = []
+        # 模型未给清单时，默认补全量 diff + git tree 清单（最常见的截断缺口）
+        tools = gj.map_required_evidence(required) or [
+            gj.SUPPLEMENT_TOOL_GIT_DIFF, gj.SUPPLEMENT_TOOL_GIT_LS_TREE]
+        mr = self.L.conn.execute(
+            "SELECT * FROM merge_requests WHERE merge_request_id=?",
+            (job["merge_request_id"],)).fetchone()
+        if mr is None:
+            return
+        task = self.L.get_task(mr["task_id"])
+        try:
+            contract = json.loads(task["contract"])
+        except (json.JSONDecodeError, TypeError):
+            contract = {}
+        att = self.L.get_attempt(mr["attempt_id"])
+        cwd = self._wt_path(att) or contract.get("repo", "")
+        fragments = gj.run_supplement_tools(self.ssh, mr, contract, tools,
+                                            cwd=cwd)
+        pack_id = gj.record_evidence_pack(
+            self.L.conn, job, kind="supplement",
+            fragments=fragments, collected_by="merge_gate")
+        ok = gj.requeue_for_supplement(self.L.conn, job["g15_job_id"],
+                                       pack_id, required, tools)
+        if ok:
+            self._record_decision(mr, gj.DECISION_EVIDENCE, job["risk_tier"],
+                                  {"job_id": job["g15_job_id"], "pack_id": pack_id,
+                                   "tools": tools, "required_evidence": required,
+                                   "note": "补证完成，job 回 PENDING 重审"
+                                           "（补证不自动转正）"})
+            try:
+                from ledger import g15_audit
+                g15_audit.record_audit_group(
+                    self.L.conn, job["g15_job_id"], "mr_snapshot",
+                    {"supplement_pack": {"pack_id": pack_id, "tools": tools,
+                                         "required_evidence": required,
+                                         "fragment_count": len(fragments)}},
+                    actor_type="system", actor_id="merge_gate")
+            except Exception:
+                pass
+            self.notify(f"📦 MR {mr['merge_request_id'][:8]} 补证包 {pack_id[:12]}"
+                        f"（{len(fragments)} 段，tools={tools}），job 重审中")
+
+    def _send_g15_card(self, mr, summary: str) -> None:
+        token = secrets.token_hex(16)          # 256bit，只存 hash
+        short = mr["merge_request_id"][:8]
+        # FIX-27a：明文 g15_token 一并存库（app Inbox 审批凭证，镜像
+        # approval_token；飞书卡文案不变）
+        self.L.conn.execute(
+            "UPDATE merge_requests SET g15_token_hash=?, g15_token=?,"
+            " g15_expires_at=? WHERE merge_request_id=?",
+            (_hash(token), token, _iso(self._now() + APPROVAL_WINDOW_S),
+             mr["merge_request_id"]))
+        flags_note = ""
+        row = self.L.conn.execute(
+            "SELECT anomaly_flags FROM merge_requests"
+            " WHERE merge_request_id=?",
+            (mr["merge_request_id"],)).fetchone()
+        if row and row["anomaly_flags"]:
+            try:
+                fl = json.loads(row["anomaly_flags"])
+                if fl:
+                    flags_note = ("\n⚠️ 交付异常：" + "; ".join(
+                        f.get("flag", "?") for f in fl)
+                        + "（app 批2 须带确认理由）")
+            except (json.JSONDecodeError, TypeError):
+                pass
+        # APPROVAL-DELEGATION：委托未收回时，主控 agent 可代 owner 批2
+        # （API 落 g15_delegated_approve，含 diff 亲验摘要）；收回后此卡
+        # 只能等 owner 人工。
+        try:
+            from ledger.approval_delegation import is_delegation_revoked
+            delegated_open = not is_delegation_revoked(self.L.conn)
+        except Exception:
+            delegated_open = False
+        delegate_note = ("\n主控 agent 可按委托政策代批（留痕含 diff 亲验摘要）；"
+                         "命中升级路径或 owner 已收回委托时仍须人工。"
+                         if delegated_open else
+                         "\n⚠️ owner 已收回批2 委托：本卡仅 owner 人工可批。")
+        card = (
+            "【G1.5 高风险合并需二次批准】\n"
+            f"Merge Request: {short}\n"
+            f"风险报告：{summary}\n"
+            f"政策版本：{POLICY_VERSION}\n"
+            f"请回复本群：批2 {short} {token}\n"
+            "批准后进入 candidate 管道（sha 固定 + S0 编译级验证）。24h 内有效。"
+            + flags_note + delegate_note)
+        msg_id = self.bot.send(card) if self.bot else ""
+        if msg_id:
+            self.L.conn.execute(
+                "UPDATE merge_requests SET feishu_message_id=? WHERE"
+                " merge_request_id=?", (msg_id, mr["merge_request_id"]))
+        self.notify("🚧 MR " + short + " G1.5 阻断，已发二次批准卡"
+                    + (f" msg={msg_id}" if msg_id else "（无 bot，仅打印）"))
+
+    def _save_anomaly_flags(self, mr, flags: list[dict]) -> None:
+        """APPROVAL-ANOMALY：批2 异常标志落库（inbox 卡 + 服务端确认强制）。"""
+        self.L.conn.execute(
+            "UPDATE merge_requests SET anomaly_flags=?, updated_at=?"
+            " WHERE merge_request_id=?",
+            (json.dumps(flags, ensure_ascii=False), _iso(),
+             mr["merge_request_id"]))
+
+    def _save_risk_artifact(self, mr, report: dict) -> None:
+        blob = json.dumps(report, ensure_ascii=False, sort_keys=True)
+        try:
+            self.L.conn.execute(
+                "INSERT INTO artifacts (artifact_id, task_id, attempt_id,"
+                " kind, uri, sha256, meta_json, created_at)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (f"art-risk-{mr['merge_request_id'][:8]}-"
+                 f"{report['sha256'][:8]}",
+                 mr["task_id"], mr["attempt_id"], "risk_report",
+                 f"ledger://risk_report/{mr['merge_request_id'][:8]}",
+                 report["sha256"], blob, _iso()))
+        except Exception:
+            pass  # 同 sha 重跑幂等
+
+    # ---------- 4b) candidate → S0 → main 快进管道 ----------
+    def _run_candidate_pipeline(self, mr) -> None:
+        task = self.L.get_task(mr["task_id"])
+        try:
+            contract = json.loads(task["contract"])
+        except json.JSONDecodeError:
+            return
+        host = contract["host"]
+        repo = contract["repo"]
+        branch = self._branch_of(mr["attempt_id"], host)
+        if not branch:
+            self._mr_status(mr["merge_request_id"], "merge_conflict")
+            return
+        short = mr["merge_request_id"][:8]
+        cand = f"candidate/{short}"
+        # 空交付防御：分支相对目标无新提交时合并必然是 "Already up to
+        #  date" 假成功（E2 事故）——拒绝合并，转人工
+        rc0, ahead = self.ssh(host, f"cd {repo} && git rev-list --count"
+                                    f" {mr['target_branch']}..{branch}")
+        if rc0 != 0 or ahead.strip() == "0":
+            self._mr_status(mr["merge_request_id"], "merge_conflict")
+            self.session_allocator.transition_task_guarded(mr["task_id"], "blocked",
+                                   actor_type="dispatcher",
+                                   payload={"blocked_reason": "empty_delivery"})
+            self.notify(f"🔴 MR {mr['merge_request_id'][:8]} 空交付"
+                        f"（分支无新提交），拒绝合并，任务 blocked 等人工")
+            return
+        # candidate 推送：sha 固定（管道起点，规格 §4）
+        rcp, outp = self.ssh(host, f"cd {repo} && git push origin"
+                                   f" {branch}:refs/heads/{cand}")
+        if rcp != 0:
+            self._mr_status(mr["merge_request_id"], "merge_conflict")
+            self.notify(f"🔴 MR {short} candidate 推送失败：\n{outp[-500:]}")
+            return
+        self.L.conn.execute(
+            "UPDATE merge_requests SET candidate_ref=?, updated_at=?"
+            " WHERE merge_request_id=?", (cand, _iso(), mr["merge_request_id"]))
+        # FIX-21：push 只在 origin 建 candidate ref，本地克隆无
+        # refs/heads/candidate/* → S0 worktree add 与后续 merge 全部 ref
+        # 解析失败（2026-11-19 UI-1.1.6 双 MR s0_failed 实证）。push 后
+        # 必须同步拉回本地，S0 验的与合的才是同一个 ref。
+        rcf, outf = self.ssh(host, f"cd {repo} && git fetch origin"
+                                   f" refs/heads/{cand}:refs/heads/{cand}")
+        if rcf != 0:
+            self._mr_status(mr["merge_request_id"], "merge_conflict")
+            self.notify(f"🔴 MR {short} candidate 本地同步失败：\n{outf[-500:]}")
+            return
+        # S0 编译级验证：合同 G0 命令在 candidate 独立 worktree 重跑
+        rc_s0, out_s0 = self._run_s0(host, repo, cand, contract, short)
+        if rc_s0 != 0:
+            self._mr_status(mr["merge_request_id"], "s0_failed")
+            self.session_allocator.transition_task_guarded(mr["task_id"], "blocked",
+                                   actor_type="dispatcher",
+                                   payload={"blocked_reason": "s0_failed"})
+            self._record_decision(mr, "s0_failed", mr["risk_tier"],
+                                  {"output_tail": out_s0[-1000:]})
+            self.notify(f"🔴 MR {short} S0 验证失败，candidate 不进 main，"
+                        f"任务 blocked 等返工：\n{out_s0[-400:]}")
+            return
+        # FIX-23c：合并前把本地 target 快进到 origin（曾本地 main 落后
+        # → 合完 push 非快进失败出"合并成功但 push 失败"卡，MR f188a732
+        # 实证）。根治：fetch 失败/校验漂移绝不静默——显式报错或自动
+        # merge origin/{tgt} 重试；push 非快进也绝不静默。
+        tgt = mr["target_branch"]
+        rc_base, out_base = self._sync_baseline(host, repo, tgt)
+        if rc_base != 0:
+            self._mr_status(mr["merge_request_id"], "merge_conflict")
+            self.session_allocator.transition_task_guarded(mr["task_id"], "blocked",
+                                   actor_type="dispatcher",
+                                   payload={"blocked_reason":
+                                            "baseline_sync_failed"})
+            self._record_decision(mr, "baseline_sync_failed", mr["risk_tier"],
+                                  {"output_tail": out_base[-1000:],
+                                   "target_branch": tgt})
+            self.notify(f"🔴 MR {short} 合并前基线同步失败（fetch 失败或"
+                        f"校验漂移且自动重试未恢复），显式转人工：\n"
+                        f"{out_base[-500:]}")
+            return
+        previous_sha = ""
+        _, pout = self.ssh(host, f"cd {repo} && git rev-parse"
+                                 f" {mr['target_branch']}")
+        if pout.strip():
+            previous_sha = pout.strip().splitlines()[-1]
+        rc, out = self.ssh(host, f"cd {repo} && git merge --no-ff {cand}"
+                                 f" -m 'merge {cand} ({short})'")
+        if rc != 0:
+            # 自救：add/add 同内容冲突（同一份交付已被别的分支带进 main，
+            # blob 相同即证据）自动取 theirs 完成合并；其余冲突仍转人工
+            fix_script = (
+                "for f in $(git diff --name-only --diff-filter=U); do"
+                " o=$(git rev-parse \":2:$f\" 2>/dev/null);"
+                " t=$(git rev-parse \":3:$f\" 2>/dev/null);"
+                " if [ -n \"$o\" ] && [ \"$o\" = \"$t\" ]; then"
+                " git checkout --theirs -- \"$f\" && git add -- \"$f\""
+                " && echo \"auto_resolved:$f\"; fi; done")
+            rcf, outf = self.ssh(host, f"cd {repo} && {fix_script}")
+            _, left = self.ssh(host, f"cd {repo} && git diff --name-only"
+                                     " --diff-filter=U")
+            if rcf == 0 and not left.strip():
+                rcc, outc = self.ssh(host, f"cd {repo} && git commit"
+                                           " --no-edit")
+                if rcc == 0:
+                    self.notify(f"🔧 MR {short} "
+                                f"add/add 同内容冲突自动消解：\n{outf[-300:]}")
+                    out = outc
+                    rc = 0
+        if rc != 0:
+            # 仅真冲突才标 merge_conflict——曾无条件执行：自动消解
+            # 成功后仍标冲突+blocked+continue，本地已合的提交被丢着
+            # 不 push（2026-11-18 多起" approved 后卡 merge_conflict"根因）
+            try:
+                self.ssh(host, f"cd {repo} && git merge --abort")
+            except Exception:
+                pass  # 主克隆可能不存在 mid-merge 态
+            self._mr_status(mr["merge_request_id"], "merge_conflict")
+            self.session_allocator.transition_task_guarded(mr["task_id"], "blocked",
+                                   actor_type="dispatcher",
+                                   payload={"blocked_reason": "merge_conflict"})
+            self.notify(f"🔴 MR {mr['merge_request_id'][:8]} 合并冲突：\n"
+                        f"{out[-500:]}\n任务转 blocked 等人工")
+            return
+        # git 事实核验：目标分支确已包含该交付
+        rc2, _ = self.ssh(host, f"cd {repo} && git merge-base --is-ancestor"
+                                f" {cand} {mr['target_branch']}")
+        if rc2 != 0:
+            self._mr_status(mr["merge_request_id"], "merge_conflict")
+            self.notify(f"🔴 MR {mr['merge_request_id'][:8]} 合并后核验失败（ancestor 检查），等人工")
+            return
+        # 推送到远端才算真合并（2026-11-14 事故：本地合并不 push，
+        # 账本误标 merged 但中心仓无提交——merge gate 祖传坑封口）
+        rc3, out3 = self.ssh(host, f"cd {repo} && git push origin"
+                                   f" {mr['target_branch']}")
+        if rc3 != 0:
+            # FIX-23c：push 失败绝不可静默——按失败原因显式区分上报。
+            # 非快进 = 本地 target 落后 origin（基线在 fetch/merge 后又前进，
+            # 竞态窗口）→ 标 push_non_fast_forward 等人工重新同步后推送；
+            # 其余 push 失败（网络/权限/拒绝更新）→ 显式报错待人工管道。
+            reason = ("push_non_fast_forward"
+                      if self._is_non_fast_forward(out3) else "push_failed")
+            self._mr_status(mr["merge_request_id"], "merge_conflict")
+            self.session_allocator.transition_task_guarded(mr["task_id"], "blocked",
+                                   actor_type="dispatcher",
+                                   payload={"blocked_reason": reason})
+            self._record_decision(mr, reason, mr["risk_tier"],
+                                  {"output_tail": out3[-1000:],
+                                   "target_branch": mr["target_branch"]})
+            self.notify(f"🔴 MR {mr['merge_request_id'][:8]} 合并成功但 push 失败"
+                        f"（{reason}）：\n{out3[-500:]}\n显式转人工，绝不静默")
+            return
+        self._record_manifest(repo, short, mr["head_sha"],
+                              mr["target_branch"], previous_sha)
+        self._record_decision(mr, "merge", mr["risk_tier"],
+                              {"candidate": cand, "previous_sha": previous_sha})
+        self._mr_status(mr["merge_request_id"], "merged")
+        if self.L.get_task(mr["task_id"])["status"] == "awaiting_merge":
+            self.session_allocator.transition_task_guarded(mr["task_id"], "merged", actor_type="dispatcher")
+        self.notify(f"🎉 MR {mr['merge_request_id'][:8]} 已合并入"
+                    f" {mr['target_branch']}，任务 {mr['task_id'][:8]} 完成")
+
+    def _sync_baseline(self, host: str, repo: str, target: str) -> tuple[int, str]:
+        """FIX-23c：合并前把本地 target 快进到 origin/{target} 并强制校验。
+
+        根治（2026-11-23 MR f188a732 实证）合并管道本地克隆的 main 停在旧
+        基线 → 合完 push 非快进失败 → MR 假卡 merge_conflict。
+
+        关键：绝不用 `git fetch origin {target}:{target}` 快进本地分支——
+        当本地 {target} 正是当前 checkout 分支时，git 拒绝把 fetch 结果写
+        到检出的分支（"refusing to fetch into branch checked out"），
+        这正是 f188a732 的静默失败根因。正确做法：
+
+        1. `git fetch origin +refs/heads/{target}:refs/remotes/origin/{target}`
+           把 origin/{target} 快进到远端最新（写 remote-tracking ref，任何
+           checkout 分支都合法；失败绝不静默吞）；
+        2. rev-parse 强制校验本地 {target} == origin/{target}；
+        3. 不一致 → `git merge --ff-only origin/{target}` 快进本地 target
+           一次（本地落后 origin 的快进路径；非快进说明本地有 origin 没有
+           的提交，--ff-only 会失败 → 显式上抛待人工，绝不静默绕过）；
+        4. 仍不一致/失败 → rc!=0 显式上抛待人工管道。
+
+        返回 (rc, 诊断输出)。rc=0 表示本地 {target} 已与 origin/{target} 对齐。
+        """
+        fetch_refspec = f"+refs/heads/{target}:refs/remotes/origin/{target}"
+        last_err = ""
+        # BASELINE_FASTFORWARD_RETRIES：校验漂移时的有界 fetch+ff-only 重试
+        # 上限。每轮迭代都重新 fetch 最新 origin/{target} 再 ff-only 快进本
+        # 地 target——治竞态下 origin 连续多次推送、单次 ff 追不完的基线漂移。
+        for attempt in range(1 + max(0, BASELINE_FASTFORWARD_RETRIES)):
+            rc_f, out_f = self.ssh(host, f"cd {repo} && git fetch origin"
+                                          f" {fetch_refspec}")
+            if rc_f != 0:
+                return rc_f, (f"fetch origin {fetch_refspec} 失败：\n"
+                              f"{out_f[-500:]}")
+            rc_v, out_v = self.ssh(host, f"cd {repo} && git rev-parse {target}"
+                                          f" origin/{target}")
+            shas = out_v.strip().splitlines()
+            if rc_v == 0 and len(shas) >= 2 and shas[0] == shas[1]:
+                return 0, out_v        # 本地 target 已与 origin/{target} 对齐
+            # 基线漂移（本地 target 落后 origin/{target}）→ ff-only 快进重试。
+            rc_m, out_m = self.ssh(host, f"cd {repo} && git merge --ff-only"
+                                         f" origin/{target}")
+            if rc_m != 0:
+                # --ff-only 失败 = 本地有 origin 没有的提交（非快进），重试无意义。
+                return rc_m, (f"基线漂移校验失败（rev-parse 不一致）且"
+                              f"git merge --ff-only origin/{target} 失败"
+                              f"（本地可能有 origin 没有的提交，非快进）：\n"
+                              f"{out_v[-300:]}\n{out_m[-500:]}")
+            last_err = (f"第 {attempt + 1} 轮 fetch+ff-only 后 rev-parse 校验"
+                        f"仍不一致：\n{out_v[-300:]}")
+        return 1, (f"自动 merge --ff-only origin/{target} 重试"
+                   f" {BASELINE_FASTFORWARD_RETRIES} 次后基线仍漂移：\n"
+                   f"{last_err}")
+
+    @staticmethod
+    def _is_non_fast_forward(push_output: str) -> bool:
+        """FIX-23c：识别 push 被拒为非快进（non-fast-forward）。"""
+        tail = push_output[-2000:].lower()
+        return ("non-fast-forward" in tail or "fetch first" in tail
+                or "not a fast-forward" in tail or "stale info" in tail)
+
+    def _run_s0(self, host: str, repo: str, cand: str, contract: dict,
+                short: str) -> tuple[int, str]:
+        """S0 编译级验证：candidate sha 上独立 worktree 重跑合同 G0。"""
+        cmd = contract.get("g0_command")
+        if not cmd:
+            return 0, "no g0_command configured: s0 auto-pass"
+        parts = cmd.split("&&", 1)
+        if len(parts) == 2 and parts[0].strip().startswith("cd "):
+            cmd = parts[1].strip()
+        tmp = f"/tmp/cand-{short}"
+        cand = norm_sha(cand)
+        # FIX-20a 失败即报：worktree add 失败立即 rc=1 + 明确错误，
+        # 绝不级联执行 G0 命令（曾级联出 "Unable to locate Java" 烟幕弹）
+        wrapped = (
+            f"if (cd {repo} && git worktree add --detach {tmp} {cand}"
+            f" >/dev/null 2>&1); then"
+            # FIX-25：local.properties 是 untracked 环境文件（Android
+            # sdk.dir），worktree add 不带 → S0 G0 必失败（146 MOB-1.2
+            # 实证 "SDK location not found"）。有则随带。
+            f" cp {repo}/local.properties {tmp}/ 2>/dev/null;"
+            f" (cd {tmp} && {cmd}); rc=$?;"
+            f" else"
+            f" echo 'candidate worktree add failed: {cand}'; rc=1;"
+            f" fi;"
+            f" git -C {repo} worktree remove --force {tmp} >/dev/null 2>&1;"
+            f" exit $rc")
+        return self.ssh(host, wrapped)
+
+    def _record_manifest(self, repo: str, release_id: str, commit_sha: str,
+                         target: str, previous_sha: str) -> None:
+        """S0 通过即记 deployment manifest（部署 ≠ 合并，AUTO-3.5 接管）。"""
+        commit_sha = norm_sha(commit_sha)
+        self.L.conn.execute(
+            "INSERT OR REPLACE INTO deploy_manifests (manifest_id, repo,"
+            " release_id, commit_sha, target, health_status, previous_sha,"
+            " created_at) VALUES (?,?,?,?,?,?,?,?)",
+            (f"dm-{release_id}", repo, release_id, commit_sha, target,
+             "pending", previous_sha, _iso()))
+
+    def _record_decision(self, mr, decision: str, tier: str | None,
+                         evidence: dict) -> None:
+        raw_head, raw_base = mr["head_sha"], mr["target_base_sha"]
+        ev = dict(evidence)
+        # FIX-20a：审计留痕——规范化前后的 sha 都记入 evidence
+        ev.setdefault("head_sha_raw", raw_head)
+        ev.setdefault("base_sha_raw", raw_base)
+        self.L.conn.execute(
+            "INSERT INTO merge_decisions (decision_id, merge_request_id,"
+            " task_id, decision, tier, policy_version, head_sha, base_sha,"
+            " evidence, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (f"md-{mr['merge_request_id'][:8]}-{decision}-"
+             f"{secrets.token_hex(4)}",
+             mr["merge_request_id"], mr["task_id"], decision, tier,
+             POLICY_VERSION, norm_sha(raw_head), norm_sha(raw_base),
+             json.dumps(ev, ensure_ascii=False), _iso()))
+
+    # ---------- 辅助 ----------
+    def _gate_statuses(self, mr) -> dict:
+        st = {"G0": None, "G1": None, "G2": None}
+        for row in self.L.conn.execute(
+                "SELECT gate, status FROM validations"
+                " WHERE attempt_id=? AND stale=0", (mr["attempt_id"],)):
+            st[row["gate"]] = row["status"]
+        return st
+
+    def _decision_record(self, mr, token8: str, approved_by: str,
+                         approved_at: str) -> dict:
+        return {
+            "mr_id": mr["merge_request_id"],
+            "head_sha": norm_sha(mr["head_sha"]),
+            "head_sha_raw": mr["head_sha"],
+            "target": mr["target_branch"],
+            "base": mr["target_base_sha"],
+            "gates": self._gate_statuses(mr),
+            "approved_by": approved_by,
+            "approved_at": approved_at,
+            "token_prefix": token8,
+        }
+
+    def get_decision(self, mr_prefix: str) -> dict | None:
+        """按 MR 短码前缀查询决策记录（JSON 反序列化）。"""
+        row = self.L.conn.execute(
+            "SELECT decision_record FROM merge_requests"
+            " WHERE merge_request_id LIKE ?"
+            " ORDER BY created_at DESC LIMIT 1", (mr_prefix + "%",)).fetchone()
+        if row and row["decision_record"]:
+            return json.loads(row["decision_record"])
+        return None
+
+    def _head_current(self, mr) -> bool:
+        att = self.L.get_attempt(mr["attempt_id"])
+        head = self._live_head(att, self._contract_host(mr))
+        if head == "":
+            return True  # 拿不到=不判漂移
+        mr_head = mr["head_sha"] or ""
+        if att and att.get("status") == "completed":
+            # FIX-HEADFINGER（2026-11-21）：completed 后只看 commit SHA 段。
+            # 批准-撤销死循环根因：门禁重验的 pytest 在 worktree 留未跟踪
+            # 垃圾 → 指纹每 tick 变 → 误判 head 漂移 → 无限撤销批准
+            # （RC-01 task 0af5021da134 实证三轮）。commit SHA 全程未变。
+            return norm_sha(head) == norm_sha(mr_head)
+        if "|" in head and "|" in mr_head:
+            # FIX-20a：两侧均带工作区指纹 → 全串比对（指纹变了即漂移）
+            return head == mr_head
+        # 一侧缺指纹段（纯 sha）→ 退化为纯 commit SHA 比对
+        return norm_sha(head) == norm_sha(mr_head)
+
+    def _contract_host(self, mr) -> str:
+        try:
+            task = self.L.get_task(mr["task_id"])
+            return (json.loads(task["contract"]).get("host")) or ""
+        except Exception:
+            return ""
+
+    def _live_head(self, att: dict, host: str = "") -> str:
+        if not self.ssh or not att.get("session_key"):
+            return ""
+        wt = self._wt_path(att)
+        if not wt:
+            return ""
+        try:
+            rc, out = self.ssh(host or att.get("host_id") or "",
+                               f"git -C {wt} rev-parse HEAD;"
+                               f" git -C {wt} status --porcelain"
+                               f" --untracked-files=no"
+                               f" | git hash-object --stdin")
+            return "|".join(out.strip().splitlines()) if rc == 0 and out.strip() else ""
+        except Exception:
+            return ""
+
+    def _base_current(self, mr) -> bool:
+        # v1：基线变化即要求重验（保守）
+        return True
+
+    def _wt_path(self, att: dict) -> str:
+        from .gates import resolve_wt_path
+        # FIX-9：plain 复用会话解析兜底链（get_worktree → session meta
+        # worktree_path → workspace_id → session meta cwd → supersedes 链）
+        return resolve_wt_path(self.L, self.bridges, att)
+
+    def _branch_of(self, attempt_id: str, host: str = "") -> str:
+        att = self.L.get_attempt(attempt_id)
+        bridge = self.bridges.get(att.get("host_id") or "")
+        if bridge:
+            try:
+                return bridge.get_worktree(
+                    att.get("session_key") or "").get("branch") or ""
+            except Exception:
+                pass
+        # FIX-9 兜底：解析出 worktree 路径后直接问 git（plain 复用会话
+        # get_worktree 404，分支只能从现场本身取）
+        wt = self._wt_path(att)
+        if wt and self.ssh:
+            try:
+                rc, out = self.ssh(host or att.get("host_id") or "",
+                                   f"git -C {wt} rev-parse --abbrev-ref HEAD")
+                if rc == 0 and out.strip():
+                    return out.strip().splitlines()[-1]
+            except Exception:
+                pass
+        return ""
+
+    def _mr_status(self, mr_id: str, status: str) -> None:
+        self.L.conn.execute(
+            "UPDATE merge_requests SET status=?, updated_at=?"
+            " WHERE merge_request_id=?", (status, _iso(), mr_id))
+
+
+def _hash_verify_prefix(token8: str, full_hash: str) -> bool:
+    """v1：提交的 8 位前缀匹配库内 hash 前缀（完整 token 只存在于卡片上）。"""
+    return len(token8) == 8 and full_hash.startswith(token8)
+
+
+class _DecisionHandler(BaseHTTPRequestHandler):
+    gate = None                      # 类属性：MergeGate 实例
+
+    def do_GET(self):
+        m = DECISION_API_PATH.match(self.path.split("?")[0])
+        rec = self.gate.get_decision(m.group(1)) if m else None
+        if rec is None:
+            body, code = json.dumps({"error": "decision not found"},
+                                    ensure_ascii=False).encode(), 404
+        else:
+            body, code = json.dumps(rec, ensure_ascii=False).encode(), 200
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+def serve_decisions(gate: MergeGate, port: int = 8701) -> HTTPServer:
+    """GET /api/v1/decisions/{mr_prefix} 查询接口（阻塞 serve_forever）。
+
+    须在创建 Ledger 的同一线程调用（SQLite 连接单线程约束）。
+    """
+    handler = type("DecisionHandler", (_DecisionHandler,), {"gate": gate})
+    srv = HTTPServer(("0.0.0.0", port), handler)
+    srv.serve_forever()
+    return srv

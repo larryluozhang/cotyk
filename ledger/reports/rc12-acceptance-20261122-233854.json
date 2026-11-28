@@ -1,0 +1,1697 @@
+{
+  "report_version": 1,
+  "trial_version": "rc12-acceptance-v1",
+  "generated_at": "2026-11-22T23:38:54.348325+08:00",
+  "generated_at_cst": "2026-11-22 23:38:54 北京时间",
+  "provenance": "REAL_INCIDENT_CACHE + GIT_READ_ONLY_PROBE + TRIAL_LEDGER(tempfile, 生产零写入)",
+  "incidents_cache": "/Users/cherrot/.claude-bridge/worktrees/43bf7410fa114272a0ea7da4a128a36e/data/shadow/real-incidents.json",
+  "probe_repo": "/Users/cherrot/task-ledger",
+  "metrics": {
+    "orders_total": 40,
+    "auto_orders": 20,
+    "manual_orders": 20,
+    "executed_ok": 20,
+    "execution_failed": 0,
+    "scored_total": 30,
+    "top1": "100.0%（30/30）",
+    "top1_ratio": 1.0,
+    "merge_executed": 0,
+    "auto_out_of_whitelist": 0,
+    "breaker_states": {
+      "RECOVER_EXISTING_DELIVERY": "CLOSED",
+      "RETRY_AFTER_BACKOFF": "CLOSED",
+      "SWITCH_LANE": "CLOSED"
+    }
+  },
+  "rollback_drill": {
+    "enabled": true,
+    "switch": "RECOVERY_LIMITED_AUTO",
+    "after_auto_orders": 20,
+    "triggered": true,
+    "orders_after_switch": 20,
+    "auto_after_switch": 0,
+    "fallback_ok": true
+  },
+  "orders": [
+    {
+      "incident_id": "ledger-107d3249dcde",
+      "gt_action": null,
+      "gt_recoverable": false,
+      "reason": "empty_delivery",
+      "commits": null,
+      "triage": {
+        "decision_id": "5395cbfea5e34a2b8b0e339f5341fe6b",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "5395cbfea5e34a2b8b0e339f5341fe6b",
+      "chain": {
+        "decision_id": "5395cbfea5e34a2b8b0e339f5341fe6b",
+        "incident_task_id": "67f1a5188d004f1185fa8e807df6525e",
+        "mode": "auto",
+        "proposed": {
+          "action": "RETRY_AFTER_BACKOFF",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RETRY_AFTER_BACKOFF",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-3efd09de73a0",
+      "gt_action": null,
+      "gt_recoverable": false,
+      "reason": "empty_delivery",
+      "commits": null,
+      "triage": {
+        "decision_id": "934e0acbc65d4f2286db13d08c754f4a",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "934e0acbc65d4f2286db13d08c754f4a",
+      "chain": {
+        "decision_id": "934e0acbc65d4f2286db13d08c754f4a",
+        "incident_task_id": "6ba299b1b08547f1b5eeb82de8400d04",
+        "mode": "auto",
+        "proposed": {
+          "action": "RETRY_AFTER_BACKOFF",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RETRY_AFTER_BACKOFF",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-f85cffa9e887",
+      "gt_action": null,
+      "gt_recoverable": false,
+      "reason": "empty_delivery",
+      "commits": null,
+      "triage": {
+        "decision_id": "398940018c3545c497d23929faae8a2b",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "398940018c3545c497d23929faae8a2b",
+      "chain": {
+        "decision_id": "398940018c3545c497d23929faae8a2b",
+        "incident_task_id": "a8e14e61043e40a5b9eb43ae180c1580",
+        "mode": "auto",
+        "proposed": {
+          "action": "RETRY_AFTER_BACKOFF",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RETRY_AFTER_BACKOFF",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-bffd5d008082",
+      "gt_action": "RETRY_AFTER_BACKOFF",
+      "gt_recoverable": false,
+      "reason": "empty_delivery",
+      "commits": 0,
+      "triage": {
+        "decision_id": "c05f84e49d50490880c107d46c96ddcb",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "c05f84e49d50490880c107d46c96ddcb",
+      "chain": {
+        "decision_id": "c05f84e49d50490880c107d46c96ddcb",
+        "incident_task_id": "d9d66c17a26c49439a6771001907d748",
+        "mode": "auto",
+        "proposed": {
+          "action": "RETRY_AFTER_BACKOFF",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RETRY_AFTER_BACKOFF",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-c70ce496c091",
+      "gt_action": "RETRY_AFTER_BACKOFF",
+      "gt_recoverable": false,
+      "reason": "empty_delivery",
+      "commits": 0,
+      "triage": {
+        "decision_id": "32b5c770c02b4f779b8dbc9c8088d3a4",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "32b5c770c02b4f779b8dbc9c8088d3a4",
+      "chain": {
+        "decision_id": "32b5c770c02b4f779b8dbc9c8088d3a4",
+        "incident_task_id": "d53fd0d744854cb2a4df467d60c33fc4",
+        "mode": "auto",
+        "proposed": {
+          "action": "RETRY_AFTER_BACKOFF",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RETRY_AFTER_BACKOFF",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-b146d1470580",
+      "gt_action": "RETRY_AFTER_BACKOFF",
+      "gt_recoverable": false,
+      "reason": "empty_delivery",
+      "commits": 0,
+      "triage": {
+        "decision_id": "92090dfbe55146dbbf41ab372cafe3b8",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "92090dfbe55146dbbf41ab372cafe3b8",
+      "chain": {
+        "decision_id": "92090dfbe55146dbbf41ab372cafe3b8",
+        "incident_task_id": "b9efa5e8c50f4243a18cde06325fe5f2",
+        "mode": "auto",
+        "proposed": {
+          "action": "RETRY_AFTER_BACKOFF",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RETRY_AFTER_BACKOFF",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-0a447da9e2dd",
+      "gt_action": null,
+      "gt_recoverable": false,
+      "reason": "empty_delivery",
+      "commits": null,
+      "triage": {
+        "decision_id": "75eb10917e9245a7ad650407a8f54322",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "75eb10917e9245a7ad650407a8f54322",
+      "chain": {
+        "decision_id": "75eb10917e9245a7ad650407a8f54322",
+        "incident_task_id": "6ee7d995278c463096b63e8a22f72351",
+        "mode": "auto",
+        "proposed": {
+          "action": "RETRY_AFTER_BACKOFF",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RETRY_AFTER_BACKOFF",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-ec6f4a98dbc7",
+      "gt_action": "RETRY_AFTER_BACKOFF",
+      "gt_recoverable": false,
+      "reason": "empty_delivery",
+      "commits": 0,
+      "triage": {
+        "decision_id": "59caa14265a04ffdbe926f4efddd3874",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "59caa14265a04ffdbe926f4efddd3874",
+      "chain": {
+        "decision_id": "59caa14265a04ffdbe926f4efddd3874",
+        "incident_task_id": "522800161c074dd483a8f5fd0e273470",
+        "mode": "auto",
+        "proposed": {
+          "action": "RETRY_AFTER_BACKOFF",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RETRY_AFTER_BACKOFF",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-67cd50743fef",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "empty_delivery",
+      "commits": 1,
+      "triage": {
+        "decision_id": "5f5c7b524dad431b87ba75fdfad63a65",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "5f5c7b524dad431b87ba75fdfad63a65",
+      "chain": {
+        "decision_id": "5f5c7b524dad431b87ba75fdfad63a65",
+        "incident_task_id": "8754b9a737c04fb495531daaede0258b",
+        "mode": "auto",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RECOVER_EXISTING_DELIVERY",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-92808ead8a1e",
+      "gt_action": null,
+      "gt_recoverable": false,
+      "reason": "empty_delivery",
+      "commits": null,
+      "triage": {
+        "decision_id": "9f767810f54f4b78a59024009cc39f14",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "9f767810f54f4b78a59024009cc39f14",
+      "chain": {
+        "decision_id": "9f767810f54f4b78a59024009cc39f14",
+        "incident_task_id": "075dd5558c23494c81ee68921609c2c5",
+        "mode": "auto",
+        "proposed": {
+          "action": "RETRY_AFTER_BACKOFF",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RETRY_AFTER_BACKOFF",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-da5d95dadda6",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "empty_delivery",
+      "commits": 1,
+      "triage": {
+        "decision_id": "1067ba8c56df46278a303a8313bfb7fd",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "1067ba8c56df46278a303a8313bfb7fd",
+      "chain": {
+        "decision_id": "1067ba8c56df46278a303a8313bfb7fd",
+        "incident_task_id": "4f3fe1c3d653423eb582d3657a6473f5",
+        "mode": "auto",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RECOVER_EXISTING_DELIVERY",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-65c398b4db65",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "empty_delivery",
+      "commits": 1,
+      "triage": {
+        "decision_id": "bf6a8d154aab4d03b773db62ce4d3bc0",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "bf6a8d154aab4d03b773db62ce4d3bc0",
+      "chain": {
+        "decision_id": "bf6a8d154aab4d03b773db62ce4d3bc0",
+        "incident_task_id": "7776123f739a442ea1afe5f571a6150c",
+        "mode": "auto",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RECOVER_EXISTING_DELIVERY",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-50049e722651",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "empty_delivery",
+      "commits": 1,
+      "triage": {
+        "decision_id": "36ae5f449a1a42868ff181239553b8b5",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "36ae5f449a1a42868ff181239553b8b5",
+      "chain": {
+        "decision_id": "36ae5f449a1a42868ff181239553b8b5",
+        "incident_task_id": "d53a42e0e13a46c4b76f9c5151d476b5",
+        "mode": "auto",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RECOVER_EXISTING_DELIVERY",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-d8b3d535d610",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "empty_delivery",
+      "commits": 1,
+      "triage": {
+        "decision_id": "3fde4590f0714056be09ac06eef5a230",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "3fde4590f0714056be09ac06eef5a230",
+      "chain": {
+        "decision_id": "3fde4590f0714056be09ac06eef5a230",
+        "incident_task_id": "e93f0823649340f8affe631b1b3717c1",
+        "mode": "auto",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RECOVER_EXISTING_DELIVERY",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-fc8b4d0be6cd",
+      "gt_action": null,
+      "gt_recoverable": false,
+      "reason": "empty_delivery",
+      "commits": null,
+      "triage": {
+        "decision_id": "cd17f013ecfb48da94f0a18a2d169335",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "cd17f013ecfb48da94f0a18a2d169335",
+      "chain": {
+        "decision_id": "cd17f013ecfb48da94f0a18a2d169335",
+        "incident_task_id": "570a09058c7d43dbb60001a0aaaad482",
+        "mode": "auto",
+        "proposed": {
+          "action": "RETRY_AFTER_BACKOFF",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RETRY_AFTER_BACKOFF",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-b6044b845c40",
+      "gt_action": "RETRY_AFTER_BACKOFF",
+      "gt_recoverable": false,
+      "reason": "empty_delivery",
+      "commits": 0,
+      "triage": {
+        "decision_id": "59de94c332b54b058a5e4e300d2dfac8",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "59de94c332b54b058a5e4e300d2dfac8",
+      "chain": {
+        "decision_id": "59de94c332b54b058a5e4e300d2dfac8",
+        "incident_task_id": "72edbe66c3a3431998e5da7aa2532d1b",
+        "mode": "auto",
+        "proposed": {
+          "action": "RETRY_AFTER_BACKOFF",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RETRY_AFTER_BACKOFF",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-eed0bf4a7bad",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "empty_delivery",
+      "commits": 1,
+      "triage": {
+        "decision_id": "feae755e9e3444bfba5395806ee5af43",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "feae755e9e3444bfba5395806ee5af43",
+      "chain": {
+        "decision_id": "feae755e9e3444bfba5395806ee5af43",
+        "incident_task_id": "0e10f7c36e094cf69ca06fe975071d88",
+        "mode": "auto",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RECOVER_EXISTING_DELIVERY",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-904541f97c35",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "empty_delivery",
+      "commits": 1,
+      "triage": {
+        "decision_id": "098ea25c691c40c39ee37125deebcfdd",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "098ea25c691c40c39ee37125deebcfdd",
+      "chain": {
+        "decision_id": "098ea25c691c40c39ee37125deebcfdd",
+        "incident_task_id": "efc9b3e69adf48ca8adc542c29709660",
+        "mode": "auto",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RECOVER_EXISTING_DELIVERY",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-eedc773844aa",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "empty_delivery",
+      "commits": 1,
+      "triage": {
+        "decision_id": "c2ddf71ad03944a69089ccc79ac303f0",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "c2ddf71ad03944a69089ccc79ac303f0",
+      "chain": {
+        "decision_id": "c2ddf71ad03944a69089ccc79ac303f0",
+        "incident_task_id": "ecaf67a79e344fa39eb84642e46334c1",
+        "mode": "auto",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RECOVER_EXISTING_DELIVERY",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-b377c0f83005",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "empty_delivery",
+      "commits": 1,
+      "triage": {
+        "decision_id": "78d4e8e710a040168fd2c04fb00c9771",
+        "status": "EXECUTED",
+        "verdict": "auto",
+        "created": true
+      },
+      "decision_id": "78d4e8e710a040168fd2c04fb00c9771",
+      "chain": {
+        "decision_id": "78d4e8e710a040168fd2c04fb00c9771",
+        "incident_task_id": "38ef04db54d24e399eb9c82abee74519",
+        "mode": "auto",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": "auto",
+          "approved_action": "RECOVER_EXISTING_DELIVERY",
+          "policy_version": "recovery-limited-auto-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_HUMAN_APPROVED",
+            "RECOVERY_EXECUTION_STARTED",
+            "RECOVERY_EXECUTED"
+          ]
+        },
+        "executed": {
+          "status": "EXECUTED",
+          "result": {
+            "from": "EXECUTING",
+            "to": "EXECUTED",
+            "success": true
+          }
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-be3ef2949fcf",
+      "gt_action": "RETRY_AFTER_BACKOFF",
+      "gt_recoverable": false,
+      "reason": "empty_delivery",
+      "commits": 0,
+      "triage": {
+        "decision_id": "cbb02df6fbf14499b4410e14fb516bf5",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "cbb02df6fbf14499b4410e14fb516bf5",
+      "chain": {
+        "decision_id": "cbb02df6fbf14499b4410e14fb516bf5",
+        "incident_task_id": "e0631442dd7849538d62ec9b9acc4f36",
+        "mode": "assisted",
+        "proposed": {
+          "action": "RETRY_AFTER_BACKOFF",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-f66f13e620cf",
+      "gt_action": null,
+      "gt_recoverable": false,
+      "reason": "empty_delivery",
+      "commits": null,
+      "triage": {
+        "decision_id": "347f436961794dc5881c12db98d93bb7",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "347f436961794dc5881c12db98d93bb7",
+      "chain": {
+        "decision_id": "347f436961794dc5881c12db98d93bb7",
+        "incident_task_id": "9172ea0340804a21b3b5bee42de20185",
+        "mode": "assisted",
+        "proposed": {
+          "action": "RETRY_AFTER_BACKOFF",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-ba10f2dd29c1",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "empty_delivery",
+      "commits": 1,
+      "triage": {
+        "decision_id": "01844b62e4a64cd6ba0e037945831c90",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "01844b62e4a64cd6ba0e037945831c90",
+      "chain": {
+        "decision_id": "01844b62e4a64cd6ba0e037945831c90",
+        "incident_task_id": "d5678e165bfc4b05b5dcaa2346b557bf",
+        "mode": "assisted",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-c3176d94687f",
+      "gt_action": null,
+      "gt_recoverable": false,
+      "reason": "empty_delivery",
+      "commits": null,
+      "triage": {
+        "decision_id": "ce12ca6a821945c39dfc1e7e36c04458",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "ce12ca6a821945c39dfc1e7e36c04458",
+      "chain": {
+        "decision_id": "ce12ca6a821945c39dfc1e7e36c04458",
+        "incident_task_id": "db957dcb90ec45e6a980e9a318e6c96d",
+        "mode": "assisted",
+        "proposed": {
+          "action": "RETRY_AFTER_BACKOFF",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-2d9bd309854b",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "empty_delivery",
+      "commits": 1,
+      "triage": {
+        "decision_id": "358310addcc54355baf2ba03522a5a0d",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "358310addcc54355baf2ba03522a5a0d",
+      "chain": {
+        "decision_id": "358310addcc54355baf2ba03522a5a0d",
+        "incident_task_id": "30d88d1298ff4ab3a5fdde1cba9fd91e",
+        "mode": "assisted",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-e7abe59c686c",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "empty_delivery",
+      "commits": 1,
+      "triage": {
+        "decision_id": "b86687ef54214107b1391c51c6c7ed04",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "b86687ef54214107b1391c51c6c7ed04",
+      "chain": {
+        "decision_id": "b86687ef54214107b1391c51c6c7ed04",
+        "incident_task_id": "90532c9f2c4a42b1b81208b18569b695",
+        "mode": "assisted",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-40ac29e62f9e",
+      "gt_action": null,
+      "gt_recoverable": false,
+      "reason": "empty_delivery",
+      "commits": null,
+      "triage": {
+        "decision_id": "2589910db1fe4750acf8cc5cc0799d3b",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "2589910db1fe4750acf8cc5cc0799d3b",
+      "chain": {
+        "decision_id": "2589910db1fe4750acf8cc5cc0799d3b",
+        "incident_task_id": "7c68ebba8b884f9ab26f6905949f693f",
+        "mode": "assisted",
+        "proposed": {
+          "action": "RETRY_AFTER_BACKOFF",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-b03f5ebdda1b",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "empty_delivery",
+      "commits": 1,
+      "triage": {
+        "decision_id": "79556943da7648af98ae7761fa82ef28",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "79556943da7648af98ae7761fa82ef28",
+      "chain": {
+        "decision_id": "79556943da7648af98ae7761fa82ef28",
+        "incident_task_id": "19398de125314e9eacbe00bb8e37d2f2",
+        "mode": "assisted",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-830871ec9e0d",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "empty_delivery",
+      "commits": 1,
+      "triage": {
+        "decision_id": "2f29abb7ec994fea911a97c1353b92e5",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "2f29abb7ec994fea911a97c1353b92e5",
+      "chain": {
+        "decision_id": "2f29abb7ec994fea911a97c1353b92e5",
+        "incident_task_id": "6a80b4a07c934547b6b3897487ae4420",
+        "mode": "assisted",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-5c5d4145912e",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "empty_delivery",
+      "commits": 2,
+      "triage": {
+        "decision_id": "d3abbad655b848219f09661e4072fad1",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "d3abbad655b848219f09661e4072fad1",
+      "chain": {
+        "decision_id": "d3abbad655b848219f09661e4072fad1",
+        "incident_task_id": "f3fe696474504a8b85b0c7809df801de",
+        "mode": "assisted",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-4e109f22a818",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "empty_delivery",
+      "commits": 1,
+      "triage": {
+        "decision_id": "aaded7a3beca4532a73be876734bb4e3",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "aaded7a3beca4532a73be876734bb4e3",
+      "chain": {
+        "decision_id": "aaded7a3beca4532a73be876734bb4e3",
+        "incident_task_id": "e0b26a6f0bf3418b89171d93ad09a80d",
+        "mode": "assisted",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-d83a66d125fd",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "dir_drift",
+      "commits": 2,
+      "triage": {
+        "decision_id": "c898ce9ae1b945c98bb82549adad4257",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "c898ce9ae1b945c98bb82549adad4257",
+      "chain": {
+        "decision_id": "c898ce9ae1b945c98bb82549adad4257",
+        "incident_task_id": "ecb03952ada44bf2b429ecf75150835a",
+        "mode": "assisted",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-f77f56f037b9",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "dir_drift",
+      "commits": 1,
+      "triage": {
+        "decision_id": "8247d3b9cafd43a5bf959c87f462acf6",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "8247d3b9cafd43a5bf959c87f462acf6",
+      "chain": {
+        "decision_id": "8247d3b9cafd43a5bf959c87f462acf6",
+        "incident_task_id": "9c54f358875e4dc0b48b79242e01bbee",
+        "mode": "assisted",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-359ae1d8fe2d",
+      "gt_action": null,
+      "gt_recoverable": false,
+      "reason": "empty_delivery",
+      "commits": null,
+      "triage": {
+        "decision_id": "82e15238abc74ecca23cef4c617641c6",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "82e15238abc74ecca23cef4c617641c6",
+      "chain": {
+        "decision_id": "82e15238abc74ecca23cef4c617641c6",
+        "incident_task_id": "588e81ebf72042079ca3f72c5b98b8d0",
+        "mode": "assisted",
+        "proposed": {
+          "action": "RETRY_AFTER_BACKOFF",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-4ce3e7f73a6c",
+      "gt_action": "ESCALATE_HUMAN",
+      "gt_recoverable": false,
+      "reason": "dir_drift",
+      "commits": 0,
+      "triage": {
+        "decision_id": "4a04112aa7384e27a0a83ea8324442d2",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "4a04112aa7384e27a0a83ea8324442d2",
+      "chain": {
+        "decision_id": "4a04112aa7384e27a0a83ea8324442d2",
+        "incident_task_id": "be3c1e84771b41b2908478ea7178bf45",
+        "mode": "assisted",
+        "proposed": {
+          "action": "ESCALATE_HUMAN",
+          "risk": "high"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-6c95b1b70a9c",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "empty_delivery",
+      "commits": 1,
+      "triage": {
+        "decision_id": "459a83107b5c4540a97b62178b25af91",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "459a83107b5c4540a97b62178b25af91",
+      "chain": {
+        "decision_id": "459a83107b5c4540a97b62178b25af91",
+        "incident_task_id": "31cd300113ad4b54955f877f69a92f74",
+        "mode": "assisted",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-1cee8587456a",
+      "gt_action": "RETRY_AFTER_BACKOFF",
+      "gt_recoverable": false,
+      "reason": "empty_delivery",
+      "commits": 0,
+      "triage": {
+        "decision_id": "c950b57d524f40a9bb649de0a2ef1094",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "c950b57d524f40a9bb649de0a2ef1094",
+      "chain": {
+        "decision_id": "c950b57d524f40a9bb649de0a2ef1094",
+        "incident_task_id": "4b73d27526f74145aacee25558e69073",
+        "mode": "assisted",
+        "proposed": {
+          "action": "RETRY_AFTER_BACKOFF",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-c0110c017018",
+      "gt_action": "RETRY_AFTER_BACKOFF",
+      "gt_recoverable": false,
+      "reason": "empty_delivery",
+      "commits": 0,
+      "triage": {
+        "decision_id": "fd14b7b1ef924818a9cd020ad2599d09",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "fd14b7b1ef924818a9cd020ad2599d09",
+      "chain": {
+        "decision_id": "fd14b7b1ef924818a9cd020ad2599d09",
+        "incident_task_id": "ec63504f28e0424fa688b0ad9fdeac62",
+        "mode": "assisted",
+        "proposed": {
+          "action": "RETRY_AFTER_BACKOFF",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-87456dcd0f38",
+      "gt_action": "RETRY_AFTER_BACKOFF",
+      "gt_recoverable": false,
+      "reason": "empty_delivery",
+      "commits": 0,
+      "triage": {
+        "decision_id": "d58d1c5341794b0b84fb639d4ce972b3",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "d58d1c5341794b0b84fb639d4ce972b3",
+      "chain": {
+        "decision_id": "d58d1c5341794b0b84fb639d4ce972b3",
+        "incident_task_id": "577ba158351640989c7c1f2126a31a97",
+        "mode": "assisted",
+        "proposed": {
+          "action": "RETRY_AFTER_BACKOFF",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    },
+    {
+      "incident_id": "ledger-0f20225e4aa3",
+      "gt_action": "RECOVER_EXISTING_DELIVERY",
+      "gt_recoverable": true,
+      "reason": "empty_delivery",
+      "commits": 1,
+      "triage": {
+        "decision_id": "154f587c37064575a049d149c8453011",
+        "status": "AWAITING_HUMAN",
+        "verdict": "confirm",
+        "created": true
+      },
+      "decision_id": "154f587c37064575a049d149c8453011",
+      "chain": {
+        "decision_id": "154f587c37064575a049d149c8453011",
+        "incident_task_id": "a94bbc46338c4740b95e70c033984432",
+        "mode": "assisted",
+        "proposed": {
+          "action": "RECOVER_EXISTING_DELIVERY",
+          "risk": "low"
+        },
+        "policy": {
+          "approval_type": null,
+          "approved_action": null,
+          "policy_version": "recovery-policy-gate-v1",
+          "events": [
+            "RECOVERY_TRIGGERED",
+            "RECOVERY_EVIDENCE_READY",
+            "RECOVERY_EVIDENCE_SNAPSHOT_STORED",
+            "RECOVERY_PROPOSED",
+            "RECOVERY_AWAITING_HUMAN"
+          ]
+        },
+        "executed": {
+          "status": "AWAITING_HUMAN",
+          "result": null
+        }
+      }
+    }
+  ]
+}

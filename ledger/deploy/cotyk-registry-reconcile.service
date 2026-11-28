@@ -1,0 +1,25 @@
+# task-ledger 注册表 reconciliation 巡逻服务（FED-P0c ③，deck systemd user service）
+#
+# 仿 docs/feishu-dispatch.service / cotyk-registry.service 写法。
+# 只交付文件，不启用——启用是主控动作（灰度 D2：先 --dry-run 观察一轮无误报）。
+#
+# 安装（deck）：
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/cotyk-registry-reconcile.{service,timer} ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now cotyk-registry-reconcile.timer
+#   journalctl --user -u cotyk-registry-reconcile -f
+
+[Unit]
+Description=task-ledger registry reconciliation patrol (未注册/幽灵/心跳对账)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/task-ledger
+ExecStart=/usr/bin/python3 scripts/registry_reconcile.py
+# 非零退出码（2/3/4 及其按位或）只记录，不影响 timer 下轮触发
+SuccessExitStatus=0 2 3 4 6 7
+
+[Install]
+WantedBy=default.target

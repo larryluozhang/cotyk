@@ -1,0 +1,8 @@
+{
+  "_comment": "模型路由配置（隐藏耦合 A 整改）：purpose → provider+model。改路由=配置决策，不改代码。env 可覆盖各 provider 的 base_url/key：UNWALLED_GATEWAY_URL、OPENAI_COMPAT_BASE_URL、OPENAI_COMPAT_API_KEY 等。",
+  "models": {
+    "plan_review":     { "provider": "unwalled", "model": "claude-sonnet-4-5" },
+    "delivery_review": { "provider": "unwalled", "model": "claude-sonnet-4-5" },
+    "fallback":        { "provider": "openai_compatible", "model": "auto" }
+  }
+}

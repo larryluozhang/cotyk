@@ -1,0 +1,1011 @@
+"""FIX-19 Dispatch Preflight Gate：合同笔误的结构性根治。
+
+背景（2026-11-15~18 同期 5 起事故全是"合同未经验证就生效"）：
+路径前缀少层 / g0 引用不存在文件 / allowed_paths 漏目录 / host-repo 跨机错配 /
+g0 硬编码 cd 主克隆。本模块在入账前建硬闸：
+
+- 结构化 Contract Schema：dispatch_contracts 表，Draft→Preflight→sealed；
+  修改只许走 Revision（adopt 采纳 = 新 Revision）。
+- 五项硬校验（run_preflight）：①repo 在 host 上存在 ②host:backend 桥在桥表
+  ③allowed_paths 前缀存在 ④g0 静态提取的候选文件存在 ⑤合同 hash 一致。
+- L0（确定性自动修，直接应用并展示）与 L1（建议，需人工/采纳端点应用）分离。
+- 失败识别（classify_gate_failure）：G0/G1 infra 类失败改判 contract_infra_error，
+  retry 预算豁免（recovery.py INFRA 类先例的合同版）。
+
+纯函数可测：所有探测经注入的 ssh(host, cmd)->(rc, out)；无 ssh 时环境探测退化。
+"""
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import re
+import shlex
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+
+BACKENDS = ("claude", "codex", "kimi")
+PATH_SUFFIXES = (".py", ".sh", ".md", ".json", ".js", ".ts", ".kt", ".java",
+                 ".xml", ".yaml", ".yml", ".toml", ".txt", ".go", ".rs")
+
+# ---------- REL-RELEASE-GATES：发布类合同固化检查项 ----------
+# 教训① rel-1.1.16：工人改了打包脚本但没产出/没更新产物资产与 latest.json
+# 指针，合并后发布通道空转；② wire-canonical-01：代码合了但 canonical 消息
+# API 没接线到 9102 端点。REL 合同在派单组装处自动附加双门禁：
+# - REL-release-assets：产物资产 + latest.json 指针双件套（版本/sha256 一致）
+# - REL-endpoint-wiring：新增 API/功能必须有端点注册或接线代码（diff 非空）
+REL_RELEASE_GATES = ("REL-release-assets", "REL-endpoint-wiring")
+_REL_WORD = re.compile(r"(?:^|[^a-z0-9])rel(?:[^a-z0-9]|$)", re.I)
+_RELEASE_WORDS = ("release", "发版", "发布", "上线")
+
+
+def is_release_contract(contract: dict, title: str = "") -> bool:
+    """发布类合同识别：objective/标题/prompt 含 REL（词边界）/发版/release 等。
+
+    REL 匹配带词边界，避免 related/relay 之类误伤；中文"发布/发版"按子串。
+    """
+    text = " ".join(str(x or "") for x in (
+        title, contract.get("title"), contract.get("objective"),
+        contract.get("prompt"))).lower()
+    if not text.strip():
+        return False
+    if any(w in text for w in _RELEASE_WORDS):
+        return True
+    return bool(_REL_WORD.search(text))
+
+
+def release_gates_for(contract: dict, title: str = "") -> list[str]:
+    """REL 合同应附加的发布类门禁清单；非 REL 合同返回 []。"""
+    return list(REL_RELEASE_GATES) if is_release_contract(contract, title) else []
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def contract_hash(text: str) -> str:
+    return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+
+
+def verify_contract_hash(text: str, claimed: str) -> bool:
+    return contract_hash(text) == claimed
+
+
+# ---------- FIX-19b：五 Failure Domain 统一归责 ----------
+FAILURE_DOMAINS = ("CONTRACT", "ENVIRONMENT", "BRIDGE", "WORKER", "PROVIDER")
+
+# preflight issue field → 归责域（未列出的默认 CONTRACT）
+FIELD_DOMAINS = {
+    "repo": "ENVIRONMENT",            # host 上 repo 不存在＝工作区环境错配
+    "bridge": "BRIDGE",
+    "toolchain_smoke": "ENVIRONMENT",  # ssh/工具链/runtime 环境
+    "allowed_paths": "CONTRACT",
+    "g0_command": "CONTRACT",
+    "contract_hash": "CONTRACT",
+    "release_assets": "CONTRACT",
+    "release_assets_remote": "ENVIRONMENT",
+    "endpoint_wiring": "CONTRACT",
+}
+
+
+def issue_domain(field: str) -> str:
+    return FIELD_DOMAINS.get(field, "CONTRACT")
+
+
+# ---------- FIX-19b：工具链模式级 smoke（146 事故教训：exec 能跑≠app-server 能跑） ----------
+SMOKE_TIMEOUT_S = 30
+
+
+def probe_backend_smoke(ssh, host: str, backend: str) -> tuple[bool, str]:
+    """backend 级模式探测，返回 (ok, detail)。
+
+    - codex：`codex app-server` 必须能回 initialize JSON-RPC 响应（2026-11-13
+      146 事故：npm prune 清掉二进制，exec `codex --version` 能跑但
+      app-server 挂死 120s——只验存在性不够，必须验协议回包）；
+    - claude/kimi：CLI 存在且 --version 输出可解析版本号。
+    """
+    if backend == "codex":
+        msg = '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}'
+        cmd = (f"printf '%s\\n' '{msg}' | timeout {SMOKE_TIMEOUT_S}"
+               " codex app-server 2>/dev/null | head -c 4000")
+        rc, out = _ssh_probe(ssh, host, cmd)
+        if rc == 124 or "timeout" in out.lower():
+            return False, "codex app-server initialize 无响应（挂死/超时）"
+        if rc != 0 or '"id"' not in out or "jsonrpc" not in out:
+            tail = (out or "").strip()[-200:] or "无输出"
+            return False, f"codex app-server initialize 未回合法 JSON-RPC 响应: {tail}"
+        return True, "app-server initialize 回包正常"
+    cmd = f"command -v {backend} >/dev/null 2>&1 && {backend} --version 2>/dev/null"
+    rc, out = _ssh_probe(ssh, host, cmd)
+    if rc != 0 or not re.search(r"\d+\.\d+", out or ""):
+        tail = (out or "").strip()[-200:] or "无输出或命令不存在"
+        return False, f"{backend} CLI 缺失或版本不可解析: {tail}"
+    return True, (out or "").strip().splitlines()[0][:80]
+
+
+# ---------- L0：确定性自动修（直接应用） ----------
+def normalize_contract_l0(contract: dict, repo_root: str = "") -> tuple[dict, list[str]]:
+    """返回 (修后合同, L0 说明清单)。只做确定性无歧义的修正：
+    ①g0 以 cd <绝对路径> 开头 → 剥掉（门禁 runner 已 cd 进 worktree，
+      事故 2026-11-15：覆盖回主克隆致新文件类交付必然假失败）；
+    ②allowed_paths 绝对路径若在 repo_root 下 → 相对化（G1 前缀匹配按相对路径）。"""
+    fixed = dict(contract)
+    notes: list[str] = []
+    g0 = fixed.get("g0_command")
+    if isinstance(g0, str):
+        parts = g0.split("&&", 1)
+        if len(parts) == 2 and re.match(r"^cd\s+/(Users|home|mnt)", parts[0].strip()):
+            fixed["g0_command"] = parts[1].strip()
+            notes.append(f"L0: g0 命令剥掉 cd 绝对路径前缀（{parts[0].strip()[:60]}）")
+    if repo_root:
+        repo_root = repo_root.rstrip("/")
+        rel = []
+        changed = False
+        for p in contract.get("allowed_paths") or []:
+            if isinstance(p, str) and p.startswith("/") and p.startswith(repo_root + "/"):
+                rel.append(p[len(repo_root) + 1:])
+                changed = True
+            else:
+                rel.append(p)
+        if changed:
+            fixed["allowed_paths"] = rel
+            notes.append("L0: allowed_paths 绝对路径相对化到 repo 内")
+    return fixed, notes
+
+
+# ---------- L1：静态提取 + 相似候选 ----------
+def extract_g0_path_candidates(g0_command: str) -> list[str]:
+    """从 g0 命令静态提取候选文件路径（启发式，宁滥勿缺：只用于探测存在性）。
+
+    规则：按 &&/; 分段 → shlex 分词 → 保留含 '/' 或常见源码后缀的裸 token
+    （剥引号；跳过 flag）；`python -m unittest a.b.c` 的点分模块转 a/b/c.py。
+    """
+    out: list[str] = []
+    for seg in re.split(r"&&|;|\|", g0_command or ""):
+        try:
+            tokens = shlex.split(seg.strip())
+        except ValueError:
+            tokens = seg.strip().split()
+        skip_next = False
+        prev = ""
+        for tok in tokens:
+            if skip_next:
+                skip_next = False
+                prev = tok
+                continue
+            if prev == "cd":              # cd 目标目录不是文件候选
+                prev = tok
+                continue
+            if tok.startswith("-"):
+                skip_next = tok in ("-c",)
+                continue
+            tok = tok.strip("'\"")
+            if "=" in tok and not tok.startswith("./") and "/" not in tok:
+                continue
+            m = re.match(r"^([\w.]+)\.py$", tok)
+            if m and "." in m.group(1):    # unittest dotted module
+                out.append(m.group(1).replace(".", "/") + ".py")
+                continue
+            if re.fullmatch(r"\w+(\.\w+)+", tok) and "." in tok:
+                # -m unittest tests.test_x 等点分模块 → 候选路径
+                out.append(tok.replace(".", "/") + ".py")
+                continue
+            if "/" in tok or tok.endswith(PATH_SUFFIXES):
+                out.append(tok)
+            prev = tok
+    return sorted(dict.fromkeys(out))
+
+
+def similar_candidates(bad: str, pool: list[str], n: int = 3) -> list[str]:
+    """同族路径候选：先同末段，再前缀相似度（difflib），供 L1 建议。"""
+    bad_tail = PurePosixPath(bad).name
+    scored = []
+    for c in pool:
+        if c == bad:
+            continue
+        ratio = difflib.SequenceMatcher(None, bad, c).ratio()
+        tail = PurePosixPath(c).name == bad_tail
+        scored.append((0 if tail else 1, -ratio, c))
+    scored.sort()
+    return [c for _, _, c in scored[:n]]
+
+
+def prefix_typo_match(bad: str, allowed: list[str]) -> bool:
+    """越界路径是否"形如 allowed 前缀拼错"：剥/加一段路径层级或末段相似
+    即视为前缀深度错列（contract_infra_error 判据之一）。"""
+    segs = [s for s in PurePosixPath(bad).parts if s not in (".",)]
+    for a in allowed:
+        a = a[2:] if a.startswith("./") else a
+        asegs = [s for s in PurePosixPath(a).parts if s not in (".",)]
+        if not asegs:
+            continue
+        if segs[-len(asegs):] == asegs or asegs[-len(segs):] == segs:
+            return True
+        if PurePosixPath(bad).name == PurePosixPath(a).name:
+            return True
+        if difflib.SequenceMatcher(None, "/".join(segs), "/".join(asegs)).ratio() > 0.85:
+            return True
+    return False
+
+
+# ---------- G0/G1 失败分类（gates 调用） ----------
+G0_INFRA_MARKS = ("infra_error(files_not_found_in_worktree)", "No such file or directory",
+                  "Can't list", "can't open file", "No module named")
+
+
+def classify_gate_failure(gate: str, output: str,
+                          allowed_paths: list[str]) -> tuple[bool, list[dict]]:
+    """G0/G1 失败 → (是否 contract_infra_error, L1 建议[{bad, candidates}])。
+
+    判据（红线：不动真实工人失败的判定）：
+    - G0：输出含环境性文件缺失标记；
+    - G1：改动越界且全部越界路径形如 allowed_paths 前缀拼错。
+    """
+    out = output or ""
+    if gate == "G0":
+        if any(m in out for m in G0_INFRA_MARKS):
+            missing = re.findall(r"[\"']?([^\s\"':]+\.\w+)[\"']?: No such file", out) or \
+                      re.findall(r"No module named '?([\w.]+)'?", out)
+            sugg = [{"bad": m.replace(".", "/") + (".py" if "." not in m else ""),
+                     "candidates": []} for m in missing[:5]]
+            return True, sugg
+        return False, []
+    if gate == "G1":
+        m = re.search(r"改动越界: \[(.*?)\]", out, re.S)
+        if not m:
+            return False, []
+        bad = re.findall(r"'([^']+)'", m.group(1)) or m.group(1).split()
+        allowed = [a for a in (allowed_paths or []) if a]
+        if bad and all(prefix_typo_match(p, allowed) for p in bad):
+            sugg = [{"bad": p, "candidates": similar_candidates(p, allowed)}
+                    for p in bad[:5]]
+            return True, sugg
+        return False, []
+    return False, []
+
+
+# ---------- ssh 探测 ----------
+def _ssh_probe(ssh, host: str, cmd: str) -> tuple[int, str]:
+    if ssh is None:
+        return 1, "no ssh runner"
+    try:
+        return ssh(host, cmd)
+    except Exception as e:                     # 探测失败≠校验通过：明确拒单
+        return 1, f"probe_error: {e}"
+
+
+def probe_repo_exists(ssh, host: str, repo_root: str) -> bool:
+    rc, _ = _ssh_probe(ssh, host, f"test -d '{repo_root}'")
+    return rc == 0
+
+
+def probe_paths(ssh, host: str, repo_root: str, paths: list[str]) -> dict[str, bool]:
+    """批量存在性探测：cd repo && 逐个 test -e，返回 {path: exists}。"""
+    if not paths:
+        return {}
+    lst = " ".join("'" + p + "'" for p in paths)
+    cmd = (f"cd '{repo_root}' 2>/dev/null && for p in {lst}; do "
+           "if test -e \"$p\"; then echo \"OK $p\"; else echo \"MISS $p\"; fi; done")
+    rc, out = _ssh_probe(ssh, host, cmd)
+    if rc != 0:
+        return {p: False for p in paths}
+    res = {}
+    for line in out.splitlines():
+        m = re.match(r"^(OK|MISS) (.+)$", line.strip())
+        if m:
+            res[m.group(2)] = m.group(1) == "OK"
+    return {p: res.get(p, False) for p in paths}
+
+
+def probe_listing(ssh, host: str, repo_root: str, dirpath: str) -> list[str]:
+    """列目录条目（给缺失路径找相似候选）。"""
+    cmd = (f"cd '{repo_root}' 2>/dev/null && ls -1 '{dirpath}' 2>/dev/null"
+           " || find . -maxdepth 3 -type d 2>/dev/null | head -60")
+    rc, out = _ssh_probe(ssh, host, cmd)
+    if rc != 0:
+        return []
+    return [l.strip() for l in out.splitlines() if l.strip() and not l.startswith("./.")]
+
+
+def probe_find_by_name(ssh, host: str, repo_root: str, path: str) -> list[str]:
+    """全仓按文件名查找同名文件 → 前缀深度错列的直接候选。"""
+    base = PurePosixPath(path).name
+    cmd = (f"cd '{repo_root}' 2>/dev/null && find . -name '{base}'"
+           " -not -path './.git/*' 2>/dev/null | head -10")
+    rc, out = _ssh_probe(ssh, host, cmd)
+    if rc != 0:
+        return []
+    return [l.strip()[2:] if l.strip().startswith("./") else l.strip()
+            for l in out.splitlines() if l.strip()]
+
+
+# ---------- REL-release-assets：产物资产 + latest.json 指针双件套 ----------
+def normalize_release_assets_l0(contract: dict) -> tuple[dict, list[str]]:
+    """release_assets.dist_dir 绝对路径在 repo 下 → 相对化（同 allowed_paths）。"""
+    assets = contract.get("release_assets")
+    repo = (contract.get("repo") or "").rstrip("/")
+    if not isinstance(assets, dict) or not repo:
+        return contract, []
+    dist = assets.get("dist_dir")
+    if isinstance(dist, str) and dist.startswith(repo + "/"):
+        fixed = dict(contract)
+        fixed["release_assets"] = {**assets, "dist_dir": dist[len(repo) + 1:]}
+        return fixed, ["L0: release_assets.dist_dir 绝对路径相对化到 repo 内"]
+    return contract, []
+
+
+def probe_release_assets(ssh, host: str, repo_root: str,
+                         dist_dir: str) -> dict:
+    """探测分发目录：latest.json 原文、版本号、指针 sha256、产物是否在场。
+
+    返回 {"dir_exists", "latest_exists", "latest_raw", "version",
+    "sha256", "artifact_present", "dir_listing"}；sha 一致性在本地复算
+    （verify_release_assets），探测只负责取事实。
+    """
+    dist = dist_dir.strip("/") or "."
+    facts = {"dist_dir": dist, "dir_exists": False, "latest_exists": False,
+             "latest_raw": "", "version": "", "sha256": "",
+             "artifact_present": False, "dir_listing": []}
+    rc, out = _ssh_probe(
+        ssh, host,
+        f"cd '{repo_root}' 2>/dev/null && test -d '{dist}' && "
+        f"ls -1 '{dist}' 2>/dev/null | head -40")
+    if rc != 0:
+        return facts
+    facts["dir_exists"] = True
+    facts["dir_listing"] = [l.strip() for l in out.splitlines() if l.strip()]
+    rc, out = _ssh_probe(
+        ssh, host,
+        f"cd '{repo_root}' 2>/dev/null && cat '{dist}/latest.json'"
+        " 2>/dev/null")
+    if rc != 0 or not out.strip():
+        return facts
+    facts["latest_exists"] = True
+    facts["latest_raw"] = out.strip()
+    try:
+        doc = json.loads(out)
+    except json.JSONDecodeError:
+        return facts
+    if not isinstance(doc, dict):
+        return facts
+    facts["version"] = str(doc.get("version") or "")
+    facts["sha256"] = str(doc.get("sha256") or "").lower()
+    fname = str(doc.get("file") or doc.get("artifact") or "")
+    if fname:
+        rc, out = _ssh_probe(
+            ssh, host,
+            f"cd '{repo_root}' 2>/dev/null && test -f '{dist}/{fname}'"
+            f" && shasum -a 256 '{dist}/{fname}' 2>/dev/null | cut -d' ' -f1")
+        if rc == 0 and out.strip():
+            facts["artifact_present"] = True
+            facts["artifact_sha256"] = out.strip().lower()
+    return facts
+
+
+def verify_release_assets(facts: dict) -> list[str]:
+    """双件套一致性复算：缺哪件列哪件（缺失项清单供打回/证据链标缺）。"""
+    missing: list[str] = []
+    if not facts.get("dir_exists"):
+        missing.append(f"分发目录 {facts.get('dist_dir')!r} 不存在")
+        return missing
+    if not facts.get("latest_exists"):
+        missing.append(f"{facts.get('dist_dir')}/latest.json 指针文件缺失")
+        return missing
+    if not facts.get("version"):
+        missing.append("latest.json 缺 version 字段或不是合法 JSON")
+    if not facts.get("sha256"):
+        missing.append("latest.json 缺 sha256 字段")
+    if facts.get("sha256") and not re.fullmatch(r"[0-9a-f]{64}",
+                                                facts["sha256"]):
+        missing.append(f"latest.json sha256 格式非法: {facts['sha256'][:24]!r}")
+    if facts.get("version") and facts.get("sha256"):
+        if not facts.get("artifact_present"):
+            missing.append("latest.json 指向的产物文件不在分发目录"
+                           "（或不可读，无法复算 sha256）")
+        elif facts.get("artifact_sha256") and \
+                facts["artifact_sha256"] != facts["sha256"]:
+            missing.append(
+                f"latest.json sha256={facts['sha256'][:16]}… 与产物实际 "
+                f"sha256={facts['artifact_sha256'][:16]}… 不一致（指针陈旧）")
+    return missing
+
+
+# ---------- REL-endpoint-wiring：新增 API/功能必须有端点注册或接线 ----------
+_API_PATTERN = re.compile(
+    r"@(app|router|bp|blueprint)\.(get|post|put|delete|patch|route|websocket)"
+    r"|\.(get|post|put|delete|patch)\(['\"]/"
+    r"|add_(url_rule|route|endpoint)\(|register_(route|handler|blueprint)\("
+    r"|path\(['\"]|re_path\(['\"]|handle_(get|post|put|delete)\("
+    r"|def (handle_|on_)_(message|request|event)"
+    r"|HTTPServer|BaseHTTPRequestHandler|aiohttp\.web|fastapi|flask",
+    re.I)
+# 路由表/注册函数侧的信号：新增 API 命中且这些行也有新增 → 接线成立
+# （.route( 单独出现不算——装饰器定义自身就含 .route(，不能"自接线"）
+_WIRING_PATTERN = re.compile(
+    r"include_router|add_(url_rule|route|endpoint)|register_|mount\(|"
+    r"router\.|urlpatterns|ROUTES|route_table|wire_|"
+    r"listen\(|serve\(|9102|endpoint", re.I)
+
+
+def endpoint_wiring_gate_check(diff_text: str) -> dict:
+    """REL-endpoint-wiring 门禁：交付 diff 中新增 API/功能必须有接线代码。
+
+    输入 unified diff；返回 {"ok", "apis", "wiring_hits", "missing"}。
+    无新增 API 信号 → 自动放行（ok=True, apis=[]）；有 API 无注册/接线
+    行（路由表/注册函数 diff 为空）→ ok=False 并列缺失项。
+    """
+    added = [l[1:] for l in (diff_text or "").splitlines()
+             if l.startswith("+") and not l.startswith("+++")]
+    apis = sorted({l.strip()[:160] for l in added if _API_PATTERN.search(l)})
+    if not apis:
+        return {"ok": True, "apis": [], "wiring_hits": [],
+                "missing": [], "note": "diff 中无新增 API 信号，自动放行"}
+    api_set = set(apis)
+    wiring = sorted({l.strip()[:160] for l in added
+                     if _WIRING_PATTERN.search(l) and l.strip()
+                     and l.strip()[:160] not in api_set})
+    if wiring:
+        return {"ok": True, "apis": apis, "wiring_hits": wiring[:10],
+                "missing": []}
+    return {"ok": False, "apis": apis, "wiring_hits": [],
+            "missing": [
+                "diff 新增 API/功能 %d 处，但无端点注册或接线代码"
+                "（路由表/注册函数 diff 为空）——wire-canonical-01 教训："
+                "代码合了≠端点通了" % len(apis)]}
+
+
+def default_ssh(host: str, cmd: str) -> tuple[int, str]:
+    """真 ssh 执行器（BatchMode）：core 入口闸与 adopt 复验共用。"""
+    import subprocess
+    p = subprocess.run(["ssh", "-o", "BatchMode=yes", host, cmd],
+                       capture_output=True, text=True, timeout=120)
+    return p.returncode, (p.stdout + p.stderr)[-4000:]
+
+
+def load_bridge_table(repo_root: Path) -> dict[str, dict]:
+    """runner 桥表（data/runner.json bridges；缺文件返回空表）。"""
+    f = repo_root / "data" / "runner.json"
+    try:
+        cfg = json.loads(f.read_text())
+        return cfg.get("bridges") or {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+# ---------- 报告 ----------
+@dataclass
+class PreflightReport:
+    ok: bool
+    contract: dict                       # L0 修后合同
+    l0_notes: list[str] = field(default_factory=list)
+    issues: list[dict] = field(default_factory=list)   # fatal/L1
+    checks: dict = field(default_factory=dict)
+
+    def summary(self) -> str:
+        lines = [f"preflight {'PASS' if self.ok else 'REJECT'}"
+                 f"（checks={json.dumps(self.checks, ensure_ascii=False)}）"]
+        for n in self.l0_notes:
+            lines.append("  " + n)
+        for i in self.issues:
+            lines.append(f"  [{i['severity']}] {i['field']}: {i['message']}")
+            for s in i.get("suggestions", []):
+                cand = ", ".join(s.get("candidates", [])) or "（无相似候选，需人工确认）"
+                lines.append(f"      {s['bad']} → 候选: {cand}")
+        return "\n".join(lines)
+
+
+def run_preflight(contract: dict, *, ssh=None, bridges=None,
+                  repo_root: str = "", task_id: str = "") -> PreflightReport:
+    """入账前五项硬校验。bridges=None 时读 runner.json 桥表；
+    ②⑤之外任一失败 → ok=False（拒单，不入账不建任务）。
+
+    REL 合同（标题/objective 含 REL/发版/release）额外预检：
+    - REL-release-assets：分发目录产物资产 + latest.json 指针双件套；
+    - REL-endpoint-wiring：交付 diff 新增 API 必须有端点注册/接线。"""
+    fixed, l0 = normalize_contract_l0(contract, repo_root or contract.get("repo", ""))
+    issues: list[dict] = []
+    checks: dict = {}
+    host = fixed.get("host", "mac")
+    backend = fixed.get("backend", "claude")
+    repo = fixed.get("repo", "")
+
+    # ⑦ REL-release-gates：发布类合同固化检查项（派单组装处自动附加 gate，
+    #    preflight 在入账前把两件套验一遍；缺席即打回，带缺失项清单——
+    #    rel-1.1.16 发布通道空转 + wire-canonical-01 端点没通的教训）
+    rel_gates = release_gates_for(fixed, task_id)
+    rel_assets_cfg = fixed.get("release_assets") or {}
+    if "REL-release-assets" in rel_gates or rel_assets_cfg:
+        l0_extra = []
+        fixed, l0_extra = normalize_release_assets_l0(fixed)
+        l0.extend(l0_extra)
+        dist = (fixed.get("release_assets") or {}).get("dist_dir", "").strip("/") or "."
+        findings = {"rel_contract": "REL-release-assets" in rel_gates,
+                    "declared": {"dist_dir": dist}}
+        if ssh is None or not checks.get("repo_exists", bool(repo)):
+            # 无 ssh 探测器或 repo 探测未过（repo 缺失已归 ENVIRONMENT 域）：
+            # 双件套无法验，标 undetermined（放行，不重复拒单）
+            findings["status"] = "undetermined"
+            checks["rel_release_assets"] = findings
+        else:
+            facts = probe_release_assets(ssh, host, repo, dist)
+            missing = verify_release_assets(facts)
+            findings.update({
+                "dist_dir": facts["dist_dir"], "version": facts["version"],
+                "sha256": facts["sha256"],
+                "artifact_present": facts["artifact_present"],
+                "dir_listing": facts["dir_listing"][:10],
+                "missing": missing,
+                "status": "pass" if not missing else "failed",
+            })
+            checks["rel_release_assets"] = findings
+            if missing:
+                issues.append({
+                    "severity": "fatal", "field": "release_assets",
+                    "message": "发布类合同产物双件套预检未过（"
+                               f"{len(missing)} 项缺失）："
+                               + "；".join(missing),
+                    "suggestions": [{"bad": m, "candidates": []} for m in missing]})
+    if "REL-endpoint-wiring" in rel_gates:
+        # diff 取 branch_base→HEAD（本地可读时）；取不到只标 undetermined——
+        # 硬闸在 gates.py 的 REL-endpoint-wiring 门禁（reviewing 阶段）
+        findings = {"rel_contract": True, "status": "undetermined"}
+        try:
+            import subprocess as _sp
+            base = fixed.get("branch_base", "main")
+            p = _sp.run(["git", "-C", repo, "diff", f"{base}...HEAD"],
+                        capture_output=True, text=True, timeout=60)
+            if p.returncode == 0:
+                res = endpoint_wiring_gate_check(p.stdout)
+                findings.update({"status": "pass" if res["ok"] else "failed",
+                                 "apis": res["apis"][:10],
+                                 "wiring_hits": res["wiring_hits"],
+                                 "missing": res["missing"]})
+        except (OSError, ValueError, RuntimeError):
+            pass
+        checks["rel_endpoint_wiring"] = findings
+        if findings["status"] == "failed":
+            issues.append({
+                "severity": "fatal", "field": "endpoint_wiring",
+                "message": "REL 合同端点接线预检未过："
+                           + "；".join(findings["missing"]),
+                "suggestions": [{"bad": m, "candidates": []}
+                                for m in findings["missing"]]})
+
+    # ① repo 在 host 上存在（host-repo 跨机错配在此拦下）
+    checks["repo_exists"] = bool(repo) and probe_repo_exists(ssh, host, repo)
+    if not checks["repo_exists"]:
+        issues.append({"severity": "fatal", "field": "repo",
+                       "message": f"repo {repo!r} 在 host {host} 上不存在"
+                                  "（疑似 host-repo 跨机错配）",
+                       "suggestions": [{"bad": f"{host}:{repo}", "candidates": []}]})
+
+    # ② host:backend 桥在 runner 桥表（不 ssh，纯本地表查）
+    table = bridges if bridges is not None else load_bridge_table(
+        Path(__file__).resolve().parent.parent)
+    route = f"{host}:{backend}"
+    checks["bridge_registered"] = host in table or route in table
+    if not checks["bridge_registered"]:
+        issues.append({"severity": "fatal", "field": "bridge",
+                       "message": f"桥 {route} 不在 runner 桥表 {sorted(table)}",
+                       "suggestions": [{"bad": route, "candidates": sorted(table)}]})
+
+    # ③ allowed_paths 前缀在 repo 内存在（缺失给 L1 建议：疑似前缀深度错列）
+    allowed = [p for p in (fixed.get("allowed_paths") or []) if p]
+    if allowed and checks["repo_exists"]:
+        ex = probe_paths(ssh, host, repo, [a[2:] if a.startswith("./") else a
+                                           for a in allowed])
+        checks["allowed_paths"] = ex
+        for a, okp in ex.items():
+            if okp:
+                continue
+            rel = a[2:] if a.startswith("./") else a
+            cands = probe_find_by_name(ssh, host, repo, rel)
+            issues.append({"severity": "L1", "field": "allowed_paths",
+                           "message": f"allowed 前缀 {a!r} 在 repo 内不存在"
+                                      "（疑似前缀深度错列）",
+                           "suggestions": [{"bad": a, "candidates": cands}]})
+    elif allowed:
+        checks["allowed_paths"] = {a: None for a in allowed}
+
+    # ④ g0 命令静态提取的候选文件路径存在
+    g0 = fixed.get("g0_command")
+    g0_paths = extract_g0_path_candidates(g0) if g0 else []
+    checks["g0_required_paths"] = {}
+    if g0_paths and checks["repo_exists"]:
+        ex = probe_paths(ssh, host, repo, g0_paths)
+        checks["g0_required_paths"] = ex
+        for p, okp in ex.items():
+            if okp:
+                continue
+            cands = probe_find_by_name(ssh, host, repo, p)
+            issues.append({"severity": "L1", "field": "g0_command",
+                           "message": f"g0 引用的文件 {p!r} 不存在",
+                           "suggestions": [{"bad": p, "candidates": cands}]})
+
+    # ⑤ 合同 hash 与内容一致（task 关联校验；入账前由 caller 传入既有 hash）
+
+    # ⑥ FIX-19b 工具链模式级 smoke（ENVIRONMENT 域拒单；无 ssh 探测器时跳过）
+    if ssh is not None and backend in BACKENDS:
+        ok_smoke, detail = probe_backend_smoke(ssh, host, backend)
+        checks["toolchain_smoke"] = {"backend": backend, "ok": ok_smoke,
+                                     "detail": detail}
+        if not ok_smoke:
+            issues.append({
+                "severity": "fatal", "field": "toolchain_smoke",
+                "message": f"host {host} 的 {backend} 工具链 smoke 未过：{detail}"
+                           f"（exec 能跑≠app-server 能跑，146 事故教训）",
+                "suggestions": [{"bad": f"{host}:{backend}", "candidates": []}]})
+
+    for i in issues:
+        i.setdefault("domain", issue_domain(i["field"]))
+    fatal = any(i["severity"] == "fatal" for i in issues)
+    l1 = [i for i in issues if i["severity"] == "L1"]
+    return PreflightReport(ok=not fatal and not l1, contract=fixed,
+                           l0_notes=l0, issues=issues, checks=checks)
+
+
+# ---------- 结构化合同落库（Draft / sealed / Revision） ----------
+def register_contract(conn, task_id: str | None, contract: dict, *,
+                      revision: int = 1, sealed: bool = False,
+                      validation_status: str = "draft") -> str:
+    """自由文本合同 → dispatch_contracts Draft/valid 行（adapter）。"""
+    cid = uuid.uuid4().hex
+    now = _now()
+    repo = contract.get("repo", "")
+    repo_id = (PurePosixPath(repo).name or repo)[:64] + "@" + \
+        hashlib.sha256(repo.encode()).hexdigest()[:8]
+    conn.execute(
+        "INSERT INTO dispatch_contracts (contract_id, task_id, repo_id,"
+        " repo_root, host_id, bridge_id, requested_backend, allowed_paths,"
+        " g0_required_paths, validation_status, sealed, revision,"
+        " contract_hash, contract_json, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (cid, task_id, repo_id, repo, contract.get("host", ""),
+         f"{contract.get('host', '')}:{contract.get('backend', '')}",
+         contract.get("backend", ""),
+         json.dumps(contract.get("allowed_paths") or [], ensure_ascii=False),
+         json.dumps(extract_g0_path_candidates(contract.get("g0_command", "")),
+                    ensure_ascii=False),
+         validation_status, 1 if sealed else 0, revision,
+         contract_hash(json.dumps(contract, ensure_ascii=False, sort_keys=True)),
+         json.dumps(contract, ensure_ascii=False), now, now))
+    return cid
+
+
+def latest_revision(conn, task_id: str) -> int:
+    r = conn.execute(
+        "SELECT COALESCE(MAX(revision),0) m FROM dispatch_contracts"
+        " WHERE task_id=?", (task_id,)).fetchone()
+    return int(r["m"])
+
+
+def apply_suggestions(contract: dict, suggestions: list[dict],
+                      field_name: str) -> tuple[dict, list[str]]:
+    """把 L1 建议应用到合同字段（采纳）。唯一候选才自动替换；多候选取第一个
+    但记录 ambiguous。返回 (新合同, 应用的替换清单)。"""
+    fixed = json.loads(json.dumps(contract, ensure_ascii=False))
+    applied = []
+    if field_name == "allowed_paths":
+        paths = [p for p in (fixed.get("allowed_paths") or []) if p]
+        for s in suggestions:
+            cands = [c for c in s.get("candidates", []) if c]
+            if cands and s["bad"] in paths:
+                paths[paths.index(s["bad"])] = cands[0]
+                applied.append(f"{s['bad']} → {cands[0]}")
+        fixed["allowed_paths"] = paths
+    elif field_name == "g0_command":
+        g0 = fixed.get("g0_command", "")
+        for s in suggestions:
+            cands = [c for c in s.get("candidates", []) if c]
+            if cands and s["bad"] in g0:
+                g0 = g0.replace(s["bad"], cands[0])
+                applied.append(f"{s['bad']} → {cands[0]}")
+        fixed["g0_command"] = g0
+    return fixed, applied
+
+
+def _apply_contract_revision(conn, task_id: str, new_contract: dict, applied: list[str],
+                             field_name: str, *, artifact_id: str | None = None,
+                             auto: bool = False,
+                             preflight_ssh=None) -> dict:
+    """应用合同修正的共同路径：重过 preflight → 新 Revision → 重派 → 留痕事件。
+    explicit 采纳记 task.contract_revision；自动采纳记 contract_auto_adopted
+    （FIX-19b KPI 据此统计 auto_adoption_count）。"""
+    text = json.dumps(new_contract, ensure_ascii=False)
+    report = run_preflight(new_contract, ssh=preflight_ssh, task_id=task_id)
+    now = _now()
+    if not report.ok:
+        return {"ok": False, "reason": "preflight_rejected",
+                "task_id": task_id, "issues": report.issues}
+    rev = latest_revision(conn, task_id) + 1
+    conn.execute(
+        "UPDATE tasks SET contract=?, contract_hash=?, version=version+1,"
+        " updated_at=? WHERE task_id=?", (text, contract_hash(text), now, task_id))
+    register_contract(conn, task_id, new_contract, revision=rev,
+                      sealed=True, validation_status="valid")
+    if artifact_id:
+        meta = json.loads(conn.execute(
+            "SELECT meta_json FROM artifacts WHERE artifact_id=?",
+            (artifact_id,)).fetchone()["meta_json"] or "{}")
+        conn.execute(
+            "UPDATE artifacts SET meta_json=? WHERE artifact_id=?",
+            (json.dumps({**meta, "adopted": 1, "applied": applied,
+                         "revision": rev, "auto": auto}, ensure_ascii=False),
+             artifact_id))
+    # 重派：changes_requested/blocked/failed → pending（新 attempt 重跑门禁）
+    cur = conn.execute("SELECT status, version FROM tasks WHERE task_id=?",
+                       (task_id,)).fetchone()
+    if cur["status"] in ("changes_requested", "blocked", "failed"):
+        c = conn.execute(
+            "UPDATE tasks SET status='pending', version=version+1, updated_at=?"
+            " WHERE task_id=? AND status=? AND version=?",
+            (now, task_id, cur["status"], cur["version"]))
+        if c.rowcount == 1:
+            # R2.5：版本走统一 writer（heads upsert RETURNING），
+            # 不再借 tasks.version（CAS 列与事件版本彻底分离）
+            from ledger import event_writer as _event_writer
+            _event_writer.insert_event(
+                conn, "task", task_id, "task.redispatched", actor_type="system",
+                occurred_at=now, recorded_at=now,
+                payload={"reason": "contract_auto_adopted" if auto
+                         else "contract_adopted", "revision": rev})
+    event_type = "contract_auto_adopted" if auto else "task.contract_revision"
+    # 负版本段旁路（R2.5 登记例外，理由见 docs/allocator-exceptions.md）：
+    # 合同采纳修正是带外审计留痕，不参与 task 状态机重放——同样采纳重放
+    # 两次语义不同（revision 已推进），混入正版本段会污染状态序列。
+    from ledger import event_writer as _event_writer
+    _event_writer.insert_negative_version_event(
+        conn, "task", task_id, event_type, actor_type="system",
+        occurred_at=now, recorded_at=now,
+        payload={"revision": rev, "artifact_id": artifact_id,
+                 "applied": applied, "field": field_name})
+    conn.commit()
+    return {"ok": True, "task_id": task_id, "revision": rev,
+            "applied": applied, "auto": auto}
+
+
+def adopt_artifact(conn, artifact_id: str, *, preflight_ssh=None) -> dict:
+    """一键采纳修正：新 Revision 合同 + 更新 tasks.contract/hash + 重派。
+    返回 {ok, task_id, revision, applied, issues}；校验不过不采纳。"""
+    art = conn.execute("SELECT * FROM artifacts WHERE artifact_id=?",
+                       (artifact_id,)).fetchone()
+    if art is None:
+        raise LookupError(f"artifact 不存在: {artifact_id}")
+    meta = json.loads(art["meta_json"] or "{}")
+    if meta.get("adopted"):
+        return {"ok": False, "reason": "already_adopted",
+                "task_id": art["task_id"]}
+    task_id = art["task_id"]
+    task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+    if task is None:
+        raise LookupError(f"task 不存在: {task_id}")
+    contract = json.loads(task["contract"])
+    field_name = meta.get("field", "allowed_paths")
+    new_contract, applied = apply_suggestions(contract, meta.get("suggestions", []),
+                                              field_name)
+    if not applied:
+        return {"ok": False, "reason": "no_applicable_suggestion",
+                "task_id": task_id}
+    result = _apply_contract_revision(conn, task_id, new_contract, applied,
+                                      field_name, artifact_id=artifact_id,
+                                      preflight_ssh=preflight_ssh)
+    # 显式采纳 → 指纹计数（满 3 次第 4 次起自动采纳）
+    if result.get("ok"):
+        from ledger.observability import write_event
+        for s in meta.get("suggestions", []):
+            for c in s.get("candidates", [])[:1]:
+                fp = suggestion_fingerprint(
+                    contract.get("repo", ""), field_name, s["bad"], c,
+                    contract_profile_version())
+                trusted = record_suggestion_adopted(conn, fp, repo=contract.get("repo", ""),
+                                                    field=field_name,
+                                                    from_value=s["bad"], to_value=c)
+                write_event(conn, event_type="contract.suggestion_adopted",
+                            aggregate_type="contract", aggregate_id=task_id,
+                            actor_type="human",
+                            payload={"fingerprint": fp, "trusted_now": trusted,
+                                     "field": field_name, "from": s["bad"],
+                                     "to": c})
+    return result
+
+
+def auto_adopt_from_artifact(conn, artifact_id: str, *,
+                             profile_version: str | None = None,
+                             preflight_ssh=None) -> dict:
+    """FIX-19b 指纹信任分级：同一指纹显式采纳满 3 次 → 第 4 次起自动采纳。
+
+    采纳前复验信任状态与失效条件（合同声明固定 host / 指纹已作废则不自动），
+    走 _apply_contract_revision 同一 preflight 重验路径并留痕
+    contract_auto_adopted 事件（每日 digest 从事件流聚合通知）。
+    """
+    art = conn.execute("SELECT * FROM artifacts WHERE artifact_id=?",
+                       (artifact_id,)).fetchone()
+    if art is None:
+        raise LookupError(f"artifact 不存在: {artifact_id}")
+    meta = json.loads(art["meta_json"] or "{}")
+    if meta.get("adopted"):
+        return {"ok": False, "reason": "already_adopted",
+                "task_id": art["task_id"]}
+    task_id = art["task_id"]
+    task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+    if task is None:
+        raise LookupError(f"task 不存在: {task_id}")
+    contract = json.loads(task["contract"])
+    if contract.get("pinned_host") or contract.get("fixed_host"):
+        return {"ok": False, "reason": "pinned_host",
+                "task_id": task_id}
+    field_name = meta.get("field", "allowed_paths")
+    pv = profile_version or contract_profile_version()
+    trusted_applied = []          # [(fp, bad, to)] 仅保留已信任指纹的建议
+    for s in meta.get("suggestions", []):
+        cands = [c for c in s.get("candidates", []) if c]
+        if not cands:
+            continue
+        fp = suggestion_fingerprint(contract.get("repo", ""), field_name,
+                                    s["bad"], cands[0], pv)
+        if fingerprint_trusted(conn, fp):
+            trusted_applied.append((fp, s["bad"], cands[0]))
+    if not trusted_applied:
+        return {"ok": False, "reason": "fingerprint_not_trusted",
+                "task_id": task_id}
+    new_contract, applied = apply_suggestions(
+        contract, [{"bad": b, "candidates": [t]} for _, b, t in trusted_applied],
+        field_name)
+    if not applied:
+        return {"ok": False, "reason": "no_applicable_suggestion",
+                "task_id": task_id}
+    result = _apply_contract_revision(conn, task_id, new_contract, applied,
+                                      field_name, artifact_id=artifact_id,
+                                      auto=True, preflight_ssh=preflight_ssh)
+    if result.get("ok"):
+        for fp, b, t in trusted_applied:
+            bump_auto_adopt_count(conn, fp)
+    return result
+
+
+# ---------- FIX-19b：建议指纹信任分级 ----------
+AUTO_ADOPT_THRESHOLD = 3       # Owner 显式采纳满 3 次 → 第 4 次起自动采纳
+DEFAULT_PROFILE_VERSION = "v1"
+
+DDL_SUGGESTION_TRUST = """
+CREATE TABLE IF NOT EXISTS suggestion_trust (
+  fingerprint      TEXT PRIMARY KEY,
+  repo             TEXT NOT NULL DEFAULT '',
+  field            TEXT NOT NULL DEFAULT '',
+  from_value       TEXT NOT NULL DEFAULT '',
+  to_value         TEXT NOT NULL DEFAULT '',
+  profile_version  TEXT NOT NULL DEFAULT '',
+  adopt_count      INTEGER NOT NULL DEFAULT 0,
+  auto_adopt_count INTEGER NOT NULL DEFAULT 0,
+  status           TEXT NOT NULL DEFAULT 'active',
+  invalid_reason   TEXT,
+  invalidated_at   TEXT,
+  updated_at       TEXT NOT NULL
+)"""
+
+
+def migrate_up(conn) -> None:
+    conn.execute(DDL_SUGGESTION_TRUST)
+
+
+def contract_profile_version() -> str:
+    """合同 profile 版本（指纹五元组之一；版本变更 → 旧指纹全量作废）。"""
+    import os
+    return os.environ.get("LEDGER_CONTRACT_PROFILE_VERSION",
+                          DEFAULT_PROFILE_VERSION)
+
+
+def suggestion_fingerprint(repo: str, field: str, from_value: str,
+                           to_value: str, profile_version: str) -> str:
+    """建议指纹五元组：repo + type(field) + from + to + profile_version。"""
+    raw = "\x1f".join((repo, field, from_value, to_value, profile_version))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _trust_row(conn, fingerprint: str) -> dict | None:
+    r = conn.execute("SELECT * FROM suggestion_trust WHERE fingerprint=?",
+                     (fingerprint,)).fetchone()
+    return dict(r) if r else None
+
+
+def fingerprint_trusted(conn, fingerprint: str) -> bool:
+    """指纹是否已达信任阈值（显式采纳 ≥3 且未作废）。"""
+    row = _trust_row(conn, fingerprint)
+    return bool(row and row["status"] == "active"
+                and row["adopt_count"] >= AUTO_ADOPT_THRESHOLD)
+
+
+def record_suggestion_adopted(conn, fingerprint: str, *, repo: str = "",
+                              field: str = "", from_value: str = "",
+                              to_value: str = "",
+                              profile_version: str | None = None) -> bool:
+    """记录一次显式采纳；返回采纳后是否达到信任阈值。"""
+    now = _now()
+    conn.execute(
+        "INSERT INTO suggestion_trust (fingerprint, repo, field, from_value,"
+        " to_value, profile_version, adopt_count, updated_at)"
+        " VALUES (?,?,?,?,?,?,1,?)"
+        " ON CONFLICT(fingerprint) DO UPDATE SET adopt_count=adopt_count+1,"
+        " status='active', invalid_reason=NULL, invalidated_at=NULL,"
+        " updated_at=excluded.updated_at",
+        (fingerprint, repo, field, from_value, to_value,
+         profile_version or contract_profile_version(), now))
+    return fingerprint_trusted(conn, fingerprint)
+
+
+def bump_auto_adopt_count(conn, fingerprint: str) -> None:
+    conn.execute(
+        "UPDATE suggestion_trust SET auto_adopt_count=auto_adopt_count+1,"
+        " updated_at=? WHERE fingerprint=?", (_now(), fingerprint))
+
+
+def invalidate_fingerprints(conn, reason: str, *, repo: str | None = None,
+                            field: str | None = None,
+                            profile_version: str | None = None) -> int:
+    """指纹失效：profile 版本变 / canonical remote 变 / 目标 host 权限变 /
+    合同声明固定 host——任一满足即按维度作废重新累计。返回作废条数。"""
+    where, args = ["status='active'"], []
+    if repo:
+        where.append("repo=?")
+        args.append(repo)
+    if field:
+        where.append("field=?")
+        args.append(field)
+    if profile_version:
+        where.append("profile_version=?")
+        args.append(profile_version)
+    c = conn.execute(
+        f"UPDATE suggestion_trust SET status='invalidated', invalid_reason=?,"
+        f" invalidated_at=?, updated_at=? WHERE {' AND '.join(where)}",
+        (reason, _now(), _now(), *args))
+    return c.rowcount
+
+
+def domain_breakdown(conn, task_id: str | None = None,
+                     attempt_id: str | None = None) -> dict[str, int]:
+    """五 Failure Domain 归责统计（按域分列）：扫 validations 证据的
+    failure_domain 标注，返回 {domain: count}（只计非空标注）。"""
+    q = ("SELECT evidence_json FROM validations WHERE status IN"
+         " ('failed','error')")
+    args: list = []
+    if task_id:
+        q += " AND attempt_id IN (SELECT attempt_id FROM attempts WHERE task_id=?)"
+        args.append(task_id)
+    if attempt_id:
+        q += " AND attempt_id=?"
+        args.append(attempt_id)
+    out: dict[str, int] = {}
+    for r in conn.execute(q, args):
+        ev = json.loads(r["evidence_json"] or "{}")
+        d = ev.get("failure_domain")
+        if d:
+            out[d] = out.get(d, 0) + 1
+    return out
+
+
+def inbox_contract_suggestions(conn) -> list[dict]:
+    """L1 修正建议 → inbox 卡（kind=contract_suggestion，未采纳的）。"""
+    items = []
+    for r in conn.execute(
+            "SELECT a.artifact_id, a.task_id, a.meta_json, a.created_at,"
+            " t.title AS task_title FROM artifacts a"
+            " LEFT JOIN tasks t ON t.task_id=a.task_id"
+            " WHERE a.kind='contract_fix_suggestion'"
+            " ORDER BY a.created_at DESC"):
+        meta = json.loads(r["meta_json"] or "{}")
+        if meta.get("adopted"):
+            continue
+        items.append({
+            "kind": "contract_suggestion",
+            "severity": "medium",
+            "artifact_id": r["artifact_id"],
+            "task_id": r["task_id"],
+            "task_title": r["task_title"],
+            "field": meta.get("field", ""),
+            "reason": meta.get("reason", ""),
+            "suggestions": meta.get("suggestions", []),
+            "created_at": r["created_at"],
+        })
+    return items

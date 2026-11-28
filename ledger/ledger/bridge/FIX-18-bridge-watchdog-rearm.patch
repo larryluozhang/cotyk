@@ -1,0 +1,81 @@
+--- a/bridge/bridge/codex_backend.py
++++ b/bridge/bridge/codex_backend.py
+@@ -392,8 +392,57 @@
+ 
+ rpc.on_notification = _on_notification
+ rpc.on_server_request = _on_server_request
++
++
++# FIX-18 缺口1：桥进程重启后内存 watchdog 任务蒸发，静默丢的 turn 永不再发
++# （2026-11-18 FIX-14/15 空转 6h 根因）。启动时从 ledger 拉未完结 turn
++# （session_turns state != COMPLETED，权威记录），对本地派单会话重发 prompt
++# → _start_turn 自然补挂 FIX-10 看门狗。幂等兜底：ledger 侧按 updated_at
++# 陈旧度过滤；本侧跳过 busy 会话；只动带派单标记（owner_agent_id/dispatch_id）
++# 的 session_meta 会话，普通人工对话绝不触碰。
++LEDGER_API_URL = __import__("os").environ.get(
++    "LEDGER_API_URL", "http://127.0.0.1:8100/api/v1")
+ 
+ 
++async def rearm_watchdogs() -> int:
++    import urllib.request
++    try:
++        with urllib.request.urlopen(LEDGER_API_URL + "/session-turns/pending",
++                                    timeout=15) as r:
++            data = json.loads(r.read())
++    except Exception as e:
++        log.warning("watchdog rearm: ledger 不可达，跳过重挂: %s", e)
++        return 0
++    n = 0
++    for it in data.get("items", []):
++        sid = it.get("session_id") or ""
++        prompt = (it.get("prompt") or "").strip()
++        if not sid or not prompt:
++            continue
++        try:
++            meta = session_meta.get(sid)
++        except Exception:
++            continue
++        if not meta.get("owner_agent_id") and not meta.get("dispatch_id"):
++            continue
++        s = registry.sessions.get(sid)
++        if s is not None and s.busy:
++            log.info("watchdog rearm: %s 忙，跳过（等下一轮）", sid)
++            continue
++        try:
++            await registry.get(sid).send(
++                [{"type": "text", "text": prompt}], model="", plan_mode=False,
++                permission_mode=it.get("permission_mode", "auto"))
++            log.warning("watchdog rearm: %s 重发未完结 turn（%s，task=%s）",
++                        sid, it.get("turn_state"), it.get("task_id", "")[:8])
++            n += 1
++        except Exception:
++            log.exception("watchdog rearm: %s 重发失败", sid)
++    if n:
++        log.warning("watchdog rearm: 共补挂 %d 个会话的看门狗", n)
++    return n
++
++
+ # ---------- 桥接接口函数 ----------
+ async def ensure_rpc() -> None:
+     await rpc.start()
+--- a/bridge/bridge/main.py
++++ b/bridge/bridge/main.py
+@@ -62,6 +62,18 @@
+             logging.getLogger("uvicorn").warning(
+                 "worktree recover: %s", "; ".join(report))
+     asyncio.create_task(asyncio.to_thread(_recover))
++    # FIX-18 缺口1：桥重启后内存 watchdog 蒸发——延迟 15s 等 ledger 就绪后
++    # 拉未完结 turn 重发补挂（只动派单会话；无 LEDGER_API_URL 配置则用默认）
++    import asyncio as _asyncio
++    from . import codex_backend as _codex_backend
++    async def _rearm_watchdogs():
++        await _asyncio.sleep(15)
++        try:
++            await _codex_backend.rearm_watchdogs()
++        except Exception:
++            import logging
++            logging.getLogger("uvicorn").exception("watchdog rearm failed")
++    _asyncio.create_task(_rearm_watchdogs())
+ 
+ 
+ @app.on_event("shutdown")

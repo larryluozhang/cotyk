@@ -1,0 +1,372 @@
+"""E2.3 Monitor：租约续期 + worktree 快照差分（弱进展代理）+ 硬截止/静默超时落点。
+
+设计落点（SPEC/四轮评审）：
+- 租约≠进展：仅当 bridge 会话 busy 且可达才续租（bridge 故障自然过期→suspected）；
+- 真进展埋点延后期，用 worktree 快照差分当弱进展代理 + max_silent_duration 保守上限；
+- 超时落点：suspected → lost，task blocked(attempt_timeout/attempt_silent)，
+  快照留证写 artifacts，通知人工接管；不动 worktree、不自动重派（E2.5 接 cancel）；
+- 进程健康 v1 无 bridge API，如实采用会话健康代理（本地 acpx 派单后再补真进程检查）。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+import uuid
+from datetime import datetime, timezone
+
+from .delivery_protocol import inject_delivery_protocol
+
+DEFAULT_DEADLINE_MIN = 120     # 默认硬截止（合同可覆盖 deadline_minutes）
+DEFAULT_SILENT_MIN = 30        # 无快照变化的上限（合同可覆盖 max_silent_minutes）
+LEASE_TTL = 120                # 租约 TTL（秒）
+RECOVERY_WINDOW_S = 600        # 唤醒后观察窗口（10 分钟有进展则续命）
+RECOVERY_MAX_ATTEMPTS = 2      # 连续唤醒无果次数上限，超过才走原判死
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat()
+
+
+class Monitor:
+    def __init__(self, ledger, bridges, notify=None, session_allocator=None,
+                 ssh=None):
+        self.L = ledger
+        self.bridges = bridges
+        self._ssh = ssh   # 可注入（测试）；默认经 subprocess ssh
+        self.dispatcher = None   # Dispatcher 创建后回填，抢救路径复用收卷
+        self.notify = notify or (lambda t: print(t))
+        if session_allocator is None:
+            from .session_allocator import SessionAllocator
+            session_allocator = SessionAllocator(ledger, bridges)
+        self.session_allocator = session_allocator
+        self._snap_key: dict[str, str] = {}       # attempt → 上次快照指纹
+        self._snap_at: dict[str, float] = {}      # attempt → 上次快照变化时间
+        self._flagged: set[str] = set()           # 已通知/已落点的 attempt（防重复）
+        # FIX-SILENT-DISCIPLINE（2026-11-24）：silent 判死前先做恢复诊断。
+        # P2 收敛：steering 唤醒与意图续接统一走 RecoveryController 单一出口
+        # （互斥/幂等/预算/wait_kind 策略全在 Controller）；本类保留窗口观察
+        # 状态与 API 兼容壳，执行一律转调 Controller。
+        from .recovery_controller import RecoveryController
+        self.recovery_controller = RecoveryController(
+            ledger, bridges, session_allocator=session_allocator,
+            notify=self.notify, has_commits=self._branch_has_commits,
+            ssh=ssh)
+        self._recovery_inflight: set[str] = set()   # 恢复诊断在途的 attempt
+        self._recovery_count: dict[str, int] = {}   # attempt → 已唤醒次数
+        self._recovery_at: dict[str, float] = {}    # attempt → 上次唤醒时间
+        self._recovery_ids: dict[str, str] = {}     # attempt → 在途 recovery_id
+
+    def tick(self, now: float | None = None) -> None:
+        now = now or _now()
+        for r in self.L.conn.execute(
+                "SELECT attempt_id, session_key, host_id, deadline_at,"
+                " started_at FROM attempts WHERE status='running'"
+                " AND session_key != ''"):
+            aid, sid, host = r["attempt_id"], r["session_key"], r["host_id"]
+            bridge = self.bridges.get(host)
+            if bridge is None:
+                continue
+            # 1) 会话健康 + 弱进展代理
+            try:
+                busy = bridge.busy(sid)
+            except Exception:
+                busy = None       # bridge 不可达：不续租，租约自然过期
+            # P2 等待四分类：tick 按 wait_kind 采取不同策略（WAIT_MACHINE 宽限
+            # 不催 / WAIT_HUMAN 不催进 inbox 可见性 / WAIT_EXTERNAL 重试预算 /
+            # YIELDED 可安全接管）。分类失败不阻塞既有健康检查。
+            if busy:
+                self.L.touch_lease(aid, ttl_seconds=LEASE_TTL)
+                prev_snap = self._snap_at.get(aid, 0)
+                self._snapshot(aid, bridge, sid, now)
+                # P2 等待四分类：tick 按 wait_kind 采取不同策略（WAIT_MACHINE
+                # 宽限不催 / WAIT_HUMAN 不催进 inbox 可见性 / WAIT_EXTERNAL
+                # 重试预算 / YIELDED 可安全接管）。分类失败不阻塞既有健康检查。
+                try:
+                    att = self.L.get_attempt(aid)
+                    kind = self.recovery_controller.classify_wait_kind(
+                        att, busy=busy,
+                        snapshot_changed=self._snap_at.get(aid, 0) > prev_snap)
+                    if kind == "WAIT_HUMAN":
+                        self._record_recovery_event(
+                            aid, "attempt.wait_human_visible",
+                            {"attempt_id": aid, "wait_kind": kind})
+                except Exception:
+                    pass
+            elif busy is None and aid not in self._flagged:
+                # P2 结果接管重水合：bridge 不可达（会话疑似死亡）时先查交付
+                # 事实——分支有新提交则接管重建结果，绝不走判死丢失交付。
+                # 以真实 attempt 行探测（含 host_id/worktree 定位）。
+                try:
+                    att = self.L.get_attempt(aid)
+                    if self.recovery_controller.takeover_and_rehydrate(
+                            aid, complete_attempt=lambda a: (
+                                self.dispatcher._complete_attempt(a)
+                                if self.dispatcher else None))["taken_over"]:
+                        self._flagged.add(aid)
+                        continue
+                except Exception:
+                    pass
+            # 2) 硬截止
+            dl = r["deadline_at"]
+            if dl and dl < _iso(now):
+                self._escalate(aid, "attempt_timeout",
+                               f"超过硬截止 {dl}", now)
+                continue
+            # 3) 静默超时：busy 但快照长期无变化
+            if busy and aid in self._snap_at:
+                silent_for = now - self._snap_at[aid]
+                limit = self._silent_limit(aid)
+                if silent_for > limit and aid not in self._flagged:
+                    # FIX-SILENT-DISCIPLINE：先诊断唤醒，不直接判死
+                    if self._try_recovery(aid, bridge, sid, now, silent_for, limit):
+                        continue
+                    self._escalate(aid, "attempt_silent",
+                                   f"busy 但 {int(silent_for)}s 无快照变化"
+                                   f"（上限 {limit}s）", now)
+
+    # ---------- 弱进展代理：worktree 快照差分 ----------
+    def _snapshot(self, aid: str, bridge, sid: str, now: float) -> None:
+        try:
+            wt = bridge.get_worktree(sid)
+        except Exception:
+            return
+        key_src = json.dumps(
+            [wt.get("commits_ahead"), wt.get("dirty"),
+             sorted(wt.get("untracked") or []),
+             sorted(f["path"] for f in (wt.get("files") or []))],
+            ensure_ascii=False)
+        key = hashlib.sha256(key_src.encode()).hexdigest()[:16]
+        head = wt.get("base") or ""
+        if self._snap_key.get(aid) != key:
+            self._snap_key[aid] = key
+            self._snap_at[aid] = now
+            self._record_snapshot(aid, wt, head)
+
+    def _record_snapshot(self, aid: str, wt: dict, head: str) -> None:
+        """快照写 artifacts（诊断证据；恢复与人工接管都靠它）。"""
+        self.L.conn.execute(
+            "INSERT INTO artifacts (artifact_id, attempt_id, kind, uri,"
+            " meta_json, created_at) VALUES (?,?,?,?,?,?)",
+            (uuid.uuid4().hex, aid, "worktree_snapshot",
+             wt.get("path") or "",
+             json.dumps({"head": wt.get("base"), "branch": wt.get("branch"),
+                         "commits_ahead": wt.get("commits_ahead"),
+                         "dirty": wt.get("dirty"),
+                         "untracked": len(wt.get("untracked") or [])},
+                        ensure_ascii=False),
+             _iso(_now())))
+
+    # ---------- FIX-SILENT-DISCIPLINE：silent 判死前的恢复诊断 ----------
+    def _record_recovery_event(self, aid: str, event_type: str, payload: dict) -> None:
+        """记录恢复诊断事件（task 聚合事件，dedup=False 允许重复记录）。"""
+        try:
+            att = self.L.get_attempt(aid)
+            from .dag import record_event
+            record_event(self.L, att["task_id"], event_type, payload, dedup=False)
+        except Exception:
+            pass   # 事件记录失败不阻塞恢复流程
+
+    def _try_recovery(self, aid: str, bridge, sid: str, now: float,
+                      silent_for: float, limit: float) -> bool:
+        """silent 判死前的恢复诊断（API 兼容壳）：窗口观察语义保留在本类，
+        唤醒执行统一转调 RecoveryController（互斥/幂等/预算/wait_kind 策略）。
+
+        返回 True 表示已接管（调用方跳过本次判死），False 表示可走判死路径。
+        """
+        from .recovery_controller import TRIGGER_STEERING_WAKE
+        baseline_key = f"{aid}:recovery_baseline"
+        # 已有在途恢复：检查是否有进展，或窗口是否到期
+        if aid in self._recovery_inflight:
+            recovery_at = self._recovery_at.get(aid, 0)
+            # 窗口内：检测恢复后是否有新进展（快照时间戳晚于唤醒时间）
+            if now - recovery_at < RECOVERY_WINDOW_S:
+                snap_at = self._snap_at.get(aid, 0)
+                if snap_at > recovery_at:
+                    # 唤醒后有新进展：恢复成功，清除状态 + Controller 收尾
+                    rid = self._recovery_ids.pop(aid, None)
+                    if rid:
+                        self.recovery_controller.finish_recovery(
+                            rid, ok=True,
+                            evidence={"detail": "snapshot changed after wake-up"})
+                    self._recovery_inflight.discard(aid)
+                    self._recovery_count.pop(aid, None)
+                    self._recovery_at.pop(aid, None)
+                    self._snap_key.pop(baseline_key, None)
+                    self._record_recovery_event(aid, "attempt_silent_recovered", {
+                        "attempt_id": aid,
+                        "detail": "snapshot changed after wake-up",
+                    })
+                    self.notify(f"🟢 attempt {aid[:8]} 静默唤醒后恢复进展，续命成功")
+                    return True
+                return True   # 窗口内继续观察，不判死
+            # 超窗无进展：本次唤醒失败，清理在途标记 + Controller 收尾
+            rid = self._recovery_ids.pop(aid, None)
+            if rid:
+                self.recovery_controller.finish_recovery(
+                    rid, ok=False, evidence={"detail": "no progress in window"})
+            self._recovery_inflight.discard(aid)
+            self._snap_key.pop(baseline_key, None)
+            count = self._recovery_count.get(aid, 0)
+            if count >= RECOVERY_MAX_ATTEMPTS:
+                return False   # 连续唤醒无果，走判死
+            # 未达上限：继续尝试唤醒（fall through）
+        # 互斥：同一 attempt 同时只允许一个在途恢复动作
+        if aid in self._recovery_inflight:
+            return True
+        # 发起恢复：复用原 session 发唤醒 prompt（执行权在 Controller）
+        try:
+            att = self.L.get_attempt(aid)
+            session_id = att.get("session_key") or sid
+            # 验证 session 仍存活且空闲（可接收新 prompt）
+            info = bridge.session_info(session_id)
+            if not info or info.get("busy") is True:
+                return False   # session 忙或不可用，无法唤醒，走判死
+            # 记录基线快照，用于窗口内进展检测
+            self._snap_key[baseline_key] = self._snap_key.get(aid, "")
+            result = self.recovery_controller.recover(
+                aid, TRIGGER_STEERING_WAKE,
+                prompt=inject_delivery_protocol(
+                    "【调度器】检测到你上轮可能有未完成任务（长时间无进展）。"
+                    "请检查当前工作状态并继续：若任务未完成，请继续执行；"
+                    "若已完成，请输出交付报告。不要只输出分析或计划。",
+                    cli="scheduler-recovery"),
+                payload={"silent_for_s": int(silent_for),
+                         "limit_s": int(limit)})
+            if result["outcome"] in ("wait_blocked", "budget_exhausted",
+                                     "failed"):
+                # Controller 拒绝/发送失败：不阻塞判死路径（预算耗尽已自行升级）
+                self._snap_key.pop(baseline_key, None)
+                return result["outcome"] == "budget_exhausted"
+            if result["outcome"] in ("inflight_duplicate", "mutex_held"):
+                # 已有恢复在途（意图续接等）：窗口观察交给在途动作，本路径让行
+                self._snap_key.pop(baseline_key, None)
+                return True
+            self._recovery_inflight.add(aid)
+            self._recovery_ids[aid] = result["recovery_id"]
+            self._recovery_count[aid] = self._recovery_count.get(aid, 0) + 1
+            self._recovery_at[aid] = now
+            self._record_recovery_event(aid, "attempt_silent_recovery_started", {
+                "attempt_id": aid,
+                "recovery_attempt": self._recovery_count[aid],
+                "recovery_id": result["recovery_id"],
+                "silent_for_s": int(silent_for),
+                "limit_s": int(limit),
+            })
+            self.notify(f"🟡 attempt {aid[:8]} 静默超时，启动恢复诊断"
+                        f"（第 {self._recovery_count[aid]} 次唤醒）")
+            return True
+        except Exception as e:
+            # 唤醒失败（bridge 故障等）：不阻塞判死路径
+            self._recovery_inflight.discard(aid)
+            self._snap_key.pop(baseline_key, None)
+            return False
+
+    def _silent_limit(self, aid: str) -> float:
+        att = self.L.get_attempt(aid)
+        t = self.L.get_task(att["task_id"])
+        try:
+            c = json.loads(t["contract"])
+            return float(c.get("max_silent_minutes", DEFAULT_SILENT_MIN)) * 60
+        except Exception:
+            return DEFAULT_SILENT_MIN * 60
+
+    # ---------- FIX-40：attempt_silent 抢救式回收 ----------
+    def _branch_has_commits(self, att: dict) -> bool:
+        """attempt 分支相对基线有无新提交（git rev-list --count base..HEAD，
+        经现有 ssh 通道）。确定性检查：查不出/查询失败一律 False——
+        只有确证有新提交才救，维持判死路径的保守方向。"""
+        import subprocess
+        host_id = att.get("host_id") or ""
+        # host_id 未回填（stale attempt 旧数据）：从合同 host 回退取 bridge/ssh 别名
+        host = host_id.split(":")[0]
+        if not host:
+            try:
+                host = ((json.loads(self.L.get_task(att["task_id"])["contract"])
+                         or {}).get("host") or "").split(":")[0]
+            except Exception:
+                host = ""
+        bridge = self.bridges.get(host_id) or self.bridges.get(host)
+        wt = ""
+        if bridge:
+            try:
+                wt = bridge.get_worktree(att["session_key"]).get("path") or ""
+            except Exception:
+                wt = ""
+        if not wt:
+            return False
+        cmd = (f"cd {wt} && git rev-list --count origin/main..HEAD 2>/dev/null"
+               f" || git rev-list --count $(git merge-base HEAD origin/main)..HEAD")
+        try:
+            if self._ssh is not None:
+                rc, out = self._ssh(host, cmd)
+            else:
+                r = subprocess.run(["ssh", "-o", "BatchMode=yes", host, cmd],
+                                   capture_output=True, text=True, timeout=60)
+                rc, out = r.returncode, r.stdout + r.stderr
+            if rc != 0:
+                return False
+            return int(out.strip().splitlines()[-1] or "0") > 0
+        except Exception:
+            return False
+
+    def _rescue(self, aid: str, detail: str) -> None:
+        """有交付事实的静默 attempt 不判 lost，转 completed 路径走门禁。"""
+        att = self.L.get_attempt(aid)
+        from .dag import record_event
+        record_event(self.L, att["task_id"], "attempt_silent_rescued", {
+            "attempt_id": aid,
+            "detail": detail,
+            "reason": "branch has commits ahead of base; "
+                      "silent timeout bypassed delivery",
+        }, dedup=False)
+        self.notify(f"🟡 任务 {att['task_id'][:8]} attempt 静默超时但分支已有"
+                    f"提交（FIX-40 抢救）：转 completed 走门禁")
+        if self.dispatcher is not None:
+            self.dispatcher._complete_attempt(aid)
+
+
+    # ---------- 超时落点：安全停下等人工 ----------
+    def _escalate(self, aid: str, reason_code: str, detail: str, now: float) -> None:
+        if aid in self._flagged:
+            return
+        self._flagged.add(aid)
+        # 清理恢复状态（如有）
+        self._recovery_inflight.discard(aid)
+        self._recovery_count.pop(aid, None)
+        self._recovery_at.pop(aid, None)
+        self._recovery_ids.pop(aid, None)
+        self._snap_key.pop(f"{aid}:recovery_baseline", None)
+        att = self.L.get_attempt(aid)
+        if att["status"] != "running":
+            return
+        # FIX-40 抢救式回收（2026-11-19 MIG-2）：工人已交付但收尾会话卡死，
+        # 静默检测先行把交付事实绕过成 lost。判死前先查分支新提交（确定性
+        # git 事实，不引入模型判断）：有新提交 → 转 completed 路径复用
+        # _complete_attempt 的累计交付逻辑，让 G0/G1/G2 验真实内容。
+        if reason_code == "attempt_silent" and self._branch_has_commits(att):
+            self._rescue(aid, detail)
+            return
+        # T14：调度器组件的状态转换与租约校验同一事务；旧主 fenced 时
+        # SchedulerFenced 冒泡（tick 异常隔离）——拒绝旧主双写。
+        self.session_allocator.transition_attempt_guarded(
+            aid, "suspected", actor_type="system", actor_id="monitor",
+            payload={"reason": reason_code})
+        self.session_allocator.transition_attempt_guarded(
+            aid, "lost", actor_type="system", actor_id="monitor",
+            payload={"reason": reason_code})
+        self.L.conn.execute(
+            "UPDATE attempts SET exit_reason=? WHERE attempt_id=?",
+            (f"{reason_code}: {detail}", aid))
+        tid = att["task_id"]
+        self.session_allocator.ensure_session(self.L.get_task(tid), att, operation="suspect")
+        if self.L.get_task(tid)["status"] in ("dispatched", "running"):
+            self.session_allocator.transition_task_guarded(
+                tid, "blocked", actor_type="system", actor_id="monitor",
+                payload={"blocked_reason": reason_code})
+        self.notify(f"⚠️ attempt {aid[:8]} {reason_code}\n{detail}\n"
+                    f"task {tid[:8]} 已 blocked，worktree 保留现场待人工接管")

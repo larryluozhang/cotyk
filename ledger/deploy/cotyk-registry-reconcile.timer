@@ -1,0 +1,12 @@
+# task-ledger 注册表 reconciliation 巡逻 timer（FED-P0c ③，15min 间隔）
+
+[Unit]
+Description=Run registry reconciliation every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+Unit=cotyk-registry-reconcile.service
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,347 @@
+"""E2.5 Plan/Retry：cancel 协议 + 失败分类 + 返工闭环。
+
+设计落点（四轮评审）：
+- Cancel 七步：阻止新指令→协议中断(bridge :abort)→确认前台停(busy 翻转/消失)
+  →确认不再写入(worktree 快照稳定)→保护成果(快照入 artifacts)→才标 cancelled；
+- 安全异常（index.lock/MID-MERGE/git 故障）→ cancelled_with_recovery_required
+  + worktree 写 .ledger-quarantine 保现场，绝不 reset/clean，不自动重派；
+- Attempt 取消 ≠ Task 取消 ≠ Attempt 替代，三语义分开；
+- 失败分类：retryable（bridge/dispatch/orphan/timeout）→ 自动重派；
+  changes_requested（G2 驳回）→ 新 attempt 附评审意见返工，自动返工封顶
+  max_reworks（默认 2），超限转 blocked 等人工；attempts 超 max_attempts 同。
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+import uuid
+from datetime import datetime, timezone
+
+RETRYABLE_REASONS = {"bridge_error", "dispatch_failed_retryable", "attempt_orphan",
+                     "attempt_timeout", "attempt_silent"}
+
+# 终态 attempt：返工不依赖其旧会话仍活着——G 失败后旧会话探活返回
+# BLOCK/RECONCILE（桥重启/QUARANTINE/STALE_SCHEDULER 等）只影响旧会话，
+# 新 attempt 派单时会重新 ensure_session。曾因对终态 attempt 也探活并静默
+# return，changes_requested 卡死不自动续派（2026-11-18 FIX-14/15 实证）。
+TERMINAL_ATTEMPT_STATES = {"completed", "failed", "cancelled", "stale",
+                           "superseded", "cancelled_with_recovery_required"}
+
+
+def _iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class RetryManager:
+    def __init__(self, ledger, bridges, notify=None, ssh=None, session_allocator=None,
+                 recovery=None, budget=None):
+        self.L = ledger
+        self.bridges = bridges
+        self.notify = notify or (lambda t: print(t))
+        self.ssh = ssh
+        self.recovery = recovery
+        self.budget = budget
+        if session_allocator is None:
+            from .session_allocator import SessionAllocator
+            session_allocator = SessionAllocator(ledger, bridges)
+        self.session_allocator = session_allocator
+
+    # ---------- 主循环 ----------
+    def tick(self) -> None:
+        for r in self.L.conn.execute(
+                "SELECT task_id, contract FROM tasks"
+                " WHERE status IN ('changes_requested','failed')"):
+            self._maybe_rework(r["task_id"], r["contract"])
+
+    # ---------- 返工/重派 ----------
+    def _infra_exempt(self, task_id: str) -> bool:
+        """FIX-19 归责分离：最新 attempt 被 gates 判 contract_infra_error
+        （合同笔误非工人失败）→ 本轮返工豁免 retry 预算与 reworks 计数
+        （recovery.py INFRA 类先例的合同版）；豁免只覆盖带标记的这一轮。
+        FIX-19b：ENVIRONMENT 域基础设施失败（工具链/runner 环境性）同样豁免，
+        接入既有预算不另建系统。"""
+        latest = self.L.latest_attempt(task_id)
+        if not latest:
+            return False
+        return self.L.conn.execute(
+            "SELECT 1 FROM artifacts WHERE task_id=? AND attempt_id=?"
+            " AND kind IN ('contract_infra_error','environment_infra_error')"
+            " LIMIT 1", (task_id, latest["attempt_id"])).fetchone() is not None
+
+    def _maybe_rework(self, task_id: str, contract_s: str) -> None:
+        task = self.L.get_task(task_id)
+        try:
+            contract = json.loads(contract_s)
+        except json.JSONDecodeError:
+            return
+        # Recovery 接管：挂起窗口（quota/provider）内的任务不自动返工，
+        # 保持现场等 hold_until 到期由调度器复活
+        if self.recovery is not None and self.recovery.hold_active(task_id):
+            return
+        # Persist the concrete rejection before budget/cap gates.  Stopping the
+        # retry loop must not leave a stale empty_delivery prompt as guidance.
+        # Retry Budget 闸：重试份额耗尽 → 停止自动返工，保留现场转人工
+        if (self.budget is not None and self.budget.exhausted("retry")
+                and not self._infra_exempt(task_id)
+                and task["status"] in ("failed", "changes_requested")):
+            self.session_allocator.transition_task_guarded(task_id, "blocked", actor_type="dispatcher",
+                                   payload={"blocked_reason":
+                                            "retry_budget_exhausted"})
+            self.notify(f"⛔ 任务 {task_id[:8]} 重试预算耗尽，停止自动返工"
+                        f"转 blocked 等人工（现场保留）")
+            return
+        latest = self.L.latest_attempt(task_id)
+        # Preserve this rejection before any cap check: otherwise a new G1
+        # rejection never reaches the worker and stale empty_delivery text wins.
+        if task["status"] == "changes_requested" and latest:
+            latest_feedback = self.L.conn.execute(
+                "SELECT 1 FROM artifacts WHERE task_id=? AND attempt_id=?"
+                " AND kind='rework_feedback' LIMIT 1",
+                (task_id, latest["attempt_id"])).fetchone()
+            if not latest_feedback:
+                self._record_rework_feedback(task_id, latest)
+        if latest and latest["status"] not in TERMINAL_ATTEMPT_STATES:
+            from .session_policy import Decision
+            allocation = self.session_allocator.ensure_session(task, latest, operation="inspect")
+            if allocation.decision in (Decision.BLOCK, Decision.RECONCILE):
+                # 非终态 attempt 仍占着会话槽，暂不能返工；但必须可见——写一次
+                # 事件（幂等去重防每 tick 刷屏）+ 通知，绝不静默吞掉
+                self._record_rework_skip(task_id, latest, allocation.reason_code
+                                         or allocation.decision.value)
+                return
+            if latest["status"] in ("created", "launching", "running", "suspected", "lost",
+                                    "cancel_requested"):
+                return
+        # FIX-20261121-10：stale（人工召回/清障杀掉的尸体 attempt）不计入上限——
+        # 否则昨夜churn产生的stale会把 n_attempts 顶穿 max_attempts，任务永久
+        # 卡死无法重派（P0-2 9次attempt绝大多数stale实证）。
+        n_attempts = self.L.conn.execute(
+            "SELECT COUNT(*) c FROM attempts WHERE task_id=? AND status != 'stale'",
+            (task_id,)).fetchone()["c"]
+        max_attempts = int(contract.get("max_attempts", 3))
+        if n_attempts >= max_attempts:
+            self.session_allocator.transition_task_guarded(task_id, "blocked", actor_type="dispatcher",
+                                   payload={"blocked_reason": "attempts_exhausted"})
+            self.notify(f"⛔ 任务 {task_id[:8]} attempt 达上限 {max_attempts}，"
+                        f"转 blocked 等人工")
+            return
+        if task["status"] == "changes_requested":
+            reworks = self.L.conn.execute(
+                "SELECT COUNT(*) c FROM attempts WHERE task_id=? AND"
+                " supersedes_attempt_id IS NOT NULL", (task_id,)).fetchone()["c"]
+            if self._infra_exempt(task_id):
+                # 本轮由合同笔误触发：不烧 reworks 额度
+                reworks = max(0, reworks - 1)
+            max_reworks = int(contract.get("max_reworks", 2))
+            if reworks >= max_reworks:
+                self.session_allocator.transition_task_guarded(
+                    task_id, "blocked", actor_type="dispatcher",
+                    payload={"blocked_reason": "reworks_exhausted"})
+                self.notify(f"⛔ 任务 {task_id[:8]} 自动返工达上限 {max_reworks}，"
+                            f"转 blocked 等人工（附评审意见）")
+                return
+        # changes_requested → dispatched（状态机法定返工路径，派单器直接接）；
+        # failed(retryable) → pending 走常规派单扫描
+        st = self.L.get_task(task_id)["status"]
+        if st == "changes_requested":
+            self.session_allocator.transition_task_guarded(task_id, "dispatched", actor_type="dispatcher")
+        elif st == "failed":
+            self.session_allocator.transition_task_guarded(task_id, "pending", actor_type="dispatcher")
+
+    def _record_rework_skip(self, task_id: str, latest: dict, reason: str) -> None:
+        """返工被跳过的可见化：事件幂等键按 task+attempt 状态去重，首次写事件并通知一次。"""
+        from .observability import write_event
+        key = f"rework_skip:{task_id}:{latest['attempt_id']}:{latest['status']}"
+        event_id = write_event(
+            self.L.conn, event_type="task.rework_skipped",
+            aggregate_type="task", aggregate_id=task_id,
+            actor_type="dispatcher", actor_id="retry_manager",
+            idempotency_key=key,
+            payload={"attempt_id": latest["attempt_id"], "attempt_status": latest["status"],
+                     "reason_code": reason})
+        if event_id:
+            self.notify(f"⏸ 任务 {task_id[:8]} 暂缓自动返工：attempt {latest['attempt_id'][:8]}"
+                        f" 非终态（{latest['status']}）且会话分配 {reason}；"
+                        f"等监控收敛后续派")
+
+    def _record_rework_feedback(self, task_id: str, latest: dict) -> None:
+        """上轮拒因 → artifacts（新 attempt 派单时注入 prompt）。
+
+        来源三件套（2026-11-25 c0a5729f 三轮返工实证：工人从未收到 owner
+        拒因，只因本函数原先只采集 gate 校验失败）：
+        1) gate 校验失败（validations，既有行为）
+        2) 本 attempt 关联 MR 的二审拒因（merge_decisions：owner_reject
+           全收；llm_g15_judge 仅收 verdict=REJECT）
+        3) 人工 task 打回拒因（最近一条 task.changes_requested 事件的
+           payload.reason）"""
+        comments = []
+        for v in self.L.conn.execute(
+                "SELECT gate, status, evidence_json FROM validations"
+                " WHERE attempt_id=? AND status IN ('failed','error')"
+                " ORDER BY created_at DESC", (latest["attempt_id"],)):
+            ev = json.loads(v["evidence_json"] or "{}")
+            comments.append(f"[{v['gate']} {v['status']}] "
+                            + (ev.get("output_tail") or "")[-600:])
+        try:
+            decision_rows = self.L.conn.execute(
+                "SELECT md.decision, md.evidence FROM merge_decisions md"
+                " JOIN merge_requests mr ON mr.merge_request_id="
+                "    md.merge_request_id"
+                " WHERE mr.attempt_id=? AND md.decision IN"
+                " ('owner_reject','llm_g15_judge')"
+                " ORDER BY md.created_at DESC", (latest["attempt_id"],))
+        except sqlite3.OperationalError:
+            decision_rows = []  # 旧库无 merge 管道 schema（ensure_pipeline_schema 未跑）
+        for d in decision_rows:
+            ev = json.loads(d["evidence"] or "{}")
+            if d["decision"] == "llm_g15_judge" and ev.get("verdict") != "REJECT":
+                continue
+            reason = (ev.get("reason") or "").strip()
+            if reason:
+                comments.append(f"[{d['decision']}] " + reason[-1200:])
+        row = self.L.conn.execute(
+            "SELECT payload_json FROM events WHERE aggregate_type='task'"
+            " AND aggregate_id=? AND event_type='task.changes_requested'"
+            " ORDER BY recorded_at DESC LIMIT 1", (task_id,)).fetchone()
+        if row:
+            reason = (json.loads(row["payload_json"] or "{}").get("reason")
+                      or "").strip()
+            if reason:
+                comments.append("[task_reject] " + reason[-1200:])
+        if not comments:
+            return
+        self.L.conn.execute(
+            "INSERT INTO artifacts (artifact_id, task_id, attempt_id, kind,"
+            " uri, meta_json, created_at) VALUES (?,?,?,?,?,?,?)",
+            (uuid.uuid4().hex, task_id, latest["attempt_id"], "rework_feedback",
+             "", json.dumps({"comments": comments}, ensure_ascii=False), _iso()))
+
+    def rework_prompt_extra(self, task_id: str) -> str:
+        row = self.L.conn.execute(
+            "SELECT meta_json FROM artifacts WHERE task_id=? AND"
+            " kind='rework_feedback' ORDER BY created_at DESC LIMIT 1",
+            (task_id,)).fetchone()
+        if not row:
+            return ""
+        comments = json.loads(row["meta_json"]).get("comments", [])
+        return ("\n\n上轮验收未过，请按以下意见返工（不要重复已通过的改动）：\n"
+                + "\n".join(comments))
+
+    # ---------- Cancel 协议 ----------
+    def cancel_task(self, task_id: str, *, reason: str = "user_request",
+                    actor: str = "human") -> str:
+        """Task 取消：运行中先走 attempt cancel 协议，确认后才标 cancelled。"""
+        task = self.L.get_task(task_id)
+        if not task:
+            raise KeyError(task_id)
+        st = task["status"]
+        if st in ("merged", "cancelled", "superseded"):
+            return st
+        if st in ("dispatched", "running", "reviewing"):
+            # reviewing：attempt 多已完成，无活跃需中断，走同一确认路径
+            self.session_allocator.transition_task_guarded(task_id, "cancel_requested",
+                                   actor_type=actor, payload={"cancel_reason": reason})
+            for a in self.L.conn.execute(
+                    "SELECT attempt_id FROM attempts WHERE task_id=?"
+                    " AND status IN ('running','launching','suspected')",
+                    (task_id,)):
+                self.cancel_attempt(a["attempt_id"], reason=reason, actor=actor)
+            # 全部 attempt 确认取消后才完成 Task 取消（七步协议的落点）
+            if self.L.get_task(task_id)["status"] == "cancel_requested":
+                self.session_allocator.transition_task_guarded(task_id, "cancelled", actor_type=actor,
+                                       payload={"cancel_reason": reason})
+            return self.L.get_task(task_id)["status"]
+        # 未派出/阻塞/失败/待返工：直接取消
+        self.session_allocator.transition_task_guarded(task_id, "cancelled", actor_type=actor,
+                               payload={"cancel_reason": reason})
+        return "cancelled"
+
+    def cancel_attempt(self, attempt_id: str, *, reason: str = "user_request",
+                       actor: str = "human",
+                       confirm_timeout_s: int = 25) -> str:
+        """Attempt 取消七步的 v1：协议中断 + 前台确认 + 安全检查 + 成果保护。"""
+        att = self.L.get_attempt(attempt_id)
+        if att["status"] in ("cancelled", "completed", "stale",
+                             "cancelled_with_recovery_required"):
+            return att["status"]
+        aid, sid, host = attempt_id, att["session_key"], att["host_id"]
+        self.session_allocator.transition_attempt_guarded(aid, "cancel_requested", actor_type=actor,
+                                  payload={"reason": reason})
+        bridge = self.bridges.get(host or "")
+        if bridge and sid:
+            try:
+                bridge.abort(sid)          # 协议级中断（bridge :abort）
+            except Exception as e:
+                self.notify(f"⚠️ attempt {aid[:8]} abort 未确认: {e}（继续安全流程）")
+            t0 = time.time()
+            stopped = False
+            while time.time() - t0 < confirm_timeout_s:
+                try:
+                    if not bridge.busy(sid):
+                        stopped = True
+                        break
+                except Exception:
+                    stopped = True         # 会话查询失败视为已不可达，走安全检查
+                    break
+                time.sleep(2)
+        # 安全检查 + 成果保护（无论前台确认与否）
+        quarantine = self._safety_check(att, reason)
+        if quarantine:
+            self.session_allocator.transition_attempt_guarded(
+                aid, "cancelled_with_recovery_required", actor_type="system",
+                payload={"reason": reason})
+            self.notify(f"🚨 attempt {aid[:8]} 取消后 worktree 异常，已隔离：\n"
+                        f"{quarantine}\n保留现场，绝不自动清理，等人工")
+            return "cancelled_with_recovery_required"
+        self.session_allocator.transition_attempt_guarded(aid, "cancelled", actor_type=actor,
+                                  payload={"reason": reason})
+        return "cancelled"
+
+    def _safety_check(self, att: dict, reason: str) -> str:
+        """返回异常描述（→ quarantine）；空串 = 安全。snapshot 入 artifacts。"""
+        wt = self._wt_path(att)
+        if not wt or not self.ssh:
+            return ""
+        try:
+            rc, out = self.ssh(att["host_id"] or "",
+                               f"cd {wt} && git status --porcelain=v2 --branch"
+                               f" 2>&1 | head -8; ls .git/index.lock 2>/dev/null;"
+                               f" git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1"
+                               f" && echo MID-MERGE")
+        except Exception as e:
+            return f"安全检查不可执行: {e}"
+        anomalies = []
+        if rc != 0:
+            anomalies.append(f"git status rc={rc}")
+        if "index.lock" in out:
+            anomalies.append("index.lock 残留")
+        if "MID-MERGE" in out:
+            anomalies.append("处于 merge 中途")
+        # 成果保护：快照入 artifacts（取消后也可审计/恢复）
+        self.L.conn.execute(
+            "INSERT INTO artifacts (artifact_id, attempt_id, kind, uri,"
+            " meta_json, created_at) VALUES (?,?,?,?,?,?)",
+            (uuid.uuid4().hex, att["attempt_id"], "cancel_safety_snapshot",
+             wt, json.dumps({"reason": reason, "status_tail": out[-1500:]},
+                            ensure_ascii=False), _iso()))
+        if anomalies:
+            try:
+                why = "; ".join(anomalies)
+                self.ssh(att["host_id"] or "",
+                         f"echo 'quarantined: {why}' > {wt}/.ledger-quarantine")
+            except Exception:
+                pass
+            return "; ".join(anomalies)
+        return ""
+
+    def _wt_path(self, att: dict) -> str:
+        if att.get("workspace_id"):
+            bridge = self.bridges.get(att["host_id"] or "")
+            if bridge:
+                try:
+                    wt = bridge.get_worktree(att["session_key"])
+                    return wt.get("path") or ""
+                except Exception:
+                    pass
+        return ""

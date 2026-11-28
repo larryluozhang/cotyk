@@ -1,0 +1,853 @@
+"""kimi 后端（SDK 版，灰度默认）：kimi-agent-sdk 官方 SDK in-process 适配。
+
+背景：kimi_backend.py（ACP 子进程适配）受 kimi ACP 协议缺口所限——
+无 mid-turn 注入、无 session/cancel、正文不落 wire.jsonl，历史只能
+"正文回调落盘"降级。kimi-agent-sdk（MoonshotAI/kimi-agent-sdk，commit
+ed4be6b，0.0.6）提供 in-process Session.create/resume + WireMessage 流：
+- steer：kimi_cli.soul.KimiSoul.steer() 真实存在（step 边界注入 follow-up
+  user 消息并发 SteerInput wire 事件）→ 桥 steer 从"排队注入"升级为真 mid-turn；
+- cancel：Session.cancel() 置 cancel_event → 活动 prompt 抛 RunCancelled →
+  :abort 端点对 kimi 会话真正生效（对齐 claude 桥）；
+- wire：SDK 会话目录在 ~/.kimi-code/sessions/.../wire.jsonl，会话历史
+  直读复用 kimi_messages.parse_wire（ACP 时代已实现的翻译器）。
+- canonical（2026-11-25 A 正典版）：native 方言 wire 统一走
+  bridge/wire_canonical（WireHistory.kt 语义移植），SDK 方言行继续走
+  本模块旧提取器——方言由 wire_canonical.looks_native 嗅探分流。
+
+灰度开关：KIMI_CLI_ADAPTER=acp 时 backend.registry() 回落旧 ACP 适配器
+（bridge/kimi_backend.py），SDK 依赖未安装时自动回落并打日志。
+
+依赖说明（钉版依据）：kimi-agent-sdk 0.0.6 未发 PyPI，由 spike venv 实测
+（commit ed4be6b，requires kimi-cli>=1.45,<1.46、kosong>=0.53,<0.54、
+Python>=3.12）。安装：python3.12 -m venv .venv-sdk &&
+.venv-sdk/bin/pip install "git+https://github.com/MoonshotAI/kimi-agent-sdk.git@ed4be6be5280d02191da88bbafb3f828dcd33d72#subdirectory=python"
+本模块 import 失败时回落 ACP 适配器，因此桥 venv 无需强装该依赖。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import config as _config
+from . import session_meta
+from . import wire_canonical
+from .ws import hub
+
+try:
+    import kimi_agent_sdk as _sdk
+    from kaos.path import KaosPath as _KaosPath
+    _SDK_IMPORT_ERROR = None
+except ImportError as e:                       # pragma: no cover - 环境相关
+    _sdk = None
+    _SDK_IMPORT_ERROR = e
+
+SDK_AVAILABLE = _sdk is not None
+
+_MSG_DIR = _config.BRIDGE_DIR / "messages"
+STEER_MARK = "【实时注入·已并入当前轮】"
+QUEUE_LIMIT = 10
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _text_of(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for b in content:
+            text = getattr(b, "text", None)
+            if text:
+                parts.append(str(text))
+            else:
+                d = b if isinstance(b, dict) else getattr(b, "model_dump", lambda: {})()
+                if isinstance(d, dict) and d.get("type") == "text" and d.get("text"):
+                    parts.append(str(d["text"]))
+        return "\n".join(parts)
+    return ""
+
+
+def _blocks_from_parts(content) -> list[dict]:
+    """kosong ContentPart 列表 → bridge 文本块（think 折叠标记）。"""
+    blocks: list[dict] = []
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    for part in content or []:
+        d = part if isinstance(part, dict) else part.model_dump()
+        if not isinstance(d, dict):
+            continue
+        if d.get("type") == "text" and d.get("text"):
+            blocks.append({"type": "text", "text": str(d["text"])})
+        elif d.get("type") == "think" and d.get("think"):
+            blocks.append({"type": "text",
+                           "text": "[思考] " + str(d["think"])})
+    return blocks
+
+
+def _tool_summary(tc) -> str:
+    fn = getattr(tc, "function", None)
+    name = getattr(fn, "name", None) or getattr(tc, "name", None) or "?"
+    args = getattr(fn, "arguments", None)
+    if args is None:
+        args = getattr(tc, "args", "")
+    if not isinstance(args, str):
+        try:
+            args = json.dumps(args, ensure_ascii=False)
+        except (TypeError, ValueError):
+            args = str(args)
+    return f"[工具] {name}: {args[:120]}"
+
+
+def _wire_line_to_msg(lineno: int, d: dict) -> dict | None:
+    """SDK wire 事件行 → bridge messages jsonl 记录（None=不可见事件）。"""
+    rec = {"id": str(lineno), "created_at": ""}
+    t = d.get("type", "")
+    # HOTFIX 2026-11-25：native kimi CLI 自有 wire 方言（context.append_message
+    # 为权威消息流）——归一化为 user.message/assistant.message 走原解析，
+    # 修 9102 打开 native 活跃会话空内容（Mac app 实证；安卓直读 wire 正常）
+    if t == "context.append_message":
+        msg = d.get("message") or {}
+        role = msg.get("role", "")
+        if role in ("user", "assistant"):
+            # 下游 _text_of/_blocks_from_parts 期望的是 content（字符串/块数组），
+            # 不是整个 message dict——native 方言须剥到 content 层
+            d = {"type": f"{role}.message", "message": msg.get("content")}
+            t = d["type"]
+    if t == "user.message":
+        text = _text_of(d.get("message"))
+        if not text:
+            return None
+        rec["role"] = "user"
+        rec["content"] = [{"type": "text", "text": text}]
+        return rec
+    if t == "assistant.message":
+        blocks = _blocks_from_parts(d.get("message"))
+        if not blocks:
+            return None
+        rec["role"] = "assistant"
+        rec["content"] = blocks
+        return rec
+    if t == "event" and isinstance(d.get("event"), dict):
+        ev = d["event"]
+        et = ev.get("type", "")
+        if et == "steer.input":
+            text = _text_of(ev.get("user_input"))
+            rec["role"] = "user"
+            rec["content"] = [{"type": "text",
+                               "text": STEER_MARK + text}]
+            return rec
+        if et == "tool.call":
+            name = ev.get("name", "?")
+            args = ev.get("args") or ""
+            if not isinstance(args, str):
+                args = json.dumps(args, ensure_ascii=False)
+            rec["role"] = "assistant"
+            rec["content"] = [{"type": "text",
+                               "text": f"[工具] {name}: {args[:120]}"}]
+            return rec
+        if et == "tool.result":
+            out = ev.get("output") or ev.get("result") or ""
+            if not isinstance(out, str):
+                out = json.dumps(out, ensure_ascii=False)
+            rec["role"] = "assistant"
+            rec["content"] = [{"type": "text",
+                               "text": f"[工具结果] {out[:120] or '（空）'}"}]
+            return rec
+    return None
+
+
+def _sdk_wire_to_records(wire_path: Path) -> list[dict]:
+    """SDK wire.jsonl → bridge 消息记录（旧→新，id=行号）。坏行跳过。"""
+    records: list[dict] = []
+    try:
+        with open(wire_path, "r", encoding="utf-8", errors="replace") as f:
+            for lineno, line in enumerate(f, 1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                rec = _wire_line_to_msg(lineno, d)
+                if rec is not None:
+                    records.append(rec)
+    except OSError:
+        return []
+    return records
+
+
+def _sdk_sessions_root() -> Path:
+    return Path.home() / ".kimi-code" / "sessions"
+
+
+def find_sdk_wire(session_id: str, work_dir: str = "") -> Path | None:
+    """按 SDK 会话 id 定位 ~/.kimi-code 下的 wire.jsonl；多候选取 mtime 最新。
+
+    canonical 归一（2026-11-25）：主线定位复用 wire_canonical
+    （agents/main 优先的 swarm 归组同款语义 + ses_ 目录兼容）；旧 glob
+    路径保留为兜底（测试 monkeypatch _sdk_sessions_root 的场景）。"""
+    wire = wire_canonical.locate_main_wire(session_id)
+    if wire is not None:
+        return wire
+    sid = session_id.removeprefix("session_")
+    pats = [f"*/session_{sid}/agents/main/wire.jsonl",
+            f"*/session_{session_id}/agents/main/wire.jsonl"]
+    for pat in pats:
+        try:
+            cands = sorted(_sdk_sessions_root().glob(pat),
+                           key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:
+            continue
+        if cands:
+            return cands[0]
+    return None
+
+
+def _wire_to_records(path: Path) -> list[dict]:
+    """wire 方言分流（canonical API 唯一出口）：
+
+    native kimi CLI 方言 → wire_canonical.parse_native_wire（WireHistory.kt
+    语义：system-reminder 过滤/工具卡折叠/swarm 主线归组）；
+    SDK 方言 → 本模块旧粗提取（兼容保留，SDK 桥会话 wire 为 SDK 自写格式）。
+    """
+    if wire_canonical.looks_native(path):
+        return wire_canonical.parse_native_wire(path)
+    return _sdk_wire_to_records(path)
+
+
+def sdk_history(session_id: str, page_size: int = 100,
+                before_id: str = "") -> tuple[list[dict], int]:
+    """SDK 会话 wire 直读历史：分页语义对齐 jsonl_store（最新在前）。"""
+    path = find_sdk_wire(session_id)
+    if path is None:
+        return [], 0
+    records = _wire_to_records(path)
+    if not records:
+        return [], 0
+    items = records[::-1]
+    if before_id:
+        for i, m in enumerate(items):
+            if m["id"] == before_id:
+                items = items[i + 1:]
+                break
+    return items[:page_size], len(records)
+
+
+def _write_messages_jsonl(session_id: str, records: list[dict]) -> int:
+    """桥 messages 档重建：wire 直读 → 覆盖写桥 jsonl（SDK 会话的真源是 wire）。
+
+    幂等（内容来自同一 wire 文件），覆盖写避免 ACP 时代 append 档与 wire
+    并存导致 read_messages 双份返回。"""
+    if not records:
+        return 0
+    _MSG_DIR.mkdir(parents=True, exist_ok=True)
+    path = _MSG_DIR / f"{session_id}.jsonl"
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        for r in records:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    tmp.replace(path)
+    return len(records)
+
+
+class _SdkHandle:
+    """SDK 会话句柄：lazy 创建/恢复 + spawn 配置记账。
+
+    独立于 KimiSdkSession 以便测试注入假 handle；run/steer/cancel 的
+    SDK 细节全部收敛在此类，上层只面对同步方法与 async 生命周期。
+    """
+
+    def __init__(self) -> None:
+        self.session = None          # kimi_agent_sdk.Session
+        self.cfg: tuple | None = None
+        self.spawn_pending = False
+        self.error: str = ""
+
+    async def ensure(self, session_id: str, cwd: str, model: str,
+                     permission_mode: str) -> None:
+        """会话存续期只 spawn 一次（SDK 会话语义=常驻进程）；yolo 切换需重建。"""
+        cfg = (model, permission_mode)
+        if self.session is not None:
+            if self.cfg == cfg:
+                return
+            await self.close()
+        # 空壳防御断言（kimi-native-proxy-01，2026-11-27 owner e2e 实证）：
+        # native 会话（native_holder 命中或 ~/.kimi-code 档案存在但桥
+        # meta 未标 bridge_owned）绝不允许走 SDK Session.create/resume——
+        # SDK 布局下 resume 找不到 native 会话会静默建 7 行空壳（零历史）。
+        # 正常路由下 native 会话在 api_sessions 已被代理分流，走到这里
+        # 说明路由失效，必须 loud fail 而非静默空壳。
+        from . import kimi_native_listing, kimi_native_lock
+        if kimi_native_lock.native_holder(session_id) is not None:
+            raise RuntimeError(
+                f"空壳防御：native 会话 {session_id} 正被原生进程持有，"
+                "禁止 SDK resume/create（应走 native 代理转发）")
+        meta = session_meta.get(session_id)
+        if meta.get("origin") != "bridge_owned":
+            archived = any(n["id"] == session_id
+                           for n in kimi_native_listing.scan())
+            if not archived:
+                # 扫描有 TTL 缓存且要求 state+wire 双全；直查目录兜底
+                archived = wire_canonical.find_session_dir(session_id) is not None
+            if archived:
+                raise RuntimeError(
+                    f"空壳防御：native 档案会话 {session_id} 禁止 SDK "
+                    "resume/create（应走 native 代理转发）")
+        self.spawn_pending = True
+        try:
+            # native-resume 接线（2026-11-27 owner 直修）：SDK 会话操作前
+            # 就位桥自有 share 目录（sessions 符号链接同店 + 过滤版
+            # config.toml），否则 SDK 读 ~/.kimi/config.toml 校验炸 /
+            # resume 落空壳。kimi_cli.share.get_share_dir 每次调用时读
+            # env，故此处设置（幂等）即对后续 SDK 调用生效。工人交付了
+            # kimi_sdk_config 模块但未接线（死代码实证），此处补上调用点。
+            # 容错：kimi_sdk_config 依赖 tomllib（py3.11+），旧解释器
+            # （如测试环境 py3.9）导入失败时跳过接线——SDK 生产路径本就
+            # 要求 py3.12 venv，不受影响。
+            try:
+                import os as _os
+                from . import kimi_sdk_config as _ksc
+                _os.environ["KIMI_SHARE_DIR"] = str(
+                    _ksc.ensure_sdk_share_dir())
+            except Exception:
+                pass
+            yolo = permission_mode in ("auto", "yolo")
+            m = (model or "").strip() or None
+            resumed = await _sdk.Session.resume(
+                _KaosPath(cwd), session_id=session_id, model=m, yolo=yolo)
+            if resumed is None:
+                resumed = await _sdk.Session.create(
+                    _KaosPath(cwd), session_id=session_id, model=m, yolo=yolo)
+            self.session = resumed
+            self.cfg = cfg
+        finally:
+            self.spawn_pending = False
+
+    def sdk_id(self) -> str:
+        return getattr(self.session, "id", "") or ""
+
+    def run(self, content: list):
+        """SDK prompt 生成器（调用方需 async for 消费并自行处理 RunCancelled）。"""
+        try:
+            from kosong.message import TextPart
+            parts = [TextPart(text=b["text"]) for b in content
+                     if isinstance(b, dict) and b.get("type") == "text"
+                     and b.get("text")]
+        except ImportError:                      # 理论上 SDK 可用则 kosong 必在
+            parts = []
+        return self.session.prompt(parts or "")
+
+    def steer(self, content: list) -> str:
+        """mid-turn steer：注入 SDK  soul 队列，当前 step 结束并入上下文。"""
+        try:
+            from kosong.message import TextPart
+            parts = [TextPart(text=b["text"]) for b in content
+                     if isinstance(b, dict) and b.get("type") == "text"
+                     and b.get("text")]
+            text: object = parts or ""
+        except ImportError:
+            text = "\n".join(b.get("text", "") for b in content
+                              if isinstance(b, dict) and b.get("type") == "text")
+        soul = getattr(getattr(self.session, "_cli", None), "soul", None)
+        steer_fn = getattr(soul, "steer", None)
+        if steer_fn is None:
+            return "sdk steer 不可用"
+        steer_fn(text)
+        return ""
+
+    def cancel(self) -> None:
+        self.session.cancel()
+
+    async def close(self) -> None:
+        s = self.session
+        self.session = None
+        self.cfg = None
+        if s is not None:
+            try:
+                await s.close()
+            except Exception:
+                pass
+
+
+class KimiSdkSession:
+    """与 KimiSession（ACP 版）同形：api 层（send/steer/interrupt/decide_*
+    /read_messages/queue_state/pending_*）无感切换。"""
+
+    def __init__(self, session_id: str):
+        self.session_id = session_id
+        self.hub = hub
+        self.busy = False
+        self.last_touch = time.time()
+        self.queue: list[dict] = []
+        self.active: dict | None = None
+        self.pending_approvals: dict[str, dict] = {}
+        self.pending_questions: dict[str, dict] = {}
+        self._lock = asyncio.Lock()
+        self._handle = _SdkHandle()
+        self._mode = "auto"
+        self._task: asyncio.Task | None = None
+        self._steer_seq = 0
+
+    # ---------- 消息历史 ----------
+    def _msg_path(self) -> Path:
+        _MSG_DIR.mkdir(parents=True, exist_ok=True)
+        return _MSG_DIR / f"{self.session_id}.jsonl"
+
+    async def read_messages(self, page_size: int = 100,
+                            before_id: str = "") -> tuple[list, int]:
+        """SDK wire 直读分页（真源在 ~/.kimi-code，无需经桥 messages 档）。
+        顺带幂等重建桥 messages 档：桥重启后 WS transcript.reset 快照读档，
+        保持历史可见（档内容与 wire 一致，覆盖写不重复）。"""
+        path = find_sdk_wire(self.session_id)
+        if path is None:
+            return [], 0
+        records = _wire_to_records(path)
+        if not records:
+            return [], 0
+        try:
+            _write_messages_jsonl(self.session_id, records)
+        except OSError:
+            pass
+        items = records[::-1]
+        if before_id:
+            for i, m in enumerate(items):
+                if m.get("id") == before_id:
+                    items = items[i + 1:]
+                    break
+        return items[:page_size], len(records)
+
+    # ---------- 生命周期 ----------
+    async def ensure_proc(self, model: str = "", permission_mode: str = "auto",
+                          plan_mode: bool = False) -> None:
+        self._mode = permission_mode
+        meta = session_meta.get(self.session_id)
+        wt = meta["worktree_path"] if meta["worktree_state"] == "ready" else ""
+        cwd = wt or meta["cwd"] or str(Path.home())
+        await self._handle.ensure(self.session_id, cwd, model, permission_mode)
+        # 桥 meta 记录 SDK 会话 id 与能力标注（调度器对账/灰度排查用）
+        sid = self._handle.sdk_id()
+        meta_update = {}
+        if sid and sid != meta.get("kimi_sdk_session_id"):
+            meta_update["kimi_sdk_session_id"] = sid
+        adapter = "kimi-agent-sdk"
+        if meta.get("kimi_adapter") != adapter:
+            meta_update["kimi_adapter"] = adapter
+        cap = "steer=midturn,cancel=event"
+        if meta.get("kimi_capabilities") != cap:
+            meta_update["kimi_capabilities"] = cap
+        if meta_update:
+            session_meta.update(self.session_id, **meta_update)
+
+    async def send(self, content: list, model: str, plan_mode: bool,
+                   permission_mode: str) -> str:
+        self.last_touch = time.time()
+        async with self._lock:
+            if self.busy:
+                if len(self.queue) >= QUEUE_LIMIT:
+                    return "queue_full"
+                self.queue.append({"prompt_id": uuid.uuid4().hex,
+                                   "content": content, "model": model,
+                                   "created_at": _utc_now(),
+                                   "plan_mode": plan_mode,
+                                   "permission_mode": permission_mode})
+                return "queued"
+            await self.ensure_proc(model, permission_mode, plan_mode)
+            await self._run(content)
+            return "running"
+
+    async def _run(self, content: list) -> None:
+        self.active = {"content": content, "created_at": _utc_now()}
+        self.busy = True
+        await self.hub.work_changed(self.session_id, True)
+        self._task = asyncio.create_task(self._turn(content))
+
+    async def _turn(self, content: list) -> None:
+        aggregator = _MessageAggregator(self)
+        cancelled = False
+        try:
+            async for msg in self._handle.run(content):
+                await aggregator.feed_async(msg)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            cancelled = _is_cancelled(e)
+            if not cancelled:
+                await self.hub.broadcast_ops(self.session_id, [
+                    {"op": "turn.upsert", "turn": {
+                        "state": "failed",
+                        "error": f"kimi turn 失败: {e}"}}])
+        if cancelled:
+            await self.hub.broadcast_ops(self.session_id, [
+                {"op": "turn.upsert", "turn": {"state": "cancelled"}}])
+        async with self._lock:
+            self.active = None
+            if not cancelled and self.queue:
+                nxt = self.queue.pop(0)
+                content = nxt["content"]
+                if nxt.pop("steered", False):
+                    content = _inject_prefix(content)
+                try:
+                    await self.ensure_proc(nxt["model"], nxt["permission_mode"],
+                                           nxt["plan_mode"])
+                    await self._run(content)
+                    return
+                except Exception as e:
+                    await self.hub.broadcast_ops(self.session_id, [
+                        {"op": "turn.upsert", "turn": {
+                            "state": "failed",
+                            "error": f"kimi turn 失败: {e}"}}])
+            self.busy = False
+            self._task = None
+            # Managed Exec：turn 收尾检查未完成 awaited executions（同 claude 路径）
+            try:
+                from . import execution_registry
+                verdict = await execution_registry.registry.on_turn_done(
+                    self.session_id)
+                if verdict.get("awaited"):
+                    self._awaiting_exec = verdict["awaited"]
+            except Exception:
+                pass
+            # Turn-end 审计钩子：交付声明三对照（声称交付+零提交→自动追投）
+            try:
+                from . import turn_end_audit
+                await turn_end_audit.audit_turn_end(self.session_id)
+            except Exception:
+                pass
+            await self.hub.work_changed(self.session_id, False)
+
+    # ---------- 审批：manual 出 app 审批卡；放权（yolo）SDK 自动 approve ----------
+    async def _handle_approval(self, req) -> None:
+        if self._mode in ("auto", "yolo"):
+            try:
+                req.resolve("approve_for_session")
+            except Exception:
+                req.resolve("approve")
+            return
+        entry_id = uuid.uuid4().hex[:12]
+        fut: asyncio.Future = asyncio.get_event_loop().create_future()
+        self.pending_approvals[entry_id] = {
+            "fut": fut, "tool_input": {}, "approval_id": entry_id,
+            "tool_name": getattr(req, "sender", "") or "kimi",
+            "action": getattr(req, "action", "") or "execute",
+            "tool_input_display": {"summary": getattr(req, "description", "")[:120]},
+            "created_at": _utc_now(),
+        }
+        await self.hub.broadcast_ops(self.session_id, [])
+        try:
+            decision = await asyncio.wait_for(fut, 600)
+        except asyncio.TimeoutError:
+            decision = {"behavior": "deny", "message": "审批超时"}
+        finally:
+            self.pending_approvals.pop(entry_id, None)
+        behavior = (decision or {}).get("behavior")
+        try:
+            if behavior == "allow":
+                req.resolve("approve_always")
+            else:
+                req.resolve("reject", (decision or {}).get("message", ""))
+        except Exception:
+            try:
+                req.resolve("approve" if behavior == "allow" else "reject")
+            except Exception:
+                pass
+
+    def decide_approval(self, approval_id: str, approved: bool) -> bool:
+        entry = self.pending_approvals.get(approval_id)
+        if not entry or entry["fut"].done():
+            return False
+        entry["fut"].set_result(
+            {"behavior": "allow" if approved else "deny",
+             "message": "" if approved else "用户拒绝"})
+        return True
+
+    def decide_question(self, question_id: str, answers: dict) -> bool:
+        entry = self.pending_questions.get(question_id)
+        if not entry or entry["fut"].done():
+            return False
+        entry["fut"].set_result(answers or {})
+        return True
+
+    # ---------- steer/cancel ----------
+    async def steer(self, prompt_ids: list[str]) -> tuple[list[str], str]:
+        """mid-turn steer：消息注入 SDK soul steer 队列，当前 step 结束
+        后并入上下文（SteerInput wire 事件 + STEER_MARK 前缀落 jsonl）。
+        SDK soul 无 steer 时降级排队注入（当前轮结束后自动续发）。"""
+        async with self._lock:
+            if not self.busy or self.active is None:
+                return [], "no active turn to steer"
+            by_id = {q["prompt_id"]: q for q in self.queue}
+            requested_ids = list(dict.fromkeys(prompt_ids))
+            missing = [pid for pid in requested_ids if pid not in by_id]
+            if missing:
+                return [], "queued prompt(s) not found: " + ", ".join(missing)
+            steered_now: list[str] = []
+            for pid in requested_ids:
+                entry = by_id[pid]
+                if entry.get("steered"):
+                    continue
+                err = self._handle.steer(entry["content"])
+                if err:
+                    # SDK soul 无 steer：降级排队注入（steered 提到队首，
+                    # 当前轮结束后 _turn flush 自动续发，ACP 时代语义）
+                    entry["steered"] = True
+                    self.queue.remove(entry)
+                    self.queue.insert(0, entry)
+                    steered_now.append(pid)
+                    continue
+                entry["steered"] = True
+                self.queue.remove(entry)
+                steered_now.append(pid)
+            self._steer_seq += 1
+            try:
+                await self.hub.broadcast_ops(self.session_id, [
+                    {"op": "steer.injected", "prompt_ids": steered_now,
+                     "position": self._steer_seq}])
+            except Exception:
+                pass
+            return steered_now, ""
+
+    async def interrupt(self) -> None:
+        self._handle.cancel()
+        await self.stop()
+        self.busy = False
+        self.active = None
+        self.queue.clear()
+        await self.hub.broadcast_ops(
+            self.session_id,
+            [{"op": "turn.upsert", "turn": {"state": "cancelled"}}])
+        await self.hub.work_changed(self.session_id, False)
+
+    async def stop(self) -> None:
+        await self._handle.close()
+
+    def queue_state(self) -> dict:
+        return {"queued": [{"prompt_id": q["prompt_id"], "content": q["content"],
+                            "created_at": q.get("created_at", "")}
+                           for q in self.queue],
+                "active": self.active}
+
+
+class _MessageAggregator:
+    """SDK WireMessage 流 → app 可见 op + messages jsonl 记录（帧级）。
+
+    状态型事件直接译 op；text/think/toolCall 累计成帧，TurnEnd 时 flush
+    全量帧 + 追加 jsonl 记录（历史可见的根因修复：ACP 时代只落正文回调，
+    工具调用/steer 全丢）。
+    """
+
+    def __init__(self, sess: "KimiSdkSession") -> None:
+        self._sess = sess
+        self._text: list[str] = []
+        self._think: list[str] = []
+        self._tools: list[str] = []
+
+    async def feed_async(self, msg) -> None:
+        """SDK WireMessage 分派：审批走桥标准通道，其余译 op 广播 + 落 jsonl。"""
+        if _is_approval_request(msg):
+            await self._sess._handle_approval(msg)
+            return
+        ops = self.feed(msg)
+        if not ops:
+            return
+        await self._sess.hub.broadcast_ops(self._sess.session_id, ops)
+        wrote = False
+        try:
+            with self._sess._msg_path().open("a", encoding="utf-8") as f:
+                for op in ops:
+                    if op.get("role"):      # 消息记录行
+                        f.write(json.dumps(op, ensure_ascii=False) + "\n")
+                        wrote = True
+        except OSError:
+            pass
+        # 活性信号：每帧 wire 事件都上报（节流 5s 在 wire_activity），写档
+        # 成功则以档为 wire 真源携带 mtime/size；CLI 自管 wire 时档缺省。
+        try:
+            from . import wire_activity
+            wire_activity.notify(
+                self._sess.session_id,
+                self._sess._msg_path() if wrote else None,
+                turn_hint="running")
+        except Exception:
+            pass
+
+    def feed(self, msg) -> list[dict]:
+        name = type(msg).__name__
+        if name == "TurnBegin":
+            self._reset()
+            return [{"op": "turn.upsert", "turn": {"state": "running"}}]
+        if name == "TurnEnd":
+            try:
+                from . import wire_activity
+                wire_activity.notify(self._sess.session_id, None,
+                                     turn_hint="completed")
+            except Exception:
+                pass
+            return self._flush()
+        if name == "SteerInput":
+            text = STEER_MARK + _text_of(getattr(msg, "user_input", ""))
+            rec = {"id": "", "role": "user", "created_at": _utc_now(),
+                   "content": [{"type": "text", "text": text}]}
+            return [{"op": "steer.injected", "prompt_ids": []}, rec]
+        if name == "StepBegin":
+            return [{"op": "step.begin", "n": getattr(msg, "n", 0)}]
+        if name == "StepInterrupted":
+            return [{"op": "step.interrupted"}]
+        if name in ("CompactionBegin", "CompactionEnd"):
+            return [{"op": "compaction." +
+                     ("begin" if name == "CompactionBegin" else "end")}]
+        if name == "StatusUpdate":
+            return [{"op": "status", "snapshot": _dump(msg)}]
+        if name == "SubagentEvent":
+            return [{"op": "subagent", "event": _dump(msg)}]
+        if name == "ToolCall":
+            self._tools.append(_tool_summary(msg))
+            return []
+        if name == "ToolCallPart":
+            return []
+        if name == "ToolResult":
+            rec = self._tool_result(msg)
+            if rec is not None:
+                return [rec]
+            return []
+        # kosong ContentPart：TextPart/ThinkPart（StepBegin 时 flush）
+        if isinstance(msg, dict):
+            d = msg
+        else:
+            d = msg if not hasattr(msg, "model_dump") else msg.model_dump()
+        if isinstance(d, dict):
+            if d.get("type") == "text" and d.get("text"):
+                self._text.append(str(d["text"]))
+                return []
+            if d.get("type") == "think" and d.get("think"):
+                self._think.append(str(d["think"]))
+                return []
+        return []
+
+    def _tool_result(self, msg) -> dict | None:
+        rv = getattr(msg, "return_value", None)
+        content = getattr(rv, "content", None)
+        text = ""
+        is_error = False
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            parts = []
+            for part in content:
+                t = getattr(part, "text", None)
+                if t:
+                    parts.append(str(t))
+            text = "\n".join(parts)
+        if not text and rv is not None:
+            d = getattr(rv, "model_dump", None)
+            if callable(d):
+                try:
+                    text = json.dumps(d(), ensure_ascii=False)[:200]
+                except (TypeError, ValueError):
+                    text = ""
+        err = getattr(rv, "error", None)
+        if err:
+            is_error = True
+            text = (text + " " if text else "") + str(err)
+        return {"id": "", "role": "assistant", "created_at": _utc_now(),
+                "content": [{"type": "text",
+                             "text": f"[工具结果{'·错误' if is_error else ''}] "
+                                     f"{text[:120] or '（空）'}"}]}
+
+    def _flush(self) -> list[dict]:
+        ops: list[dict] = []
+        if self._think:
+            think = "\n".join(self._think).strip()
+            if think:
+                ops.append({"op": "frame.upsert", "frame": {
+                    "kind": "think", "text": think}})
+        if self._text:
+            text = "".join(self._text).strip()
+            if text:
+                ops.append({"op": "frame.upsert", "frame": {
+                    "kind": "text", "text": text}})
+        for tool in self._tools:
+            ops.append({"op": "frame.upsert", "frame": {"kind": "tool",
+                                                        "text": tool}})
+        body = "\n".join(o["frame"]["text"] for o in ops
+                         if o.get("op") == "frame.upsert")
+        if body:
+            rec = {"id": "", "role": "assistant", "created_at": _utc_now(),
+                   "content": [{"type": "text", "text": body}]}
+            ops.append(rec)
+        ops.append({"op": "turn.upsert", "turn": {"state": "completed"}})
+        self._reset()
+        return ops
+
+    def _reset(self) -> None:
+        self._text = []
+        self._think = []
+        self._tools = []
+
+
+def _dump(msg) -> dict:
+    try:
+        return msg.model_dump()
+    except Exception:
+        return {"type": type(msg).__name__}
+
+
+def _is_cancelled(e: BaseException) -> bool:
+    if type(e).__name__ == "RunCancelled":
+        return True
+    return isinstance(e, asyncio.CancelledError)
+
+
+def _is_approval_request(msg) -> bool:
+    return type(msg).__name__ == "ApprovalRequest" or hasattr(msg, "resolve") \
+        and hasattr(msg, "tool_call_id")
+
+
+def _inject_prefix(content: list) -> list:
+    """给注入消息加前导标记（取首个 text 块前置，无 text 块则插入）。"""
+    out = list(content)
+    for i, block in enumerate(out):
+        if isinstance(block, dict) and block.get("type") == "text":
+            out[i] = {**block, "text": STEER_MARK + block.get("text", "")}
+            return out
+    out.insert(0, {"type": "text", "text": STEER_MARK})
+    return out
+
+
+class KimiSdkRegistry:
+    """与 KimiRegistry/Registry 同形：get/busy/sessions/pending_interaction。"""
+
+    def __init__(self):
+        self.sessions: dict[str, KimiSdkSession] = {}
+
+    def get(self, session_id: str) -> KimiSdkSession:
+        s = self.sessions.get(session_id)
+        if not s:
+            s = KimiSdkSession(session_id)
+            self.sessions[session_id] = s
+        return s
+
+    def busy(self, session_id: str) -> bool:
+        s = self.sessions.get(session_id)
+        return bool(s and s.busy)
+
+    def pending_interaction(self, session_id: str) -> str:
+        s = self.sessions.get(session_id)
+        if not s:
+            return "none"
+        if s.pending_approvals:
+            return "approval"
+        if s.pending_questions:
+            return "question"
+        return "none"
+
+
+registry = KimiSdkRegistry()

@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "plan-v1",
+  "title": "Task Ledger Plan v1",
+  "type": "object",
+  "required": ["plan_id", "revision", "objective", "mode", "risk", "stages"],
+  "additionalProperties": true,
+  "properties": {
+    "plan_id": {"type": "string", "minLength": 1},
+    "revision": {"type": "integer", "minimum": 1},
+    "objective": {"type": "string", "minLength": 1},
+    "mode": {"enum": ["M0", "M1", "M2", "M3"]},
+    "risk": {"enum": ["low", "medium", "high"]},
+    "defaults": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "judge": {"type": "string"},
+        "gates": {"type": "array", "items": {"type": "string"}},
+        "repo": {"type": "string"},
+        "branch_base": {"type": "string"},
+        "g0_command": {"type": "string"}
+      }
+    },
+    "stages": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["key", "objective"],
+        "additionalProperties": true,
+        "properties": {
+          "key": {"type": "string", "minLength": 1},
+          "objective": {"type": "string", "minLength": 1},
+          "backend": {"type": "string"},
+          "host": {"type": "string"},
+          "allowed_paths": {"type": "array", "items": {"type": "string"}},
+          "prompt": {"type": "string"},
+          "depends_on": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["stage", "condition"],
+              "additionalProperties": true,
+              "properties": {
+                "stage": {"type": "string", "minLength": 1},
+                "condition": {"enum": ["completed", "gates_passed", "merged"]},
+                "required_gates": {"type": "array", "items": {"type": "string"}}
+              }
+            }
+          },
+          "contract_overrides": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "judge": {"type": "string"},
+              "gates": {"type": "array", "items": {"type": "string"}},
+              "repo": {"type": "string"},
+              "branch_base": {"type": "string"},
+              "g0_command": {"type": "string"}
+            }
+          },
+          "acceptance": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    },
+    "global_constraints": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "max_parallelism": {"type": "integer", "minimum": 1},
+        "require_human_approval": {"type": "boolean"}
+      }
+    },
+    "failure_policy": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "max_replans": {"type": "integer", "minimum": 0},
+        "on_dependency_failure": {
+          "enum": ["block", "cancel_descendants", "continue_with_warning", "skip_optional"]
+        }
+      }
+    }
+  }
+}
