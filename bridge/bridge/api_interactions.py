@@ -38,12 +38,32 @@ def _clean(entry: dict, keys=_INTERNAL_KEYS) -> dict:
 
 # ---------- interactions：pending 审批+问答合并视图 ----------
 
+def _canon(session_id: str) -> str:
+    from .api_sessions import _canon_sid
+    return _canon_sid(session_id)
+
+
 @router.get("/{session_id}/interactions")
 def list_interactions(session_id: str, status: str = Query("")):
     if status != "pending":
         return envelope({"items": []})
+    session_id = _canon(session_id)
     sess = _registry().sessions.get(session_id)
     if not sess:
+        # HOTFIX 2026-11-28：native 会话的 pending interactions 由原生服务
+        # 持有——registry 无档时透传原生（此前恒空，native 审批/问答卡在
+        # app 完全不可见、无法选择，owner 75a4a89e 实证）。
+        if backend.is_kimi():
+            from . import kimi_native_proxy as _knp
+            items = []
+            for it in _knp.list_interactions(session_id):
+                items.append({
+                    "interaction_id": it.get("interaction_id", ""),
+                    "kind": it.get("kind", "approval"),
+                    "request": it.get("request") or {},
+                    "created_at": it.get("created_at", ""),
+                })
+            return envelope({"items": items})
         return envelope({"items": []})
     items = []
     for e in getattr(sess, "pending_approvals", {}).values():
@@ -67,6 +87,7 @@ def list_interactions(session_id: str, status: str = Query("")):
 def respond_interaction(session_id: str, interaction_id: str, body: dict):
     """2.7.0 统一响应入口：body 带 kind（approval/question），
     按 id 实际归属分派（kind 缺失时兜底）。"""
+    session_id = _canon(session_id)
     sess = _registry().sessions.get(session_id)
     pending_q = getattr(sess, "pending_questions", {}) if sess else {}
     pending_a = getattr(sess, "pending_approvals", {}) if sess else {}
@@ -75,6 +96,12 @@ def respond_interaction(session_id: str, interaction_id: str, body: dict):
     elif interaction_id in pending_a:
         ok = sess.decide_approval(interaction_id,
                                   (body or {}).get("decision") == "approved")
+    elif backend.is_kimi() and not sess:
+        # native 会话：应答透传原生（body 与原生 2.7.0 同构：kind+decision/answers）
+        from . import kimi_native_proxy as _knp
+        _st, _resp = _knp.respond_interaction(session_id, interaction_id,
+                                              body or {})
+        ok = _st == 200 and (_resp.get("code") in (0, None))
     elif (body or {}).get("kind") == "question":
         ok = False
     else:
@@ -99,6 +126,30 @@ def _to_turn_item(entry: dict) -> dict:
             fid = (b.get("source") or {}).get("file_id", "")
             if fid:
                 attachments.append({"kind": "image", "file_id": fid})
+    # 2026-11-28 渲染分层根治：thinking/tool 不再压平成 assistant_message
+    # （owner 实证"操作过程/工具调用与正文无分别，很混乱"）——桌面端按
+    # thinking 折叠、tool_call 卡片呈现（parseTurnsPage 已支持），安卓端
+    # 丢弃非 user/assistant 项（只见干净正文）。原生 2.7.0 同语义
+    # （其 type=reasoning/tool_call，此处按客户端已实现的字面量下发）。
+    if role == "thinking":
+        return {
+            "item_id": entry.get("id", ""),
+            "type": "thinking",
+            "text": "\n".join(text_parts),
+            "created_at": entry.get("created_at", ""),
+        }
+    if role == "tool":
+        done = bool(entry.get("tool_done", True))
+        return {
+            "item_id": entry.get("id", ""),
+            "type": "tool_call",
+            "text": "\n".join(text_parts),
+            "created_at": entry.get("created_at", ""),
+            "name": entry.get("tool_name", ""),
+            "tool_name": entry.get("tool_name", ""),
+            "tool_done": done,
+            "status": "ended" if done else "running",
+        }
     return {
         "item_id": entry.get("id", ""),
         "type": "user_message" if role == "user" else "assistant_message",

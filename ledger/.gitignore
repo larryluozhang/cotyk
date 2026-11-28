@@ -20,3 +20,7 @@ data/shadow/
 
 # 运行时配置（含 token 映射与飞书凭证）：各副本本地维护，不入库
 data/runner.json
+# 运行时数据（v0.3.0 误入库事故根治）：realm 运行时/热修日志/资源注册表
+data/realms/
+data/hotfixes.log
+data/resource_registry.json

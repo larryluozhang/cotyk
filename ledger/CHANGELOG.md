@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-11-29
+
+### Added
+- 加桥向导 SSH 代装：POST /api/v1/admin/bridge-install-remote（SSH 白名单校验+异步 job+审计）+ 管理台「直接安装」按钮（bridge-ssh-push-01）
+
 ## [0.2.0] - 2026-11-28
 
 ### Added

@@ -839,3 +839,94 @@ def get_model_catalog(
         principal: dict = Depends(require_caps('admin.ops'))) -> dict:
     """模型目录：从网关拉可用模型（300s 缓存；失败降级上次缓存标 stale）。"""
     return _vc.fetch_model_catalog(gateway_url=gateway_url, force=force)
+
+
+# ---------- DEPLOY-UX C 段：服务端代跑桥安装（SSH 可达时的一键远程安装） ----------
+#
+# job 状态存进程级内存 dict（见 bridge_admin 注释）：重启即丢，前端按 404
+# 回落到「复制命令手动执行」。install_token 只在签发响应与目标机命令里出现。
+
+
+class BridgeInstallRemoteBody(BaseModel):
+    bridge_id: str
+    ssh_host: str
+    os: str = "linux"
+    cli: str = "claude"
+    port: int = 9100
+    endpoint: Optional[str] = None
+    dry_run: bool = False
+
+    @field_validator("bridge_id")
+    @classmethod
+    def _bridge_id_safe(cls, v: str) -> str:
+        return _validate_bridge_id(v)
+
+    @field_validator("cli")
+    @classmethod
+    def _cli_allowlist(cls, v: str) -> str:
+        if v not in ("claude", "codex", "kimi"):
+            raise ValueError("cli 只允许 claude/codex/kimi")
+        return v
+
+    @field_validator("os")
+    @classmethod
+    def _os_allowlist(cls, v: str) -> str:
+        if v not in ("linux", "mac", "windows"):
+            raise ValueError("os 只允许 linux/mac/windows")
+        return v
+
+    @field_validator("port")
+    @classmethod
+    def _port_range(cls, v: int) -> int:
+        if not (1 <= v <= 65535):
+            raise ValueError("port 须在 1-65535")
+        return v
+
+
+def _install_defaults(body: BridgeInstallRemoteBody) -> tuple[str, str, str]:
+    """registry/realm/endpoint 的服务端默认（与向导 JS 同源逻辑）。"""
+    registry = os.environ.get("LEDGER_REGISTRY_URL", "http://localhost:9400")
+    realm = "realm-6b1f2a5e-8c4d-4f9e-9a7b-2d3c4e5f6a7b"
+    try:
+        from ledger.core import Ledger
+        row = Ledger(_db_path()).conn.execute(
+            "SELECT realm_id FROM realm_state LIMIT 1").fetchone()
+        if row and row["realm_id"]:
+            realm = row["realm_id"]
+    except Exception:
+        pass
+    endpoint = body.endpoint or f"http://{body.ssh_host}:{body.port}"
+    return registry, realm, endpoint
+
+
+@router.post("/bridge-install-remote")
+def bridge_install_remote(
+        body: BridgeInstallRemoteBody,
+        principal: dict = Depends(require_caps('admin.ops'))) -> dict:
+    """服务端代跑桥安装：dry_run=true 只探测 SSH 可达性（白名单+握手）。
+
+    非 dry_run 时：签发一次性 install_token（不落库/不落审计正文），经
+    `ssh -o BatchMode=yes <ssh_host> <cmd>` 异步代跑安装，返回 job_id。
+    ssh_host 双重白名单（字符集 + ~/.ssh/config Host 列表），注入一律 400。
+    """
+    if body.dry_run:
+        return _bridge_call(_ba.remote_install_probe, body.ssh_host)
+    registry, realm, endpoint = _install_defaults(body)
+    install_token = secrets.token_urlsafe(32)
+    result = _bridge_call(
+        _ba.start_remote_install, body,
+        actor=principal.get("principal_id") or "", db_path=_db_path(),
+        install_token=install_token, registry=registry, realm=realm,
+        script_url="/static/install-bridge.sh", endpoint=endpoint)
+    # token 仅此一次随响应回显（供需要时人工核对）；服务端不保存明文。
+    result["install_token"] = install_token
+    result["token_hint"] = install_token[:6] + "…"
+    return result
+
+
+@router.get("/bridge-install-remote/{job_id}")
+def bridge_install_remote_status(
+        job_id: str,
+        principal: dict = Depends(require_caps('admin.ops'))) -> dict:
+    """回报代装 job：{status, tail(≤2KB), bridge_online}；token 永不出现。"""
+    return _bridge_call(_ba.get_remote_install, job_id)

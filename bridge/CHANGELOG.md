@@ -4,6 +4,24 @@
 
 ## Unreleased
 
+## 1.2.0 (2026-11-29)
+- native 忙闲 watcher：原生 activity 翻面合成 claude 同款 WS work_changed 推送——app 目录徽章秒级实时（native-ws-watch-01，app 端零改动）
+- turns 聚合保留 thinking/tool_call 类型（操作过程与正文分层渲染）
+- interactions/prompts 原生透传（native 审批卡/活跃 prompt app 可见）
+- kimi 裸 uuid 归一 session_ 正典 id（孪生会话消息黑洞根治）
+- dist 构建链四处实证修复
+
+
+### Added
+- native 会话忙闲 watcher（kimi-native-watcher-01）：桥启动后台 asyncio 任务
+  （仅 backend.is_kimi() 时启用）每 3~5s 取原生全量 activity 快照，与上一
+  快照 diff，会话 activity 翻面（idle↔非 idle）即经 hub.work_changed 合成
+  与 claude 款逐字段一致的 WS work_changed 推送——app 目录徽章实时翻面，
+  修复"对话显示思考中了，目录还是空闲"（native 忙闲原由原生守护进程持有，
+  桥只是旁观者，目录徽章只能靠列表轮询最长 5 分钟翻面）。原生不可达指数
+  退避（3s 起步翻倍，上限 60s）+ warn 日志节流（每分钟至多 1 条），恢复
+  自动回正常节奏；桥关闭 stop() 干净取消。app 端零改动。
+
 ## 1.1.0 (2026-11-28)
 
 ### Added

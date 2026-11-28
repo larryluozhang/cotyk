@@ -141,10 +141,18 @@
               <option value="windows">Windows（WSL/Git Bash 指引）</option></select></div>
           <div class="field"><label for="bw-cli">桥 CLI</label>
             <select id="bw-cli"><option value="claude">claude</option><option value="codex">codex</option><option value="kimi">kimi</option></select></div>
+          <div class="field"><label for="bw-ssh-host">SSH 主机（可选，代跑安装用）</label>
+            <input id="bw-ssh-host" placeholder="服务端 ~/.ssh/config 的 Host 别名，如 mac" maxlength="255">
+            <span class="hint">填了会自动探测可达性；可达则出现「直接安装」按钮，无需碰目标机终端</span></div>
         </div>
         <div class="form-actions">
           <button class="act" id="bw-generate">生成一键安装命令</button>
           <span class="muted">POST /api/v1/admin/bridge-install-token · 需要 admin.ops</span></div>
+        <div id="bw-remote" class="hidden">
+          <div class="row"><span id="bw-ssh-status" class="muted"></span></div>
+          <div class="row"><button class="act" id="bw-remote-install" disabled>直接安装（服务端代跑）</button>
+            <span class="muted">POST /api/v1/admin/bridge-install-remote · SSH 可达时无需碰目标机</span></div>
+        </div>
         <div id="bw-error" class="notice err hidden" role="alert"></div>
       </div>
       <div id="bw-step-2" class="hidden">
@@ -153,6 +161,10 @@
           <button class="act" id="bw-copy">复制命令</button></div>
         <div class="row"><label><input type="checkbox" id="bw-qr-toggle"> 显示终端二维码（手机/平板扫码粘贴）</label></div>
         <div id="bw-qr" class="hidden"></div>
+        <div id="bw-remote-progress" class="hidden">
+          <p class="muted">服务端代跑安装中（输出尾部实时刷新）：</p>
+          <div class="row"><code id="bw-remote-log" class="bw-cmd" style="max-height:180px;overflow:auto"></code></div>
+        </div>
         <div class="form-actions">
           <button class="act" id="bw-wait">我已执行，等待该桥上线</button>
           <span id="bw-wait-status" class="muted"></span></div>
@@ -2822,7 +2834,7 @@ async function loadBridgeAudit(){
   } catch(e) {}
 }
 // DEPLOY-UX B 段：添加桥向导。命令生成完全走服务端契约，前端不保存 install_token。
-let bwState = { bridgeId: '', installToken: '', cmd: '', waitTimer: null, waitDeadline: 0, refreshTimer: null };
+let bwState = { bridgeId: '', installToken: '', cmd: '', waitTimer: null, waitDeadline: 0, refreshTimer: null, probeTimer: null, jobTimer: null, jobId: null, sshReachable: false };
 const BW_ID_RE = /^[A-Za-z0-9:_-]{1,64}$/;
 
 function bwEl(id){ return document.getElementById(id); }
@@ -2835,11 +2847,18 @@ function openBridgeWizard(){
   bwEl('bw-step-1').classList.remove('hidden');
   bwEl('bw-step-2').classList.add('hidden');
   bwEl('bw-error').classList.add('hidden');
+  bwEl('bw-remote').classList.add('hidden');
+  bwEl('bw-remote-progress').classList.add('hidden');
+  bwEl('bw-remote-log').textContent = '';
+  bwEl('bw-remote-install').disabled = true;
+  bwEl('bw-ssh-status').textContent = '';
   bwStopWaiting();
+  bwStopRemote();
 }
 function closeBridgeWizard(){
   document.getElementById('bridge-wizard').classList.add('hidden');
   bwStopWaiting();
+  bwStopRemote();
   if (bwState.bridgeId) { loadBridgeAdmin(); loadBridgeAudit(); }
 }
 function bridgeInstallCommand(d){
@@ -2998,10 +3017,124 @@ function consumeNewBridge(bridgeId){
 function bridgeNewBadge(bridgeId){
   return consumeNewBridge(bridgeId) ? ' <span class="badge ok">新</span>' : '';
 }
+// DEPLOY-UX C 段：SSH 可达 → 服务端代跑安装（一键，无需碰目标机终端）。
+// dry_run=true 只探测可达性（不签发 token、不执行）；可达显示「直接安装」，
+// 不可达回落复制命令模式。install_token 仍由服务端注入远程命令，前端不保存。
+const BW_SSH_HOST_RE = /^[A-Za-z0-9._-]{1,255}$/;
+
+function bwStopRemote(){
+  if (bwState.probeTimer) { clearTimeout(bwState.probeTimer); bwState.probeTimer = null; }
+  if (bwState.jobTimer) { clearTimeout(bwState.jobTimer); bwState.jobTimer = null; }
+  bwState.jobId = null;
+  bwState.sshReachable = false;
+}
+function bwScheduleProbe(){
+  bwStopRemote();
+  const host = bwEl('bw-ssh-host').value.trim();
+  const panel = bwEl('bw-remote');
+  const btn = bwEl('bw-remote-install');
+  if (!host) { panel.classList.add('hidden'); return; }
+  if (!BW_SSH_HOST_RE.test(host)) {
+    panel.classList.remove('hidden');
+    bwEl('bw-ssh-status').textContent = 'SSH 主机名只允许 [A-Za-z0-9._-]';
+    btn.disabled = true;
+    bwState.sshReachable = false;
+    return;
+  }
+  panel.classList.remove('hidden');
+  bwEl('bw-ssh-status').textContent = '探测服务端到 ' + host + ' 的 SSH 可达性…';
+  btn.disabled = true;
+  bwState.probeTimer = setTimeout(probeRemoteInstall, 400); // 输入防抖
+}
+async function probeRemoteInstall(){
+  const host = bwEl('bw-ssh-host').value.trim();
+  if (!BW_SSH_HOST_RE.test(host)) return;
+  const btn = bwEl('bw-remote-install');
+  try {
+    const d = await api('/api/v1/admin/bridge-install-remote', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({bridge_id: bwEl('bw-bridge-id').value.trim() || 'probe:probe',
+        ssh_host: host, os: bwEl('bw-os').value, cli: bwEl('bw-cli').value,
+        dry_run: true})
+    });
+    bwState.sshReachable = !!d.reachable;
+    if (d.reachable) {
+      bwEl('bw-ssh-status').textContent = host + ' SSH 可达：可直接安装，无需碰目标机终端';
+      btn.disabled = false;
+    } else {
+      bwEl('bw-ssh-status').textContent = host + ' 不可达（' + (d.reason || '未知原因') + '），请用下方复制命令模式';
+      btn.disabled = true;
+    }
+  } catch(e) {
+    bwState.sshReachable = false;
+    btn.disabled = true;
+    if (e.message === '400' && e.detail && e.detail.code === 'ssh_host_not_whitelisted') {
+      bwEl('bw-ssh-status').textContent = host + ' 不在服务端 ~/.ssh/config 白名单，请用复制命令模式';
+    } else if (e.message !== '401' && e.message !== '403') {
+      bwEl('bw-ssh-status').textContent = '探测失败，请用复制命令模式';
+    }
+  }
+}
+async function startRemoteInstall(){
+  const btn = bwEl('bw-remote-install');
+  const bridgeId = bwEl('bw-bridge-id').value.trim();
+  if (!BW_ID_RE.test(bridgeId)) {
+    bwEl('bw-error').textContent = 'bridge_id 只允许 [A-Za-z0-9:_-] 且 ≤64 字符';
+    bwEl('bw-error').classList.remove('hidden');
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const d = await api('/api/v1/admin/bridge-install-remote', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({bridge_id: bridgeId, ssh_host: bwEl('bw-ssh-host').value.trim(),
+        os: bwEl('bw-os').value, cli: bwEl('bw-cli').value,
+        endpoint: bwEl('bw-endpoint').value.trim() || undefined})
+    });
+    bwState.jobId = d.job_id;
+    bwState.bridgeId = d.bridge_id;
+    bwEl('bw-step-1').classList.add('hidden');
+    bwEl('bw-step-2').classList.remove('hidden');
+    bwEl('bw-remote-progress').classList.remove('hidden');
+    bwEl('bw-remote-log').textContent = '已受理 job ' + d.job_id + '（' + d.command_summary + '）\n等待目标机输出…\n';
+    pollRemoteInstall();
+  } catch(e) {
+    btn.disabled = bwState.sshReachable;
+    if (e.message !== '401' && e.message !== '403') {
+      bwEl('bw-error').textContent = '代跑失败：' + ((e.detail && JSON.stringify(e.detail)) || e.message);
+      bwEl('bw-error').classList.remove('hidden');
+    }
+  }
+}
+async function pollRemoteInstall(){
+  if (!bwState.jobId) return;
+  try {
+    const d = await api('/api/v1/admin/bridge-install-remote/' + bwState.jobId);
+    const log = bwEl('bw-remote-log');
+    if (d.tail) log.textContent = d.tail;
+    if (d.status === 'running') {
+      log.scrollTop = log.scrollHeight;
+      bwState.jobTimer = setTimeout(pollRemoteInstall, 2000);
+      return;
+    }
+    if (d.status === 'done') {
+      log.textContent = (d.tail ? d.tail + '\n' : '') + '[完成] 安装命令已在目标机执行' + (d.bridge_online ? '，桥已上线' : '');
+      // 复用现有「等待上线」流程确认注册表心跳
+      startBridgeWait();
+      return;
+    }
+    log.textContent = (d.tail ? d.tail + '\n' : '') + '[失败] ' + (d.error || '未知原因') + '\n可改用复制命令模式手动执行';
+  } catch(e) {
+    bwEl('bw-remote-log').textContent = 'job 状态查询失败（服务重启会丢 job，属预期）：' + e.message + '\n可改用复制命令模式手动执行';
+  }
+}
+
 bwEl('bw-generate').addEventListener('click', generateBridgeCommand);
 bwEl('bw-copy').addEventListener('click', copyBridgeCommand);
 bwEl('bw-wait').addEventListener('click', startBridgeWait);
 bwEl('bw-qr-toggle').addEventListener('change', renderBridgeQr);
+bwEl('bw-ssh-host').addEventListener('input', bwScheduleProbe);
+bwEl('bw-remote-install').addEventListener('click', startRemoteInstall);
 
 // ADR-DEVICE-ENROLLMENT-001：添加设备（统一设备入网协议）
 let dvState = { sessionId: '', code: '', link: '', qrText: '', countdownTimer: null, expiresAt: 0 };

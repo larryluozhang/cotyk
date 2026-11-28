@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shlex
 import subprocess
 import threading
@@ -430,3 +431,325 @@ def federation(conn, clients: dict | None = None) -> dict:
             "devices": devices, "bridges": bridges,
             "device_count": len(devices), "paired_device_count": paired,
             "read_only": True, "generated_at": _now()}
+
+
+
+# ---------- DEPLOY-UX C 段：服务端代跑桥安装（SSH 可达时的一键远程安装） ----------
+#
+# 安全红线：
+# - ssh_host 只允许 [A-Za-z0-9._-] 且必须命中服务端 ~/.ssh/config 的 Host
+#   白名单（任意主机一律 400，绝不代连未知目标）；
+# - ssh 命令永远以参数数组传递（shell=False），ssh_host 永远不会变成 shell 代码；
+# - install_token 只出现在发往目标机的那一条远程命令里：审计正文、job 状态、
+#   异常消息一律不得包含它（见 _scrub_token 的兜底脱敏）。
+#
+# job 状态保存在本模块的进程级内存 dict：重启即丢（可接受——安装 job 寿命为
+# 分钟级；丢后前端按 404 回落到「复制命令手动执行」流程，审计仍保留最终结果）。
+
+REMOTE_INSTALL_OSES = ("linux", "mac", "windows")
+SSH_HOST_RE = re.compile(r"[A-Za-z0-9._-]{1,255}")
+SSH_CONFIG_PATH = Path.home() / ".ssh" / "config"
+# 远程安装最坏情况（下载/包管理器）放宽到 300s；探测 8s 足够一次握手。
+REMOTE_INSTALL_TIMEOUT_S = 300.0
+SSH_PROBE_TIMEOUT_S = 8.0
+_TAIL_LIMIT = 2048          # 回报输出尾部上限（2KB）
+_SSH_TAIL_KEEP = 256        # 失败原因引用上限
+
+_install_jobs: dict[str, dict] = {}
+_install_jobs_lock = threading.Lock()
+
+
+def ssh_config_hosts(path: Path | None = None) -> set[str]:
+    """解析 ssh config 的 Host 白名单；通配符行（含 * 或 ?）不参与匹配。
+
+    白名单语义：只有被显式列名的 Host 才允许代装——通配行是配置便利，
+    不能当作「任意主机皆可连」的授权。
+    """
+    path = path or SSH_CONFIG_PATH
+    hosts: set[str] = set()
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return hosts
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        if parts and parts[0].lower() == "host":
+            for name in parts[1:]:
+                if name and not name.startswith("!") and "*" not in name \
+                        and "?" not in name:
+                    hosts.add(name)
+    return hosts
+
+
+def _scrub_token(text: str, install_token: str) -> str:
+    """任何对外可见文本的兜底脱敏：token 绝不进状态/审计/日志。"""
+    return text.replace(install_token, "<redacted>") if install_token else text
+
+
+def _tail(text: str, limit: int = _TAIL_LIMIT) -> str:
+    return text[-limit:] if len(text) > limit else text
+
+
+def build_remote_install_command(*, bridge_id: str, os_name: str, cli: str,
+                                 endpoint: str, script_url: str, registry: str,
+                                 realm: str, install_token: str,
+                                 host_name: str = "") -> tuple[str, str]:
+    """组装经 ssh 远端执行的安装命令，返回 (审计安全摘要, 远端命令串)。
+
+    远端命令作为 ssh 的单个参数传输（ssh 在目标机用登录 shell 解释它，
+    这是唯一一层 shell）；所有插值先过白名单校验或 shlex.quote，且
+    ssh_host 永不参与该串拼接（它只作为 argv 数组里的独立元素）。
+    linux/mac → install-bridge.sh；windows → install-bridge.ps1 -SkipFirewall。
+    """
+    if os_name == "windows":
+        # 经绝对 URL 下载 ps1 到临时文件再 -File 执行（docs/Windows软件远程安装SOP：
+        # 复杂 PowerShell 必须落 .ps1 再 -File，多层内联引号必碎）。ps1 由部署层
+        # 与 install-bridge.sh 同源暴露（/static/install-bridge.ps1）。
+        ps_url = script_url.replace(".sh", ".ps1").replace("'", "''")
+        esc = lambda v: v.replace("'", "''")
+        remote = ("powershell -NoProfile -ExecutionPolicy Bypass -Command \""
+                  "$f = Join-Path $env:TEMP 'install-bridge.ps1'; "
+                  "iwr -UseBasicParsing -Uri '" + ps_url + "' -OutFile $f; "
+                  "& $f -BridgeId '" + esc(bridge_id) + "'"
+                  " -Cli '" + esc(cli) + "'"
+                  " -Endpoint '" + esc(endpoint) + "'"
+                  " -InstallToken '" + esc(install_token) + "'"
+                  " -SkipFirewall\"")
+        summary = ("install-bridge.ps1 -BridgeId " + bridge_id
+                   + " -Cli " + cli + " -SkipFirewall")
+        return summary, remote
+    remote = ("curl -sSf " + shlex.quote(script_url) + " | bash -s --"
+              + " --bridge-id " + shlex.quote(bridge_id)
+              + " --cli " + shlex.quote(cli)
+              + " --registry " + shlex.quote(registry)
+              + " --realm " + shlex.quote(realm)
+              + " --endpoint " + shlex.quote(endpoint)
+              + " --install-token " + shlex.quote(install_token))
+    summary = ("install-bridge.sh --bridge-id " + bridge_id
+               + " --cli " + cli + " --endpoint " + endpoint)
+    if host_name:
+        remote += " --host-name " + shlex.quote(host_name)
+        summary += " --host-name " + host_name
+    return summary, remote
+
+
+def _default_probe(ssh_host: str) -> tuple[bool, str]:
+    """真实 SSH 可达性探测（BatchMode 禁交互，不会卡在密码提示）。"""
+    try:
+        proc = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+             ssh_host, "hostname"],
+            capture_output=True, text=True, timeout=SSH_PROBE_TIMEOUT_S,
+            check=False, shell=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"SSH 探测失败: {type(exc).__name__}"
+    if proc.returncode != 0:
+        return False, _tail((proc.stderr or proc.stdout or "ssh 不可达").strip(),
+                            _SSH_TAIL_KEEP)
+    return True, ""
+
+
+def _default_runner(ssh_host: str, remote_cmd: str, timeout: float
+                    ) -> tuple[int, str, str]:
+    """真实代跑：argv 数组 + shell=False；ssh_host 永远只是独立参数。"""
+    try:
+        proc = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", ssh_host, remote_cmd],
+            capture_output=True, text=True, timeout=timeout,
+            check=False, shell=False)
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", f"安装超时（>{int(timeout)}s），请到目标机确认现场"
+    except OSError as exc:
+        return 127, "", f"ssh 启动失败: {type(exc).__name__}"
+
+
+def _default_online_check(bridge_id: str, *, registry: str, realm: str) -> bool:
+    """上线判定：轮询注册表心跳（与向导「等待上线」同一事实源）。
+
+    任何异常一律视作未上线，绝不把网络抖动误报成桥已就绪。
+    """
+    import urllib.request
+    url = registry.rstrip("/") + "/api/v1/realms/" + realm + "/bridges"
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            data = json.loads(r.read().decode())
+        items = data.get("items") or data.get("bridges") or []
+        return any((b.get("bridge_id") or "") == bridge_id for b in items)
+    except Exception:
+        return False
+
+
+def _audit_install(db_path: str, *, actor: str, bridge_id: str, ssh_host: str,
+                   event_type: str, payload: dict,
+                   install_token: str = "") -> str:
+    """代装审计（best-effort）：token 永不入审计正文，失败不吞主流程结果。"""
+    from ledger.api import _connect_rw
+    conn = _connect_rw(db_path)
+    try:
+        safe = {k: v for k, v in payload.items() if k != "install_token"}
+        for key, value in list(safe.items()):
+            if isinstance(value, str):
+                safe[key] = _scrub_token(value, install_token)
+        safe["ssh_host"] = ssh_host
+        event_id = _audit(conn, bridge_id, actor, event_type, safe)
+        conn.commit()
+        return event_id
+    finally:
+        conn.close()
+
+
+def _job_view(job: dict, *, online: bool | None = None) -> dict:
+    return {"job_id": job["job_id"], "bridge_id": job["bridge_id"],
+            "ssh_host": job["ssh_host"], "os": job["os"], "cli": job["cli"],
+            "status": job["status"], "tail": job["tail"],
+            "error": job["error"],
+            "bridge_online": job["bridge_online"] if online is None else online,
+            "started_at": job["started_at"], "finished_at": job["finished_at"]}
+
+
+def _finish_job(db_path: str, job: dict, *, status: str, tail: str,
+                error: str, actor: str, bridge_online: bool = False) -> None:
+    with _install_jobs_lock:
+        job["status"] = status
+        job["tail"] = tail
+        job["error"] = error
+        job["bridge_online"] = bridge_online
+        job["finished_at"] = _now()
+    _audit_install(db_path, actor=actor, bridge_id=job["bridge_id"],
+                   ssh_host=job["ssh_host"],
+                   event_type="bridge_admin.remote_install." + status,
+                   payload={"job_id": job["job_id"], "status": status,
+                            "tail": tail, "error": error,
+                            "bridge_online": bridge_online},
+                   install_token=job["install_token"])
+
+
+def _remote_install_worker(job: dict, *, actor: str, db_path: str,
+                           runner, online_check) -> None:
+    """后台线程：执行远程安装并回报上线状态。任何路径都不落 token。"""
+    install_token = job["install_token"]
+    try:
+        rc, out, err = runner(job["ssh_host"], job["remote_cmd"],
+                              REMOTE_INSTALL_TIMEOUT_S)
+        tail = _tail(_scrub_token(((out or "") + ("\n" + err if err else ""))
+                                  .strip(), install_token))
+        if rc != 0:
+            _finish_job(db_path, job, status="failed", tail=tail,
+                        error=f"远程安装退出码 {rc}", actor=actor)
+            return
+        online = bool(online_check())
+        _finish_job(db_path, job, status="done", tail=tail, error="",
+                    actor=actor, bridge_online=online)
+    except Exception as exc:  # 兜底：worker 线程绝不能无声死掉
+        _finish_job(db_path, job, status="failed", tail="",
+                    error=f"worker 异常: {type(exc).__name__}", actor=actor)
+
+
+def _validate_remote_target(ssh_host: str) -> str:
+    """ssh_host 双重闸：字符白名单 + ~/.ssh/config Host 白名单。"""
+    ssh_host = (ssh_host or "").strip()
+    if not SSH_HOST_RE.fullmatch(ssh_host):
+        raise BridgeAdminError(400, "invalid_ssh_host",
+                               "ssh_host 只允许 [A-Za-z0-9._-] 且 ≤255 字符")
+    if ssh_host not in ssh_config_hosts():
+        raise BridgeAdminError(
+            400, "ssh_host_not_whitelisted",
+            f"ssh_host 不在服务端 ~/.ssh/config 白名单内（{ssh_host}）；"
+            "请先配置免密 Host 或改用复制命令模式")
+    return ssh_host
+
+
+def remote_install_probe(ssh_host: str, *, prober=None) -> dict:
+    """dry_run 探测：只验证白名单 + SSH 可达性，不签发 token、不执行安装。"""
+    ssh_host = _validate_remote_target(ssh_host)
+    prober = prober or _default_probe
+    ok, reason = prober(ssh_host)
+    return {"ssh_host": ssh_host, "reachable": ok, "reason": reason,
+            "dry_run": True}
+
+
+def start_remote_install(body, *, actor: str, db_path: str,
+                         install_token: str, registry: str, realm: str,
+                         script_url: str, endpoint: str,
+                         prober=None, runner=None, online_check=None,
+                         host_name: str = "") -> dict:
+    """校验 → 探测 → 起后台 job；立即返回 job_id（进度走 get_remote_install）。"""
+    ssh_host = _validate_remote_target(body.ssh_host)
+    if body.os not in REMOTE_INSTALL_OSES:
+        raise BridgeAdminError(400, "invalid_os",
+                               "os 只允许 linux/mac/windows")
+    prober = prober or _default_probe
+    reachable, reason = prober(ssh_host)
+    if not reachable:
+        _audit_install(db_path, actor=actor, bridge_id=body.bridge_id,
+                       ssh_host=ssh_host,
+                       event_type="bridge_admin.remote_install.probe_failed",
+                       payload={"status": "probe_failed", "reason": reason},
+                       install_token=install_token)
+        raise BridgeAdminError(502, "ssh_unreachable",
+                               f"服务端到 {ssh_host} SSH 不可达: {reason}；"
+                               "请改用复制命令模式")
+
+    summary, remote_cmd = build_remote_install_command(
+        bridge_id=body.bridge_id, os_name=body.os, cli=body.cli,
+        endpoint=endpoint, script_url=script_url, registry=registry,
+        realm=realm, install_token=install_token, host_name=host_name)
+    job = {
+        "job_id": secrets.token_hex(8), "bridge_id": body.bridge_id,
+        "ssh_host": ssh_host, "os": body.os, "cli": body.cli,
+        "endpoint": endpoint, "status": "running",
+        "tail": "", "error": "", "bridge_online": False,
+        "started_at": _now(), "finished_at": None,
+        "install_token": install_token,   # 仅内存，绝不序列化
+        "remote_cmd": remote_cmd,
+        "command_summary": summary,       # 审计安全版（不含 token）
+    }
+    with _install_jobs_lock:
+        # 容量上限：进程级 dict 只留最近 100 个 job，防长驻进程内存膨胀
+        if len(_install_jobs) >= 100:
+            for stale in sorted(_install_jobs.values(),
+                                key=lambda j: j["started_at"])[:20]:
+                _install_jobs.pop(stale["job_id"], None)
+        _install_jobs[job["job_id"]] = job
+
+    check = online_check or (lambda: _default_online_check(
+        body.bridge_id, registry=registry, realm=realm))
+    thread = threading.Thread(
+        target=_remote_install_worker,
+        args=(job,), kwargs={"actor": actor, "db_path": db_path,
+                             "runner": runner or _default_runner,
+                             "online_check": check},
+        daemon=True, name=f"bridge-install-{job['job_id']}")
+    thread.start()
+    return {"job_id": job["job_id"], "status": "running",
+            "bridge_id": body.bridge_id, "ssh_host": ssh_host,
+            "command_summary": summary,
+            "notice": "install_token 仅注入目标机一次性命令，服务端不保存明文；"
+                      "轮询 GET /bridge-install-remote/{job_id} 看进度。"}
+
+
+def get_remote_install(job_id: str, *, online_check=None) -> dict:
+    """回报 job 状态；running 时顺带做一次实时上线探测（bridge_online）。"""
+    with _install_jobs_lock:
+        job = _install_jobs.get(job_id)
+        if job is None:
+            raise BridgeAdminError(
+                404, "job_not_found",
+                f"未知安装 job: {job_id}（job 存内存，服务重启即失效）")
+        view = _job_view(job)
+    if view["status"] == "running" and online_check is not None:
+        try:
+            view["bridge_online"] = bool(online_check())
+        except Exception:
+            pass
+    return view
+
+
+def reset_remote_install_jobs() -> None:
+    """测试隔离用：清空进程级 job 表。"""
+    with _install_jobs_lock:
+        _install_jobs.clear()

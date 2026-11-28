@@ -20,10 +20,12 @@ INSTALL_SH = ROOT / "scripts" / "install-bridge.sh"
 
 
 def admin_script():
+    # 管理台现有两个内联脚本：qrcode 库（块 1）+ 主逻辑（块 2）。
+    # 行为测试针对主逻辑（向导函数所在块），取最后一个脚本块。
     scripts = re.findall(r"<script>([\s\S]*?)</script>", INDEX.read_text())
-    if len(scripts) != 1:
-        raise AssertionError("管理台应有且只有一个内联脚本")
-    return scripts[0]
+    if not scripts:
+        raise AssertionError("管理台应至少有一个内联脚本")
+    return scripts[-1]
 
 
 class AdminJavaScriptTest(unittest.TestCase):
@@ -290,6 +292,77 @@ bwEl('bw-qr-toggle').checked = true;
 renderBridgeQr();
 assert.ok(bwEl('bw-qr').innerHTML.indexOf('复制') >= 0 || bwEl('bw-qr').textContent.indexOf('复制') >= 0,
   '二维码不可用必须回退提示：' + bwEl('bw-qr').innerHTML);
+""")
+
+    def test_remote_install_dry_run_reachable_shows_button(self):
+        # DEPLOY-UX C：dry_run 可达 → 显示「直接安装」按钮（不签发 token）
+        self.run_js(r"""
+queueFetch(200, {ssh_host:'mac', reachable:true, reason:'', dry_run:true});
+(async () => {
+  bwEl('bw-ssh-host').value = 'mac';
+  await probeRemoteInstall();
+  const calls = fetchCalls.filter(c => c.url === '/api/v1/admin/bridge-install-remote');
+  assert.strictEqual(calls.length, 1, 'dry_run 应恰好一次探测: ' + JSON.stringify(fetchCalls.map(c=>c.url)));
+  const body = JSON.parse(calls[0].opts.body);
+  assert.strictEqual(body.dry_run, true, '必须是 dry_run 探测');
+  assert.strictEqual(body.ssh_host, 'mac');
+  assert.strictEqual(bwState.sshReachable, true);
+  assert.strictEqual(bwEl('bw-remote-install').disabled, false, '可达应启用直接安装按钮');
+  assert.ok(bwEl('bw-ssh-status').textContent.indexOf('可达') >= 0);
+})();
+""")
+
+    def test_remote_install_dry_run_unreachable_falls_back(self):
+        # 不可达 → 按钮禁用 + 提示回落复制命令
+        self.run_js(r"""
+queueFetch(200, {ssh_host:'mac', reachable:false, reason:'Permission denied', dry_run:true});
+(async () => {
+  bwEl('bw-ssh-host').value = 'mac';
+  await probeRemoteInstall();
+  assert.strictEqual(bwState.sshReachable, false);
+  assert.strictEqual(bwEl('bw-remote-install').disabled, true);
+  assert.ok(bwEl('bw-ssh-status').textContent.indexOf('不可达') >= 0);
+})();
+""")
+
+    def test_remote_install_start_and_poll_done(self):
+        # 点「直接安装」→ 提交 job → 轮询到 done → 进入等待上线流程
+        self.run_js(r"""
+queueFetch(200, {job_id:'job123', status:'running', bridge_id:'mac:new1',
+  ssh_host:'mac', command_summary:'install-bridge.sh --bridge-id mac:new1',
+  install_token:'ONE_TIME', token_hint:'ONE_TI…', notice:'x'});
+(async () => {
+  bwEl('bw-ssh-host').value = 'mac';
+  bwState.sshReachable = true;
+  await startRemoteInstall();
+  assert.strictEqual(bwState.jobId, 'job123');
+  assert.strictEqual(bwEl('bw-step-2').classList.contains('hidden'), false);
+  assert.strictEqual(bwEl('bw-remote-progress').classList.contains('hidden'), false);
+  // 轮询到 done：注入 done 响应。桩里 setInterval 是 1ms 真实定时器，
+  // startBridgeWait 的 loadBridgeAdmin 会消费额外 fetch 响应；替换为 no-op，
+  // 只验证 done 状态被正确渲染进日志（等待上线流程由专项测试覆盖）。
+  startBridgeWait = () => {};
+  const log = bwEl('bw-remote-log');
+  queueFetch(200, {job_id:'job123', status:'done', tail:'install done',
+    error:'', bridge_online:false});
+  await pollRemoteInstall();
+  assert.ok(log.textContent.indexOf('完成') >= 0, 'done 后日志应标完成: ' + log.textContent);
+  assert.ok(log.textContent.indexOf('install done') >= 0, 'done 后日志应含 tail: ' + log.textContent);
+})();
+""")
+
+    def test_remote_install_failed_shows_tail(self):
+        # job failed → 日志带 tail 原因 + 回落提示
+        self.run_js(r"""
+bwState.jobId = 'jobX';
+queueFetch(200, {job_id:'jobX', status:'failed', tail:'curl: (7) connect refused',
+  error:'远程安装退出码 3', bridge_online:false});
+(async () => {
+  await pollRemoteInstall();
+  const log = bwEl('bw-remote-log').textContent;
+  assert.ok(log.indexOf('connect refused') >= 0, '失败必须带 tail 原因: ' + log);
+  assert.ok(log.indexOf('复制命令') >= 0, '失败必须提示回落复制命令: ' + log);
+})();
 """)
 
 
