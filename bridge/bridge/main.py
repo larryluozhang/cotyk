@@ -9,6 +9,7 @@ token 在 ~/.claude-bridge/token（首启自动生成，600）。
 from __future__ import annotations
 
 from fastapi import FastAPI, Request
+from fastapi.middleware.gzip import GZipMiddleware
 
 from . import api_devices, api_executions, api_grants, api_interactions, api_interact, api_misc, api_sessions, authz, ws
 from .config import ensure_dirs, load_token
@@ -16,6 +17,9 @@ from .mdns_discovery import advertiser
 from .registry import registry
 
 app = FastAPI(title="claude-bridge")
+# 2026-11-29 手机端加载根治：turns 单页 2.9MB JSON，gzip 后 ~0.4MB——
+# tailscale 中继下手机 30s 读超时的直接解法（OkHttp/浏览器透明解压）
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 TOKEN = load_token()
 ensure_dirs()
@@ -47,6 +51,9 @@ async def write_audit(request: Request, call_next):
 @app.on_event("startup")
 async def _startup():
     registry.start_reaper()
+    # 凭证文件 0600 复核（M4 桥凭证纪律：偏宽即收紧并审计，不记内容）
+    from . import ledger_token
+    ledger_token.audit_credential_files_once()
     # Managed Exec：桥重启恢复（running → relink / lost）+ 无输出超时哨兵
     from . import execution_registry
     execution_registry.registry.recover()
@@ -75,6 +82,10 @@ async def _startup():
     # 仅 backend.is_kimi() 时启动，其余后端零行为变化。
     from . import kimi_native_watcher
     kimi_native_watcher.start()
+    # 模型池缓存+runner 能力上报（pool-ledger）：配置了账本（COTYK_LEDGER_URL）
+    # 才启动后台线程（60s 刷新 + 启动/每日能力上报）；未配置零行为变化
+    from . import model_pool_cache
+    model_pool_cache.start_background()
 
 
 @app.on_event("shutdown")

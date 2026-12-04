@@ -1,8 +1,192 @@
 # Changelog
 
+## [1.6.1] - 2026-12-04
+
+### Fixed
+- kimi SDK 路径 LLMNotSet 复发根治（第三方 provider 别名被误改写）：
+  `_SdkHandle.ensure` 的模型名正典化旧口径为「名字无 `/` 一律补
+  `kimi-code/` 前缀」（1.6.0 前 X1 初修）。第三方 provider 别名如
+  `auto:kimi` 含冒号不含斜杠，被改写成 `kimi-code/auto:kimi`——
+  `config.models` 无此键 → `create_llm` 回落空 `LLMModel` → 返回 None →
+  `KimiSoul._turn` 首行 `raise LLMNotSet()`，桥侧报
+  「kimi turn 失败: LLM not set」。用户侧表现为「明明配好了 LLM 却提示
+  没设置」，且首轮（空 model 走 default 命中）正常、后续每轮带显式
+  model 必失败。
+  新增 `kimi_sdk_config.canonical_model_key`：**先在 native config 声明键
+  里精确命中，命中不到才试官方命名空间补前缀**；两者都无则原样透传，
+  交由 SDK 报明确错误。`kimi-for-coding` → `kimi-code/kimi-for-coding`
+  初修语义保留。
+
+### Validation（2026-12-04 本机实测）
+- 直调桥 `_SdkHandle.ensure` 复现：`auto:kimi` 修复前 llm=None（LLMNotSet），
+  修复后 llm=OK(model_name=auto:kimi)；`kimi-code/auto:kimi` 修复后不再被
+  构造（原名已精确命中）。
+- 端到端 `Session.prompt`：`auto:kimi` 修复后正常发出请求（返回网关 429
+  限流，属网关 key 容量问题，非本 bug）。
+- `python -m pytest tests/test_kimi_sdk_backend.py` → 23 passed（新增 5 条
+  canonical_model_key 回归用例）。
+
+## [1.6.0] - 2026-12-01
+
+### Fixed
+- X1 kimi 桥 SDK turn 零产出根治：Windows 下 sdk-share/sessions 的
+  junction/符号链接对 pathlib mkdir/stat 抛 WinError 448「路径不受
+  信任」，`Session.create` 在 sessions_dir 下建目录即炸、turn 从未
+  真正执行（日志仅见「引擎选择=SDK」无任何 spawn/turn 记录，
+  context_tokens 恒 0）。`_link_sessions` 按平台分流——POSIX 保留
+  符号链接同店；Windows 用真实目录（SDK 转录落 sdk-share 自有
+  sessions，native 档案读径 wire_canonical/kimi_native_listing 直扫
+  ~/.kimi-code/sessions 不受影响），并先摘除历史坏 junction。
+- `GET /sessions/{id}/messages` 对 shim 未链 native 的会话 500：
+  `find_session_dir` 返回 None 时先算 `_dir / "agents" / ...` 触发
+  TypeError——改为 None 安全，回落 SDK 转录/空页。
+- `GET /sessions/{id}` usage.context_tokens 对 kimi SDK 会话恒 0：
+  真源是 SDK 转录 context.jsonl 的 `_usage` 簿记行（新增
+  `sdk_context_usage`），jsonl_store（claude 转录）取不到时回落。
+- `read_sdk_context` 丢 user 消息：SDK 转录 user 行 content 为纯
+  字符串（assistant 为块列表），原只按块列表解析整体丢弃——补
+  字符串归一，user/assistant 双侧消息均可见。
+
+### Validation（X1 端到端，2026-12-01）
+- POST /sessions（metadata.cwd）→ POST prompts
+  （model=kimi-code/kimi-for-coding）→ context_tokens=9217/9218、
+  messages 含真实 user/assistant 回复（"1+1等于2"/"你好"）。
+
+[1.6.0] - 2026-11-30
+
+### Added
+- 模型池三态策略（对齐服务端 OPEN/ALLOWLIST/Deny 新政策，ChatGPT 评审
+  定稿）：`model_pool_cache` 缓存扩展存 policy_mode / policy_version /
+  grants(decision)；`check_model_allowed` 三态——OPEN 放行（显式 Deny
+  仍拒 MODEL_DENIED）、ALLOWLIST 仅 enabled allow 集（否则
+  MODEL_NOT_ALLOWED）、model 空不干预；Deny 优先于一切。旧账本未下发
+  policy 字段时由 models 列表合成 allow 集按 ALLOWLIST 校验（v1.5.0
+  语义兼容）。交互聊天 app→桥直连，桥是唯一执行前校验点（服务端仍是
+  派单链权威，桥管交互链，此偏离评审"桥不承担授权"系有意）。
+- policy_version 变化即刷新：60s 缓存窗口内每次校验先 cheap 对账版本，
+  变了立刻整池重拉生效，不等 60s 周期；对账失败静默沿用缓存。
+- `/models` 合并清单：池（policy_mode 标注、Deny 项不下发）+ 桥自报
+  能力 + CLI 原生回落（codex model/list、claude/kimi settings env）；
+  空池/OPEN 未配置时以 CLI 原生清单为主，池不可得回落纯原生清单
+  （v1.5.1 前现状）。
+- 能力上报 payload 带 backend 字段（各后端分别上报自己的 CLI 原生
+  清单）；上报失败只记日志，不阻断桥启动（既有行为保留）。
+
+## [1.5.1] - 2026-11-30
+
+### Fixed
+- native 会话 `:abort` 假成功修复：桥 abort 原先只查 registry，native
+  会话（kimi-code CLI 原生服务）sess=None 直接返回 200 空信封，原生
+  turn 继续跑、APP 停止按钮无效（owner 实测）。现先经
+  `api_sessions.is_native_session` 判定（自 v1.4.1 `_route_native_steer`
+  提取为 steer/abort 共用，避免复制漂移）并经
+  `kimi_native_proxy.cancel_session` 转发原生
+  `POST /sessions/{sid}:cancel`（kimi-code CLI 2.7.0+；原生 404 时回退
+  `:abort`，与 app 端 isRouteUnsupported 回退语义一致）。
+  响应映射：原生受理→aborted:true；不可达→503/50301；5xx→50201；
+  4xx→40001 透传原生 msg。bridge/SDK registry 会话 interrupt 行为不变，
+  非 native 未命中保持空成功。
+
+## [1.5.0] - 2026-11-30
+
+### Added
+- 模型池缓存（pool-ledger）：`bridge/model_pool_cache.py` 每 60s + 按需拉
+  账本 `GET /api/v1/model-pool`（revision 比对，未变续期免重建），缓存
+  {realm→允许集}；账本不可达用最后缓存，无缓存则放行并 warn（过渡期
+  宽松，代码标 tighten-later）。
+- send 池校验：prompts 显式 model 不在本 realm 允许集 → 400
+  MODEL_NOT_ALLOWED（native 代理与 SDK 两路径共用 `_model_gate`）；
+  空 model 不干预（走默认链）。
+- runner 能力上报：启动 + 每日把本桥 /models 清单（source=declared）
+  POST 到账本 `/api/v1/runners/{runner_id}/model-capabilities`，
+  runner_id=桥 route 名（仅配置 COTYK_LEDGER_URL 才启动后台线程）。
+- `GET /models` 优先回账本池（本 realm 允许集）；池不可得回落现有
+  settings.json env 实现（兼容旧 app）。
+- 单测 `tests/test_model_pool_cache.py` 13 例：revision 比对、池外拒放、
+  不可达回落、无缓存宽松过渡、能力上报 URL/body、/models 优先池与回落。
+
+### Verified
+- 2026-11-30（北京时间）：新增 13 passed；test_ledger_token/
+  kimi_steer/kimi_native_proxy/kimi_parity_fixes 62 passed；
+  contract 套件 11 failed 31 passed——基线 8e898e9 同样 11 failed
+  （既有问题，与本次改动无关）。
+
+## [1.4.2] - 2026-11-30
+
+### Fixed
+- native 代理路径权限模式记账改 keep-last：body 未带 permission_mode 时
+  保持既有真值（旧规则空记 manual——诊断 curl/watcher 等无 mode 发送者
+  把用户所选模式踩回每步确认，owner 多次改自动失效实证）；与 SDK 路径
+  eff_mode 语义对齐。last_model 同理。
+
+## [1.4.1] - 2026-11-29
+
+### Added
+- native 会话 steer 代理：`POST /sessions/{id}/prompts:steer` 在 registry
+  未命中且会话为 native 时转发原生服务 `prompts:steer`（此前 native 会话
+  一律回 40001 "no active turn to steer"，实时注入退化为排队提示）。
+  200 包业务错误码不假成功（同 send_prompt 口径）；原生拒绝透传 msg；
+  SDK 会话路径维持现状。真注入实证（kimi-code CLI 2.7.2）：busy 回合
+  steer 后 wire.jsonl 出现 `prompt.steered`（activePromptId=当前回合
+  prompt），回合结束即连续消费。
+
+### Verified
+- 2026-11-29 返工复验（北京时间）：proxy 23 passed、kimi_steer+steer
+  16 passed；test_kimi_steer 三文件组合下 5 例 event loop 污染失败与
+  全量 3 处 collection errors 均在基线 40d1d37 复现，属既有问题。
+
+## [1.3.1] - 2026-11-29
+
+### Fixed
+- 图片发送'服务端已丢弃'双bug：①转发原生服务时 image 块方言翻译
+  （source.type=base64→source.kind=base64，原生只认 kind，实测 40001）；
+  ②原生 HTTP 200 包业务错误码（code!=0）时不再假成功——抛错透传 app，
+  杜绝'桥说成功、消息实际没落地'。
+
 本仓变更记录（SemVer，桥运行时版本见 `GET /api/v1/version`）。
 
 ## Unreleased
+
+## 1.4.0 (2026-11-29)
+
+### Added
+- 桥→账本短期 capability token（ADR-REALM-v1 M4 桥侧落地，对接 p1-ledger
+  `POST /api/v1/bridges/{route}/token:refresh`）：桥持 bootstrap 凭证
+  （config.json `ledger_bootstrap_token` → 回落 `~/.claude-bridge/token`
+  静态现状）首次对账本调用即换发 TTL≤900s 短期 token，之后对账本调用
+  一律持短期 token（`bridge/ledger_token.py`）。
+- 自动轮换：剩余寿命 < 1/3 TTL（按上次签发 expires_in 实测）主动刷新；
+  刷新失败固定 30s 退避重试，旧 token 在服务端并存窗口内继续可用
+  （过期后再宽限 10min），不断联、不熔断。
+- 兼容期回落：账本未开 M4（refresh 404）→ 回落 bootstrap 静态 token
+  现状不炸；404 状态缓存 5min 自动重探，账本升级无需重启桥。
+- 凭证纪律：桥启动复核凭证文件 0600（token/bridge_id/host_ed25519.json，
+  偏宽即收紧并审计 `credential_file_perm_fixed`）；token 永不落日志/审计；
+  子进程（CLI agent）环境统一 scrub 桥凭证（`scrub_credentials_env`，
+  ChatGPT 供应链项）——claude/codex/kimi ACP/managed exec/compact
+  headless 五个 spawn 点全部接入，CLI 子进程 env 无桥凭证。
+
+### Changed
+- `host_token.HostTokenManager` 旧 token 回落路径改经 token:refresh 换短期
+  token（原直读静态 token）；register 404 特判为"账本未开 M4"并同步
+  兼容期缓存，避免注册风暴。
+
+## 1.3.0 (2026-11-29)
+
+### Added
+- 会话级运行方式真源（session-runtime-state-01）：权限模式/模型不再是各客户端
+  本地 Prefs 各说各话——每次 `POST /sessions/{id}/prompts` 被受理时把本次实际
+  生效值写入 `session_meta`（`last_permission_mode`/`last_model`，默认空串=未知），
+  `GET /sessions` 列表项与 `GET /sessions/{id}` 详情统一下发 `permission_mode`/`model`
+  两字段（空串原样下发=未知，客户端自行回落）。claude/codex/kimi SDK 发送与
+  kimi native 代理转发两条受理路径同口径记录；native 存量会话（桥从未代理过
+  prompt）保持空值不臆测回填；旧格式 meta 档（无 last_* 键）读出空串、经 update
+  回写自动补齐。
+
+### Fixed
+- kimi 防污染断言误炸：存量 native 会话经桥代理续聊后（meta 已建、origin 未打标、
+  不在 SDK 注册表），第二条 prompt 被 auto-name 防污染断言误判 native 漏判而
+  assert 失败、无法续聊——`last_permission_mode` 非空即"桥已代理过"铁证，豁免断言。
 
 ## 1.2.0 (2026-11-29)
 - native 忙闲 watcher：原生 activity 翻面合成 claude 同款 WS work_changed 推送——app 目录徽章秒级实时（native-ws-watch-01，app 端零改动）
@@ -10,7 +194,6 @@
 - interactions/prompts 原生透传（native 审批卡/活跃 prompt app 可见）
 - kimi 裸 uuid 归一 session_ 正典 id（孪生会话消息黑洞根治）
 - dist 构建链四处实证修复
-
 
 ### Added
 - native 会话忙闲 watcher（kimi-native-watcher-01）：桥启动后台 asyncio 任务
@@ -37,7 +220,6 @@
   挂起工具卡队列有界化（6483 张积压致 finalize 10.4s/轮询）、turns 端点接缓存（10-15s→毫秒）
 - get_messages/turns 解析挪 asyncio.to_thread（事件循环冻结致发送 30s 超时）
 - 解析缓存上限 32→64（预热 50 曾被首个 miss 全清）
-
 
 ### Managed Exec（2026-11-24）
 

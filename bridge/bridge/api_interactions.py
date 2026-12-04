@@ -132,18 +132,27 @@ def _to_turn_item(entry: dict) -> dict:
     # 丢弃非 user/assistant 项（只见干净正文）。原生 2.7.0 同语义
     # （其 type=reasoning/tool_call，此处按客户端已实现的字面量下发）。
     if role == "thinking":
+        # turns 视图截断（2026-11-29 手机端加载根治）：大会话单页 3.4MB，
+        # 手机 tailscale 中继 30s 读不完必超时；思考默认折叠展示，1.2KB 足够
+        t = "\n".join(text_parts)
+        if len(t) > 1200:
+            t = t[:1200] + "\n…（思考截断，全文见消息流）"
         return {
             "item_id": entry.get("id", ""),
             "type": "thinking",
-            "text": "\n".join(text_parts),
+            "text": t,
             "created_at": entry.get("created_at", ""),
         }
     if role == "tool":
         done = bool(entry.get("tool_done", True))
+        # 工具卡只展示摘要，2KB 封顶（同上手机端实测）
+        t = "\n".join(text_parts)
+        if len(t) > 2000:
+            t = t[:2000] + "\n…（输出截断，全文见消息流）"
         return {
             "item_id": entry.get("id", ""),
             "type": "tool_call",
-            "text": "\n".join(text_parts),
+            "text": t,
             "created_at": entry.get("created_at", ""),
             "name": entry.get("tool_name", ""),
             "tool_name": entry.get("tool_name", ""),
@@ -193,7 +202,18 @@ async def _read_history(session_id: str) -> list[dict]:
         sess = _registry().get(session_id)
         if hasattr(sess, "read_messages"):
             items, _ = await sess.read_messages(_READ_LIMIT, "")
+            if not items:
+                # KimiSdkRegistry.get 惰性恢复——cwd 哈希错位时恢复出空壳，
+                # read_messages 恒空（beelink 实证）；真转录在 context.jsonl
+                from . import kimi_sdk_backend as _ksb
+                recs = _ksb.read_sdk_context(session_id)
+                if recs:
+                    return recs[::-1]  # 旧→新 反转=最新在前
         else:
+            from . import kimi_sdk_backend as _ksb
+            recs = _ksb.read_sdk_context(session_id)
+            if recs is not None:
+                return recs[::-1]
             from . import kimi_messages
             items, _ = kimi_messages.read_messages(session_id, _READ_LIMIT, "")
         return items
@@ -210,8 +230,21 @@ async def get_turns(session_id: str, page_size: int = Query(_PAGE_DEFAULT, ge=1)
     turns = aggregate_turns(items)
     if before_ordinal > 0:
         turns = [t for t in turns if t["ordinal"] < before_ordinal]
-    has_more = len(turns) > page_size
-    page = list(reversed(turns[-page_size:]))  # 最新在前
+    # 字节预算分页（2026-11-29 手机端加载根治 v2）：条数分页对巨型会话
+    # 仍会产出 MB 级单页（4200 项/200turns 实测），手机 tailscale 中继
+    # 30s 读不完必超时。改为"条数与字节双上限"：从最新往回装，超预算即停，
+    # has_more 如实——双端本就有 before_ordinal 翻页，深滚不受影响。
+    _BYTE_BUDGET = 600 * 1024
+    picked: list[dict] = []
+    size = 0
+    for t in reversed(turns[-page_size:]):  # 从最新往旧装
+        t_size = sum(len(it.get("text") or "") + 240 for it in t["items"])
+        if picked and size + t_size > _BYTE_BUDGET:
+            break
+        picked.append(t)
+        size += t_size
+    page = list(reversed(picked))  # 恢复最新在前
+    has_more = len(turns) > len(page)
     return envelope({"turns": page, "has_more": has_more})
 
 

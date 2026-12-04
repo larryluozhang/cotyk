@@ -452,3 +452,132 @@ def test_registry_dispatch_env(monkeypatch):
     importlib.reload(backend)
     monkeypatch.delenv("KIMI_CLI_ADAPTER")
     monkeypatch.delenv("BRIDGE_BACKEND")
+
+
+# ---------- SDK share 目录治理（kimi_sdk_config） ----------
+
+def test_link_sessions_windows_real_dir(monkeypatch, tmp_path):
+    """Windows：symlink/junction 触发 WinError 448（turn 零产出根因），
+    share/sessions 必须是真实目录；已有坏链接先摘除。"""
+    import bridge.kimi_sdk_config as ksc
+    share = tmp_path / "share"
+    share.mkdir()
+    link = share / "sessions"
+    link.mkdir()
+    (link / "stale.txt").write_text("x")     # 旧真实目录内容保留
+    monkeypatch.setattr(ksc.os, "name", "nt")
+    assert ksc._link_sessions(share, tmp_path / "native") == "real-dir"
+    assert link.is_dir() and not link.is_symlink()
+    assert (link / "stale.txt").exists()     # 真目录幂等，不动既有内容
+    assert ksc._link_sessions(share, tmp_path / "native") == "real-dir"
+
+
+def test_link_sessions_posix_symlink(monkeypatch, tmp_path):
+    """POSIX：符号链接同店（resume 命中 native 会话）。"""
+    import bridge.kimi_sdk_config as ksc
+    share = tmp_path / "share"
+    share.mkdir()
+    native = tmp_path / "native"
+    monkeypatch.setattr(ksc.os, "name", "posix")
+    assert ksc._link_sessions(share, native) == "linked"
+    link = share / "sessions"
+    assert link.is_symlink() and link.resolve() == native.resolve()
+    assert ksc._link_sessions(share, native) == "linked"   # 幂等
+
+
+# ---------- SDK 转录 usage / 定位 ----------
+
+def _write_sdk_context(root, work_dir, sid, lines):
+    d = root / work_dir / sid
+    d.mkdir(parents=True)
+    (d / "context.jsonl").write_text(
+        "\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n",
+        encoding="utf-8")
+    return d / "context.jsonl"
+
+
+def test_sdk_context_usage_reads_last_token_count(monkeypatch, tmp_path):
+    import bridge.kimi_sdk_config as ksc
+    share = tmp_path / "sdk-share"
+    monkeypatch.setattr(ksc, "sdk_share_dir", lambda: share)
+    monkeypatch.setenv("KIMI_SDK_SHARE_DIR", str(share))
+    _write_sdk_context(share / "sessions", "wd_a", "sid-1", [
+        {"role": "_checkpoint", "id": 0},
+        {"role": "user", "content": "ping"},
+        {"role": "_usage", "token_count": 8981},
+        {"role": "assistant", "content": [{"type": "text", "text": "pong"}]},
+        {"role": "_usage", "token_count": 9028},
+    ])
+    tokens, _limit = ksb.sdk_context_usage("sid-1")
+    assert tokens == 9028
+
+
+def test_sdk_context_usage_missing_returns_zero(monkeypatch, tmp_path):
+    import bridge.kimi_sdk_config as ksc
+    monkeypatch.setattr(ksc, "sdk_share_dir", lambda: tmp_path / "none")
+    assert ksb.sdk_context_usage("nope") == (0, 0)
+
+
+def test_read_sdk_context_strips_session_prefix(monkeypatch, tmp_path):
+    """native 风格 session_ 前缀 id 也能定位裸 uuid 的 SDK 转录。"""
+    import bridge.kimi_sdk_config as ksc
+    share = tmp_path / "sdk-share"
+    monkeypatch.setattr(ksc, "sdk_share_dir", lambda: share)
+    _write_sdk_context(share / "sessions", "wd_a", "bare-uuid", [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": [{"type": "text", "text": "yo"}]},
+    ])
+    recs = ksb.read_sdk_context("session_bare-uuid")
+    assert recs is not None
+    assert [r["role"] for r in recs] == ["user", "assistant"]
+
+# ---------- 模型名正典化（2026-12-04 LLMNotSet 复发根治） ----------
+
+DECLARED = ["auto:kimi", "kimi-code/kimi-for-coding",
+            "zcode/glm-5.3-flash", "amd/deepseek-v4-flash"]
+
+def test_canonical_model_key_prefers_exact_match():
+    """第三方 provider 别名（auto:kimi）绝不能被补成 kimi-code/ 前缀——
+    旧逻辑如此改写致 config.models 查无此键 → 空 LLMModel → LLMNotSet。"""
+    import bridge.kimi_sdk_config as ksc
+    assert ksc.canonical_model_key("auto:kimi", DECLARED) == "auto:kimi"
+    assert ksc.canonical_model_key("zcode/glm-5.3-flash", DECLARED) == \
+        "zcode/glm-5.3-flash"
+    assert ksc.canonical_model_key("amd/deepseek-v4-flash", DECLARED) == \
+        "amd/deepseek-v4-flash"
+
+def test_canonical_model_key_bare_official_adds_prefix():
+    """裸官方名（kimi-for-coding）仍补 kimi-code/ 前缀（X1 初修语义保留）。"""
+    import bridge.kimi_sdk_config as ksc
+    assert ksc.canonical_model_key("kimi-for-coding", DECLARED) == \
+        "kimi-code/kimi-for-coding"
+
+def test_canonical_model_key_unknown_passthrough():
+    """声明键与官方补前缀都查不到时原样透传（交由 SDK 报明确错误）。"""
+    import bridge.kimi_sdk_config as ksc
+    assert ksc.canonical_model_key("ghost-model", DECLARED) == "ghost-model"
+    assert ksc.canonical_model_key("acme/ghost-model", DECLARED) == \
+        "acme/ghost-model"
+
+def test_canonical_model_key_empty_and_fallback(monkeypatch, tmp_path):
+    import bridge.kimi_sdk_config as ksc
+    monkeypatch.setenv("KIMI_CODE_CONFIG", str(tmp_path / "absent.toml"))
+    assert ksc.canonical_model_key("", DECLARED) == ""
+    assert ksc.canonical_model_key("   ", DECLARED) == ""
+    # declared 不可得 → 保留旧行为（裸名补前缀）防官方裸名回归
+    assert ksc.canonical_model_key("kimi-for-coding", []) == \
+        "kimi-code/kimi-for-coding"
+    assert ksc.canonical_model_key("auto:kimi", None) == "kimi-code/auto:kimi"
+    assert ksc.canonical_model_key("acme/model", None) == "acme/model"
+
+def test_canonical_model_key_reads_native_config(monkeypatch, tmp_path):
+    """declared 缺省时现取 native config.toml 的 [models] 键。"""
+    import bridge.kimi_sdk_config as ksc
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        'default_model = "auto:kimi"\n'
+        '[models."auto:kimi"]\nprovider = "unwalled"\nmodel = "auto:kimi"\n',
+        encoding="utf-8")
+    monkeypatch.setenv("KIMI_CODE_CONFIG", str(cfg))
+    assert ksc.kimi_declared_model_keys() == ["auto:kimi"]
+    assert ksc.canonical_model_key("auto:kimi") == "auto:kimi"

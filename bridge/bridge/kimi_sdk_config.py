@@ -13,10 +13,15 @@
 方案（本模块）：
 - SDK share 目录固定为桥自有目录（默认 ~/.kimi-bridge/sdk-share，可用
   KIMI_SDK_SHARE_DIR 覆盖），启动时（ensure_sdk_share_dir）：
-  a) sessions 符号链接 → ~/.kimi-code/sessions（同店：resume 命中 native
-     会话、新会话也落同店；kimi-cli WorkDirMeta.sessions_dir 走
-     get_share_dir()/sessions，无独立存储根参数，符号链接是唯一不侵入
-     SDK 的办法）；
+  a) sessions 目录准备：POSIX 符号链接 → ~/.kimi-code/sessions（同店：
+     resume 命中 native 会话、新会话也落同店；kimi-cli
+     WorkDirMeta.sessions_dir 走 get_share_dir()/sessions，无独立存储
+     根参数）。Windows 下 symlink/junction 均被拒（symlink 需特权，
+     junction 触发 WinError 448「路径不受信任」——SDK 在
+     sessions_dir/<id> 下 mkdir/stat 全炸，turn 零产出根因，
+     2026-12-01 X1 实证），故 Windows 用真实目录（SDK 会话转录落
+     sdk-share，native 档案读径不受影响——wire_canonical/
+     kimi_native_listing 直扫 ~/.kimi-code/sessions）；
   b) config.toml 由桥生成（不写用户 ~/.kimi、不读 native 原文件直接喂 SDK）：
      优先「净化 native 配置」——读 ~/.kimi-code/config.toml，capabilities
      白名单过滤（SDK 1.45 只认 image_in/video_in/thinking/always_thinking）
@@ -28,7 +33,7 @@
 - is_from_default_location=False（Config 对象直传 SDK）→ refresh_managed_models
   提前 return，桥 SDK 不会回写/刷新 managed 模型目录，桥配置只读使用。
 
-依赖说明：本模块仅依赖标准库（tomllib 只读解析 + 自写最小 TOML 生成），
+依赖说明：本模块仅依赖标准库（toml_compat 只读解析 + 自写最小 TOML 生成），
 桥 venv（py3.11）与 SDK venv（py3.12）均可 import；kimi_agent_sdk 相关
 校验在 kimi_sdk_backend 层做（SDK 缺失时本模块仍可用于生成配置）。
 """
@@ -37,10 +42,10 @@ from __future__ import annotations
 import os
 import re
 import stat
-import tomllib
 from pathlib import Path
 
 from . import config as _config
+from .toml_compat import tomllib  # py<3.11 兼容（tomli 缺失时为报错桩）
 
 # SDK 1.45（kimi-cli 1.45 pin）ModelCapability 枚举全集；native 新配置里的
 # tool_use/dynamically_loaded_tools 等须过滤（blocker 3）。
@@ -78,7 +83,58 @@ def native_sessions_root() -> Path:
 
 
 def native_config_file() -> Path:
+    """kimi-code native 配置定位（唯一事实来源）。
+
+    KIMI_CODE_CONFIG 环境变量优先；缺省 ~/.kimi-code/config.toml。"""
+    override = os.environ.get("KIMI_CODE_CONFIG", "").strip()
+    if override:
+        return Path(override).expanduser()
     return Path.home() / ".kimi-code" / "config.toml"
+
+
+def canonical_model_key(model: str, declared: list[str] | None = None) -> str:
+    """客户端 model_id → config.models 实际键（精确命中优先，补前缀兜底）。
+
+    背景（2026-12-04 LLMNotSet 复发根治）：旧逻辑对「无 / 的名字」一律补
+    kimi-code/ 前缀，把第三方 provider 别名 auto:kimi 改写成
+    kimi-code/auto:kimi——config.models 无此键 → 空 LLMModel → LLMNotSet。
+    正确顺序是先在声明键里精确查找，查不到再试官方命名空间补前缀。
+    declared 为 None 时现取 native 配置；仍不可得则保留旧行为（裸名补
+    kimi-code/），避免官方裸名（kimi-for-coding）回归。"""
+    m = (model or "").strip()
+    if not m:
+        return m
+    keys = declared if declared is not None else kimi_declared_model_keys()
+    if not keys:
+        return "kimi-code/" + m if "/" not in m else m
+    if m in keys:
+        return m
+    if "/" not in m and ("kimi-code/" + m) in keys:
+        return "kimi-code/" + m
+    return m
+
+def kimi_declared_model_keys() -> list[str] | None:
+    """native config.toml 的 [models] 键全量（CLI 原生 model_id，含
+    provider 前缀如 kimi-code/kimi-for-coding——上报账本的能力清单
+    必须与 CLI 原生字符串一致，桥侧不做裸名归一化）。
+
+    返回 None 表示不可用（文件缺失/解析失败/无 models 表），调用方
+    据此回落；本函数自身不抛。"""
+    path = native_config_file()
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    try:
+        data = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    models = data.get("models")
+    if not isinstance(models, dict):
+        return None
+    return [str(k) for k in models]
 
 
 # ---------- TOML 最小生成（桥配置只需 string/bool/int/float/array/table） ----------
@@ -229,8 +285,28 @@ def build_sdk_config() -> tuple[dict, str]:
 # ---------- SDK share 目录治理 ----------
 
 def _link_sessions(share: Path, target: Path) -> str:
-    """share/sessions → target 符号链接（幂等）。返回状态串。"""
+    """share/sessions 目录准备（幂等）。返回状态串。
+
+    Windows：symlink 需特权、junction 触发 WinError 448（路径不受信任），
+    一律用真实目录——SDK 会话转录落 sdk-share 自有 sessions，native 档案
+    读径（wire_canonical/kimi_native_listing 直扫 ~/.kimi-code/sessions）
+    不受影响；已有坏链接（历史 junction）先摘除再建真目录。
+    POSIX：符号链接同店（resume 命中 native 会话、新会话落同店）。"""
     link = share / "sessions"
+    if os.name == "nt":
+        # is_junction 为 py3.12+ API（SDK venv 3.12 必有）；旧解释器 getattr 兜底
+        is_junction = getattr(link, "is_junction", lambda: False)
+        if link.is_symlink() or is_junction():
+            # junction/symlink 对 pathlib mkdir/stat 均可能抛 WinError 448，
+            # rmdir 只摘链接不删目标内容（junction 语义）
+            try:
+                link.rmdir()
+            except OSError:
+                pass
+        if link.exists() and not link.is_dir():
+            link.unlink()
+        link.mkdir(parents=True, exist_ok=True)
+        return "real-dir"
     if link.is_symlink():
         try:
             if link.resolve() == target.resolve():
@@ -246,6 +322,14 @@ def _link_sessions(share: Path, target: Path) -> str:
             shutil.rmtree(backup)
         link.rename(backup)
     target.mkdir(parents=True, exist_ok=True)
+    import sys as _sys
+    if _sys.platform.startswith("win"):
+        # Windows：symlink/junction 在非提升进程下被标记为「不受信挂载点」
+        #（WinError 448，2026-12-01 X1 实证），SDK 遍历即炸。改为真实目录——
+        # SDK 新会话直写此处；跨 native 会话共享在 Windows 上降级（后续以
+        # 受信 junction 或复制同步补齐）。
+        link.mkdir(parents=True, exist_ok=True)
+        return "realdir-win"
     link.symlink_to(target, target_is_directory=True)
     return "linked"
 
