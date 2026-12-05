@@ -1,5 +1,33 @@
 # Changelog
 
+## [1.6.4] - 2026-12-05
+
+### Changed
+- codex 桥默认模型由网关 `auto:codex` 链切换为 `auto:146codex` 链：
+  夜间/周末免费窗口（`_offpeak_model`）与 app 模型下拉唯一选项
+  （`list_models`）同步切换。146 的 codex CLI 默认模型
+  （CODEX_HOME/config.toml）已先行改为 `auto:146codex` 并实测通过
+  （路由 zcode146-5.4）。
+
+## [1.6.3] - 2026-12-05
+
+### Changed
+- codex 桥夜间/周末窗口（东八区 23:00–09:00 + 周末）默认模型改走网关
+  `auto:codex` 路由组，不再直指单路由。实证：`zcode-glm-5.3-flash` 不在
+  grant 内（shim 报 "active grant covers: GLM-5.4"，且以 error=null 假成功，
+  工人零交付烧 attempts）；`glm_grant_broken` 开关的降级目标
+  `kimi-for-coding` 为周额度，耗尽后 429 整周不恢复（146 全部 codex 工人
+  503 停摆）。路由组首选仍是 zcode 免费额度，异常时由网关自动回退。
+
+## [1.6.2] - 2026-12-05
+
+### Fixed
+- 9102 桥对「ACP 时代裸 UUID 桥自建会话」发消息续聊 500：路由漏到
+  SDK 适配的旧会话，`messages/<sid>.jsonl` 旧档迁为 `.legacy.jsonl`，
+  转录（预算内）前置进首条 prompt 携带进新上下文；读消息时旧档与新
+  轮次合并、分页连续；会话自动命名取用户原文，不被整段历史污染。
+  auto-name 断言收窄为仅对有原生证据的会话生效。
+
 ## [1.6.1] - 2026-12-04
 
 ### Fixed
