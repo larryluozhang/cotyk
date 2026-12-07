@@ -673,6 +673,11 @@ async def close_worktree(session_id: str, body: dict):
 
 @router.get("/sessions/{session_id}")
 async def get_session(session_id: str):
+    # FIX-PROMPTS-QUEUE-CANON（2026-12-07）：归一裸 uuid → session_ 前缀，
+    # 与 POST /prompts 同口径。裸 id 访问 native 会话时 registry 查无此键
+    # + 原生状态表查不到 → busy 恒 false、active 恒 null（owner 实测裸 id
+    # 详情 busy=false 而 prefixed busy=true），客户端/调度器据此误判空闲。
+    session_id = _canon_sid(session_id)
     # backend 归属：claude/codex 共享 session meta 池，"会话存在"跨后端失真
     # （2026-11-17 路由漂移事故），调度器重派须以此字段校验归属
     meta = session_meta.get(session_id)
@@ -995,6 +1000,23 @@ async def send_prompt(session_id: str, body: dict):
             first_txt = _first_txt
             if first_txt:
                 session_meta.update(session_id, title=first_txt.split("\n")[0][:30])
+        # ACP/SDK 会话不触发 kimi memos hook（实证 $TMPDIR/memos-hook-stdin.jsonl
+        # 无 ACP 条目），claude/codex 由 hook 注入的「记忆速览·memos」对 kimi
+        # 桥会话缺失。首条 prompt（last_permission_mode 尚空）在转发给 kimi
+        # 前于桥侧补一次 memos 回忆注入；fail-open——检索超时/无命中/异常一律
+        # 放行，绝不阻塞或阻断对话。
+        if not m.get("last_permission_mode"):
+            from . import memos_recall
+            _recall = await asyncio.to_thread(
+                memos_recall.recall_block, _first_txt)
+            if _recall:
+                for _i, _b in enumerate(content):
+                    if _b.get("type") == "text":
+                        content[_i] = {**_b,
+                                       "text": _recall + "\n" + _b.get("text", "")}
+                        break
+                else:
+                    content.insert(0, {"type": "text", "text": _recall})
     sess = _registry().get(session_id)
     # prompt 显式带 > 桥 meta（app 显式设置过）> manual（SDK 会话无 CLI 侧）
     _meta = session_meta.get(session_id)
@@ -1361,6 +1383,13 @@ async def restore_session(session_id: str):
 def list_prompts(session_id: str, status: str = Query("")):
     if status != "queued":
         return envelope({"queued": [], "active": None})
+    # FIX-PROMPTS-QUEUE-CANON（2026-12-07）：与 POST /prompts 同口径归一
+    # 会话 id。POST 端 _canon_sid 把裸 uuid → session_ 前缀（原生真身），
+    # 而 GET 端此前直接用 session_id 查 registry / 转发原生——裸 id 访问
+    # native 会话时原生 GET 404 → 队列空/active null，客户端 reconcile 把
+    # 实际已入原生队列的 prompt 误标"未送达（服务端已丢弃）"。归一同
+    # _canon_sid 后与直连原生一致（原生 POST/GET 都认 session_ 前缀）。
+    session_id = _canon_sid(session_id)
     sess = _registry().sessions.get(session_id)
     if sess:
         return envelope(sess.queue_state())

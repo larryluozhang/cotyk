@@ -166,13 +166,14 @@ def known_gates() -> set[str]:
 def migrate_up(conn) -> None:
     """REL-RELEASE-GATES 幂等升级：validations.gate 的 CHECK 在 5d5b249 上线
     REL-release-assets / REL-endpoint-wiring 两个新门禁时未同步，老库 CHECK 仍
-    只有 G0/G1/G2/G-test，写 REL 门禁结果即抛 IntegrityError 拖垮整 tick。
+    只有 G0/G1/G2(/G-test)，写 REL 门禁结果即抛 IntegrityError 拖垮整 tick。
     CHECK 无法 ALTER，必须重建表。检测运行库 DDL 缺 REL-release-assets 即重建；
     从运行库当前实际 DDL 生成新表（保留 realm.py 加的 realm_id/realm_epoch），
-    仅替换 gate CHECK 列表，显式列名搬数据（列数不一致时 SELECT * 会错），
-    重建后表上触发器与独立索引被 DROP，重放收集到的独立索引 + 重装
-    realm 戳触发器。幂等可重复执行。
+    仅替换 gate CHECK 列表（正则兼容 G0/G1/G2 与 G0/G1/G2/G-test 两种旧形态），
+    显式列名搬数据（列数不一致时 SELECT * 会错），重建后表上触发器与独立索引
+    被 DROP，重放收集到的独立索引 + 重装 realm 戳触发器。幂等可重复执行。
     """
+    import re
     row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type='table'"
         " AND name='validations'").fetchone()
@@ -181,14 +182,15 @@ def migrate_up(conn) -> None:
     cur = row[0] or ""
     if "'REL-release-assets'" in cur:
         return  # CHECK 已含新门禁，无需迁移
-    new_ddl = cur.replace(
-        "CHECK (gate IN ('G0','G1','G2','G-test'))",
+    new_ddl, n = re.subn(
+        r"CHECK \(gate IN \([^)]*\)\)",
         "CHECK (gate IN ('G0','G1','G2','G-test',"
-        "'REL-release-assets','REL-endpoint-wiring'))")
-    if new_ddl == cur:
+        "'REL-release-assets','REL-endpoint-wiring'))",
+        cur)
+    if n == 0:
         raise RuntimeError(
             "gates.migrate_up: 运行库 validations DDL 缺 REL-release-assets "
-            "但未命中预期 CHECK 文本，拒绝重建以避免误伤表结构")
+            "但未命中预期 gate CHECK，拒绝重建以避免误伤表结构")
     cols = [r[1] for r in conn.execute("PRAGMA table_info(validations)")]
     collist = ",".join('"%s"' % c for c in cols)
     # 重建前收集独立索引（非 AUTOINDEX），重建后重放以保留（如 idx_validations_attempt）
@@ -210,9 +212,10 @@ def migrate_up(conn) -> None:
     except BaseException:
         conn.execute("ROLLBACK")
         raise
-    # 重建后触发器被 DROP，重装 realm 戳触发器（幂等，realm.py 自持）
-    from .realm import migrate_up as _realm_migrate
-    _realm_migrate(conn)
+    # 重建后表上触发器被 DROP，重装 realm 戳触发器（幂等；realm.py 自持，
+    # 对无 realm_id 列的表自动跳过，不依赖调用方 conn 的 row_factory）
+    from .realm import _install_stamping_triggers as _stamp
+    _stamp(conn)
 
 class GateRunner:
     """对 reviewing 的任务跑合同门禁并聚合。"""

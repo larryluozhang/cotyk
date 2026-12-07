@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.11.1] - 2026-12-07
+
+### Fixed
+- REL 门禁 CHECK 迁移增强（补齐 18b1928 两处短板）：
+  1) migrate_up 重建 validations 的判据由固定字符串 replace 改为正则
+     `CHECK (gate IN (...))` 整体替换，兼容 FIX-18 前 CHECK 仅含
+     G0/G1/G2（无 G-test）的老库形态，避免此类库启动时 RuntimeError；
+  2) 重建后重装 realm 戳触发器由整表 migrate_up 改为 _install_stamping_
+     triggers：对无 realm_id 列的表自动跳过，且不再依赖调用方连接设置
+     row_factory（裸 sqlite3 连接也能安全迁移）。二者均含回归测试覆盖
+     （tests/test_rel_gate_check.py + ledger/tests/test_fix18_gtest_gate.py）。
+
 ## [v0.11.0] - 2026-12-07
 
 ### Added
