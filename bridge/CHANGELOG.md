@@ -1,5 +1,61 @@
 # Changelog
 
+## [1.7.1] - 2026-12-07
+
+### Fixed
+- 桌面端「中断会话」HTTP 405（`{"detail":"Method Not Allowed"}`）根治：
+  桌面 Api.abortSession 先 POST `:cancel`（v2.7.0 首选），仅 404 回退
+  `:abort`、405 直接抛错；桥此前无 `:cancel` 会话级路由，Starlette 把
+  路径按 `GET /api/v1/sessions/{session_id}`（路径参数 `[^/]+` 吞冒号
+  后缀）部分匹配，方法不符回 405（Allow: GET 实测锁定，与 :abort 幸存
+  无关注册顺序——FULL 命中恒胜 PARTIAL）。修复：`cancel_turn` 同函数
+  挂 `/{session_id}/cancel` 与 `/{session_id}:cancel` 两式（同 handler
+  同语义）；native 会话先行判定并代理转发原生 `:cancel`
+  （`kimi_native_proxy.cancel_session` 内部对老版 CLI 回退原生
+  `:abort`），错误映射与 `:abort` 端点同构（不可达 503/50301、5xx
+  透传 HTTP+50201、原生拒绝透传原生 code+msg，绝不假成功）；bridge/SDK
+  会话保持 registry interrupt 原语义——修复前 `/cancel` 对 native 会话
+  恒 `ok:false` 的假成功一并根治。
+- 冒号动作覆盖审计：App 会调的 `:compact`/`:fork`/`:undo`/`:archive`/
+  `:restore`/`:delete` 六动作桥侧路由齐全（TestClient 实证无 405），
+  仅 `:cancel` 缺失，已补齐。
+- tests/test_session_cancel_routes.py：11 例——两式 openapi 共存、
+  `:cancel` 不再 405 且与 `/cancel` 同响应、busy 桥会话双式真 interrupt、
+  native 转发成功/不可达 503/5xx 透传/业务错误码透传。
+
+## [1.7.0] - 2026-12-07
+
+### Fixed
+- NATIVE-ACTIONS：kimi native 会话动作端点按 :abort 模式（581fec8）补
+  代理转发，根治 owner 实测「/compact 都不行」——修复前 :compact/:fork/
+  :undo 对 native 一律 40911「kimi 会话不支持」，:archive/:restore 只写
+  桥 meta 半生效（桥列表消失但原生/CLI 侧依旧）。原生（kimi-code CLI
+  2.7.x，openapi+探针会话实测）支持 :compact（wire 落
+  full_compaction.begin/complete + context.apply_compaction）、:fork、
+  :undo（只收 turn_id，桥 count 映射为倒数第 N 轮）、:archive 与
+  /sessions:restore（幂等），现全部转发真生效；原生拒绝（HTTP 200 包
+  业务错误码，如 compact 空历史 40910、undo 越 compaction 边界 40911）
+  透传原生 code+msg，绝不假成功。:delete 原生为硬删除（不可恢复）与桥
+  软删除语义不同构，刻意不转发（代码注释记档）。SDK bridge_owned 会话
+  保持显式 40911 拒绝不变。
+- 新增 bridge/kimi_native_proxy.py：run_session_action / restore_sessions
+  （逐项 ok:false 折叠为错误）/ list_turns / _checked 统一错误语义；
+  bridge/api_sessions.py：_native_action_call 共享转发+错误映射
+  （503/50301、5xx→50201、4xx 与 200 包错误码透传原生 code）。
+- tests/test_native_actions.py：25 例覆盖转发/拒绝/映射/回退/meta 一致性。
+
+## [1.6.5] - 2026-12-06
+
+### Fixed
+- zcode 套餐/授权拒绝（`Start Plan package does not include …` /
+  `active grant covers` / `Start Plan balance is insufficient`）此前被
+  shim 包装成 assistant 文本（error=None），codex 与桥都当正常完成，账本
+  判 empty_delivery 白烧 attempt（1831755f 508 次实证）。现判为
+  turn 失败：不自动续跑（同模型重试必然再失败，与 429 冷却不同），
+  log.error 明确报原因并发射 model_auth_rejected 事件交人工处置。
+  网关侧 auto:codex / auto:146codex fallback 经实测正常（落到
+  Qwen4-35B-A3B），本修的是「假成功」而非回退链。
+
 ## [1.6.4] - 2026-12-05
 
 ### Changed

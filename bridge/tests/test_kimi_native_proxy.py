@@ -5,7 +5,8 @@
    content/model/permission_mode，回传原生响应；
 2. 原生不可达 → HTTP 503 明确报错；原生 5xx → 同状态透传；原生 4xx →
    502 带原生 msg——均不回落 SDK；
-3. 空壳防御断言：native 会话进 _SdkHandle.ensure → RuntimeError，
+3. 空壳防御断言：native 会话进 _SdkHandle.ensure → NativeSessionBusyError
+   （RuntimeError 子类，api 层映射 40913），
    Session.resume/create 零调用；
 4. origin=bridge（SDK 自建）会话不受影响：仍走 SDK 注册表路径。
 
@@ -204,8 +205,10 @@ class TestProxyForward(ProxyRouteBase):
         self.assertEqual(self.fake.get_calls, [])
 
     def test_native_lock_holder_proxied_not_409(self):
-        """活跃锁语义修正：锁被 native 持有 → 走代理，不再 409。"""
+        """活跃锁语义修正：锁被 native 持有且原生可达 → 走代理，不再 409。"""
         self._stub_proxy_ok()
+        # 锁在场即原生服务在场——早拦探针口径同步（原生在册→代理）
+        kimi_native_proxy.get_session = lambda sid: {"id": sid}
         self._write_lock(self.SID, os.getpid())  # 当前进程必存活
         resp = self.send(self.SID, dict(self.BODY))
         self.assertEqual(len(self.proxy_calls), 1)
@@ -357,7 +360,7 @@ class TestShellGuard(unittest.TestCase):
         with patch.object(self.ksb, "_sdk") as sdk_mock:
             with self.assertRaises(RuntimeError) as ctx:
                 self._ensure(sid)
-        self.assertIn("空壳防御", str(ctx.exception))
+        self.assertIn("Native 活跃", str(ctx.exception))
         sdk_mock.Session.resume.assert_not_called()
         sdk_mock.Session.create.assert_not_called()
 
@@ -369,7 +372,7 @@ class TestShellGuard(unittest.TestCase):
         with patch.object(self.ksb, "_sdk") as sdk_mock:
             with self.assertRaises(RuntimeError) as ctx:
                 self._ensure(sid)
-        self.assertIn("空壳防御", str(ctx.exception))
+        self.assertIn("Native 活跃", str(ctx.exception))
         sdk_mock.Session.resume.assert_not_called()
         sdk_mock.Session.create.assert_not_called()
 
@@ -381,7 +384,7 @@ class TestShellGuard(unittest.TestCase):
         try:
             self._ensure(sid)
         except RuntimeError as e:
-            self.assertNotIn("空壳防御", str(e))
+            self.assertNotIn("Native 活跃", str(e))
         except Exception:
             pass  # SDK 未装/其他环境错误均可，关键是非防御拦截
 
@@ -420,6 +423,17 @@ class TestProxyClient(unittest.TestCase):
                                       [{"type": "text", "text": "hi"}],
                                       model="kimi-k2", permission_mode="auto")
         self.assertEqual(self.requests[0]["payload"]["model"], "kimi-k2")
+
+    def test_auto_alias_omitted(self):
+        # MODEL-ALIAS 2026-12-07：账本模型池路由别名（auto:*）原生不认识，
+        # 剥掉后不传 model → 原生默认路由（防 50202 "Model ... not configured"）。
+        self._stub(200, b'{"code":0,"data":{"status":"running"}}')
+        kimi_native_proxy.send_prompt(
+            "session_x", [{"type": "text", "text": "hi"}],
+            model="auto:kimi", permission_mode="manual")
+        payload = self.requests[0]["payload"]
+        self.assertNotIn("model", payload)
+        self.assertEqual(payload["permission_mode"], "manual")
 
     def test_5xx_raises(self):
         self._stub(503, b"{}")

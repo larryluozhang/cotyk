@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 import uuid
 from datetime import datetime, timezone
@@ -50,6 +51,23 @@ SDK_AVAILABLE = _sdk is not None
 _MSG_DIR = _config.BRIDGE_DIR / "messages"
 STEER_MARK = "【实时注入·已并入当前轮】"
 QUEUE_LIMIT = 10
+
+
+def turn_timeout_s() -> float:
+    """单条 prompt 执行上限（秒）。
+
+    2026-12-05 实证：单条 LEGACY_CARRY 恢复 prompt 从 05:18 跑到 13:00+
+    （僵死/极慢），busy 恒 True 堵死整条队列——app 每条新消息只入队不执行，
+    且会话被判"未送达"。现加看门狗：超时即标 failed + 取消 SDK 运行 +
+    复位 busy（队列继续），并向 hub/账本广播超时事件。
+    KIMI_SDK_TURN_TIMEOUT_S 可调；<=0 关闭看门狗（默认 600s）。"""
+    raw = os.environ.get("KIMI_SDK_TURN_TIMEOUT_S", "").strip()
+    if not raw:
+        return 600.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 600.0
 
 
 def _utc_now() -> str:
@@ -189,12 +207,28 @@ def _sdk_sessions_root() -> Path:
     return Path.home() / ".kimi-code" / "sessions"
 
 
+def _fresh_cands(root: Path, pat: str) -> list[Path]:
+    """glob 候选按 mtime 新→旧；根/权限异常回空（调用方继续下一模式）。"""
+    try:
+        return sorted(root.glob(pat), key=lambda p: p.stat().st_mtime,
+                      reverse=True)
+    except OSError:
+        return []
+
+
 def find_sdk_wire(session_id: str, work_dir: str = "") -> Path | None:
-    """按 SDK 会话 id 定位 ~/.kimi-code 下的 wire.jsonl；多候选取 mtime 最新。
+    """按 SDK 会话 id 定位 ~/.kimi-code 下的真源转录；多候选取 mtime 最新。
 
     canonical 归一（2026-11-25）：主线定位复用 wire_canonical
     （agents/main 优先的 swarm 归组同款语义 + ses_ 目录兼容）；旧 glob
-    路径保留为兜底（测试 monkeypatch _sdk_sessions_root 的场景）。"""
+    路径保留为兜底（测试 monkeypatch _sdk_sessions_root 的场景）。
+
+    SDK 布局（2026-12-05 桥 SDK 会话 94e4a849 实证）：in-process SDK 自建
+    会话只落 sessions/<cwd 哈希>/<sid>/context.jsonl，无 agents/main/
+    wire.jsonl——旧口径恒 None 使 turns/history 读不到历史（app reconcile
+    误标"未送达（服务端已丢弃）"）且 adopt_legacy 把已是 SDK 的会话误判
+    旧档反复灌恢复 prompt。故补 context.jsonl 候选（含 share/sessions
+    同店根，符号链接下等价）；读取端 _wire_to_records 按方言分流。"""
     wire = wire_canonical.locate_main_wire(session_id)
     if wire is not None:
         return wire
@@ -202,14 +236,33 @@ def find_sdk_wire(session_id: str, work_dir: str = "") -> Path | None:
     pats = [f"*/session_{sid}/agents/main/wire.jsonl",
             f"*/session_{session_id}/agents/main/wire.jsonl"]
     for pat in pats:
-        try:
-            cands = sorted(_sdk_sessions_root().glob(pat),
-                           key=lambda p: p.stat().st_mtime, reverse=True)
-        except OSError:
-            continue
+        cands = _fresh_cands(_sdk_sessions_root(), pat)
         if cands:
             return cands[0]
-    return None
+    return find_sdk_context(session_id)
+
+
+def find_sdk_context(session_id: str) -> Path | None:
+    """SDK 会话转录定位：sessions/<cwd 哈希>/<sid>/context.jsonl。
+
+    与 native 布局同层（*/session_<sid>/agents/main/wire.jsonl 的镜像），
+    覆盖 in-process SDK 自建会话；~/.kimi-code/sessions 与
+    sdk-share/sessions（POSIX 符号链接同店）两处都看，多候选取 mtime 最新。
+    """
+    from . import kimi_sdk_config as _ksc
+    sid = session_id.removeprefix("session_")
+    names = [sid, f"session_{sid}", f"session_{session_id}"]
+    cands: list[Path] = []
+    for root in (_sdk_sessions_root(), _ksc.native_sessions_root(),
+                 _ksc.sdk_share_dir() / "sessions"):
+        for name in names:
+            for pat in (f"*/{name}/context.jsonl",
+                        f"*/session_{name}/context.jsonl"):
+                cands.extend(_fresh_cands(root, pat))
+    fresh = [p for p in dict.fromkeys(cands) if p.is_file()]
+    if not fresh:
+        return None
+    return max(fresh, key=lambda p: p.stat().st_mtime)
 
 
 def _wire_to_records(path: Path) -> list[dict]:
@@ -317,9 +370,16 @@ def legacy_records(session_id: str) -> list[dict]:
 def adopt_legacy(session_id: str) -> str:
     """旧档会话首次续聊：把 messages/<sid>.jsonl 迁出为 .legacy.jsonl
     （SDK 落档后 read_messages 重建会覆盖它），返回要前置进首条 prompt
-    的转录前言；非旧档会话（已有 wire / 无旧档）回 "" 且不动任何文件。
-    只在首条 prompt 携带一次——转录随该条消息落进 wire，后续 resume 自带。"""
-    if find_sdk_wire(session_id) is not None:
+    的转录前言；非旧档会话（已有真源转录 / 无旧档）回 "" 且不动任何文件。
+    只在首条 prompt 携带一次——转录随该条消息落进 wire，后续 resume 自带。
+
+    SDK 会话短路（2026-12-05 桥 SDK 会话 94e4a849 实证）：会话已是 SDK
+    会话（find_sdk_wire 命中，或 sessions/*/<sid>/context.jsonl 存在）时
+    一律不生成恢复 prompt——转录本就在 context.jsonl 里由 SDK 自带，重复
+    前置 LEGACY_CARRY 曾使单条恢复 prompt 跑 8 小时堵死队列、且每条新消息
+    反复触发【会话历史迁入】。旧档 ACP 会话（两处皆无转录）判定不变。"""
+    if (find_sdk_wire(session_id) is not None
+            or find_sdk_context(session_id) is not None):
         return ""
     plain = _MSG_DIR / f"{session_id}.jsonl"
     recs = _parse_legacy_file(plain)
@@ -332,6 +392,23 @@ def adopt_legacy(session_id: str) -> str:
         transcript = ("（更早的记录已省略）\n…"
                       + transcript[-LEGACY_TRANSCRIPT_BUDGET:])
     return LEGACY_CARRY_HEAD + transcript + LEGACY_CARRY_TAIL
+
+
+class NativeSessionBusyError(RuntimeError):
+    """native 会话正被原生服务（:58627）活跃占用——API 层据此回 40913
+    （2026-12-05 owner 立项「native 会话活跃锁检测」）。
+
+    与 _SdkHandle.ensure 内通用 RuntimeError 空壳防御区分：api_sessions
+    send_prompt 对 busy 档必须 HTTP 层明确报错（绝不回落 SDK 建空壳），
+    对普通防御断言维持原 500 语义不变。
+    """
+
+    def __init__(self, session_id: str, pid: int = 0):
+        self.session_id = session_id
+        self.pid = pid
+        pid_txt = f"（pid {pid}）" if pid else ""
+        super().__init__(
+            f"会话在 Native 活跃中{pid_txt}，请关闭原生服务后再试")
 
 
 class _SdkHandle:
@@ -362,10 +439,10 @@ class _SdkHandle:
         # 正常路由下 native 会话在 api_sessions 已被代理分流，走到这里
         # 说明路由失效，必须 loud fail 而非静默空壳。
         from . import kimi_native_listing, kimi_native_lock
-        if kimi_native_lock.native_holder(session_id) is not None:
-            raise RuntimeError(
-                f"空壳防御：native 会话 {session_id} 正被原生进程持有，"
-                "禁止 SDK resume/create（应走 native 代理转发）")
+        _holder = kimi_native_lock.native_holder(session_id)
+        if _holder is not None:
+            raise NativeSessionBusyError(
+                session_id, int(_holder.get("pid") or 0))
         meta = session_meta.get(session_id)
         if meta.get("origin") != "bridge_owned":
             archived = any(n["id"] == session_id
@@ -374,9 +451,9 @@ class _SdkHandle:
                 # 扫描有 TTL 缓存且要求 state+wire 双全；直查目录兜底
                 archived = wire_canonical.find_session_dir(session_id) is not None
             if archived:
-                raise RuntimeError(
-                    f"空壳防御：native 档案会话 {session_id} 禁止 SDK "
-                    "resume/create（应走 native 代理转发）")
+                # 2026-12-05 锁检测扩展：档案在场但锁探针未命中（原生服务
+                # 不持锁/未起）——同样明确报错，绝不静默建空壳。
+                raise NativeSessionBusyError(session_id)
         self.spawn_pending = True
         try:
             # native-resume 接线（2026-11-27 owner 直修）：SDK 会话操作前
@@ -405,9 +482,16 @@ class _SdkHandle:
             # LLMNotSet turn 零产出。初修一律补 kimi-code/ 前缀，但把第三方别名
             # auto:kimi 误写成 kimi-code/auto:kimi 同样查不到（2026-12-04 复发）。
             # 现改为精确命中优先、补前缀兜底（kimi_sdk_config.canonical_model_key）。
+            from . import kimi_sdk_config as _ksc
             if m:
-                from . import kimi_sdk_config as _ksc
                 m = _ksc.canonical_model_key(m) or None
+            # 2026-12-07 LLMNotSet 复发（会话 85363469 实证）：客户端(1.1.25)
+            # model 传空串（跟随 CLI）或传 CLI 别名 auto:kimi 时，m 为 None 或
+            # 非 config.models 声明键 → SDK 无可用 LLM → turn 报「LLM not set」
+            # 零产出（ac9ff16 兜底只覆盖非空且正典可命中的路径）。空/未知别名
+            # 统一回落桥注册默认（声明过、SDK 可解析的键），保住首轮与续聊。
+            if not m or m not in (_ksc.kimi_declared_model_keys() or []):
+                m = _ksc.default_sdk_model() or None
             resumed = await _sdk.Session.resume(
                 _KaosPath(cwd), session_id=session_id, model=m, yolo=yolo)
             if resumed is None:
@@ -464,6 +548,60 @@ class _SdkHandle:
                 pass
 
 
+def _is_sdk_context(path: Path) -> bool:
+    """真源档案是 SDK 转录（context.jsonl）而非 SDK/native wire.jsonl。"""
+    return path is not None and path.name == "context.jsonl"
+
+
+def _strip_legacy_carry(session_id: str, recs: list[dict]) -> None:
+    """就地剥掉首条 prompt 携带的旧档转录包裹（原地修改 recs）。
+
+    adopt_legacy 把旧档转录前置进首条 prompt 时，旧档本身已并入读取，
+    留着即整段重复；只剥 LEGACY_CARRY 包裹、保留用户当时真正发的原文。
+    """
+    if not (legacy_records(session_id) and recs
+            and recs[0]["role"] == "user"
+            and recs[0]["content"][0].get("text", "").startswith(
+                LEGACY_CARRY_HEAD)):
+        return
+    txt = recs[0]["content"][0]["text"]
+    user_txt = txt.split(LEGACY_CARRY_TAIL, 1)[-1] if LEGACY_CARRY_TAIL in txt else ""
+    first = dict(recs[0])
+    first["content"] = [dict(recs[0]["content"][0], text=user_txt)]
+    recs[0] = first
+
+
+def _context_records_from(session_id: str, path: Path) -> list[dict]:
+    """context.jsonl → bridge 记录（旧→新）：优先 canonical 直读器
+    （read_sdk_context，含 think/user 字符串归一），它只扫 sdk-share 根，
+    find_sdk_wire 命中 ~/.kimi-code/sessions 直录时按同一语义回落本函数。"""
+    recs = read_sdk_context(session_id)
+    if recs:
+        return recs
+    out: list[dict] = []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for i, line in enumerate(lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(d, dict) or d.get("role") not in ("user", "assistant"):
+            continue        # _checkpoint/_usage 等簿记行跳过
+        text = _text_of(d.get("content"))
+        if not text:
+            continue
+        out.append({"id": str(d.get("id") or f"sdk{i}"), "role": d["role"],
+                    "content": [{"type": "text", "text": text}],
+                    "created_at": ""})
+    return out
+
+
 class KimiSdkSession:
     """与 KimiSession（ACP 版）同形：api 层（send/steer/interrupt/decide_*
     /read_messages/queue_state/pending_*）无感切换。"""
@@ -497,10 +635,13 @@ class KimiSdkSession:
         # 新档在后。尚无 wire 的旧会话此前恒空。
         legacy = legacy_records(self.session_id)
         path = find_sdk_wire(self.session_id)
-        if path is None:
+        if path is None or _is_sdk_context(path):
             # 无 wire（in-process SDK 只落 context.jsonl）：旧档 + context。
             # 非空旧档曾在此直接返回、挡住调用方的 context.jsonl 兜底，
             # 续聊后的新轮次从读径消失（mac 9102 实证）。
+            # context.jsonl 走 _context_records：read_sdk_context 只认
+            # sdk-share 根，find_sdk_wire 现已能命中 ~/.kimi-code/sessions
+            # 下的 SDK 布局——两条根都要覆盖（2026-12-05）。
             records = legacy + self._context_records()
             items = records[::-1]
             if before_id:
@@ -529,16 +670,13 @@ class KimiSdkSession:
         """SDK context.jsonl 记录（旧→新）。首条 prompt 携带的旧档转录
         （adopt_legacy 前置文本——旧档本身已并入，留着即整段重复）只剥
         包裹、保留用户当时真正发的原文。"""
-        recs = list(read_sdk_context(self.session_id) or [])
-        if (legacy_records(self.session_id) and recs
-                and recs[0]["role"] == "user"
-                and recs[0]["content"][0].get("text", "").startswith(
-                    LEGACY_CARRY_HEAD)):
-            txt = recs[0]["content"][0]["text"]
-            user_txt = txt.split(LEGACY_CARRY_TAIL, 1)[-1] if LEGACY_CARRY_TAIL in txt else ""
-            first = dict(recs[0])
-            first["content"] = [dict(recs[0]["content"][0], text=user_txt)]
-            recs[0] = first
+        path = find_sdk_wire(self.session_id)
+        if _is_sdk_context(path):
+            recs = _context_records_from(self.session_id, path)
+            _strip_legacy_carry(self.session_id, recs)
+        else:
+            recs = list(read_sdk_context(self.session_id) or [])
+            _strip_legacy_carry(self.session_id, recs)
         return recs
 
     # ---------- 生命周期 ----------
@@ -589,9 +727,17 @@ class KimiSdkSession:
     async def _turn(self, content: list) -> None:
         aggregator = _MessageAggregator(self)
         cancelled = False
+        timed_out = False
+        limit = turn_timeout_s()
         try:
-            async for msg in self._handle.run(content):
-                await aggregator.feed_async(msg)
+            if limit > 0:
+                await asyncio.wait_for(self._consume(aggregator, content),
+                                       limit)
+            else:
+                await self._consume(aggregator, content)
+        except asyncio.TimeoutError:
+            timed_out = True
+            await self._on_turn_timeout(limit)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -606,7 +752,7 @@ class KimiSdkSession:
                 {"op": "turn.upsert", "turn": {"state": "cancelled"}}])
         async with self._lock:
             self.active = None
-            if not cancelled and self.queue:
+            if not cancelled and not timed_out and self.queue:
                 nxt = self.queue.pop(0)
                 content = nxt["content"]
                 if nxt.pop("steered", False):
@@ -639,6 +785,44 @@ class KimiSdkSession:
             except Exception:
                 pass
             await self.hub.work_changed(self.session_id, False)
+
+    async def _consume(self, aggregator: "_MessageAggregator",
+                       content: list) -> None:
+        """SDK wire 流消费（单条 prompt 的执行体，受 turn 看门狗计时）。"""
+        async for msg in self._handle.run(content):
+            await aggregator.feed_async(msg)
+
+    async def _on_turn_timeout(self, limit: float) -> None:
+        """turn 超时处置：广播 failed、取消 SDK 运行、落审计事件（队列续跑）。"""
+        await self.hub.broadcast_ops(self.session_id, [
+            {"op": "turn.upsert", "turn": {
+                "state": "failed",
+                "error": (f"kimi turn 超时（>{int(limit)}s，"
+                          f"KIMI_SDK_TURN_TIMEOUT_S 可调）——已取消本轮，"
+                          "队列继续；长任务请拆分或调大阈值")}}])
+        try:
+            self._handle.cancel()
+        except Exception:
+            pass
+        try:
+            from . import audit
+            audit.log_event(event="kimi_turn_timeout",
+                            endpoint="kimi_sdk_backend",
+                            summary=(f"turn timeout sid={self.session_id[:8]} "
+                                     f"limit={int(limit)}s"),
+                            session_id=self.session_id,
+                            timeout_s=int(limit))
+        except Exception:
+            pass
+        try:
+            from . import execution_registry
+            await execution_registry.registry._emit(
+                {"session_id": self.session_id}, "turn_timeout",
+                {"session_id": self.session_id, "timeout_s": int(limit),
+                 "note": "单条 prompt 执行超过阈值，已标 failed 并取消，"
+                         "队列不堵"})
+        except Exception:
+            pass
 
     # ---------- 审批：manual 出 app 审批卡；放权（yolo）SDK 自动 approve ----------
     async def _handle_approval(self, req) -> None:
