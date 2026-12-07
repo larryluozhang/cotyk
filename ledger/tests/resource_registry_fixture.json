@@ -1,0 +1,35 @@
+{
+  "hosts": {
+    "mac": {"ssh": "mac", "role": "execution"},
+    "146": {"ssh": "146", "role": "execution"},
+    "deck": {"role": "scheduler"}
+  },
+  "backends": ["claude", "codex", "kimi"],
+  "valid_pairs": [
+    ["mac", "claude"],
+    ["mac", "codex"],
+    ["mac", "kimi"],
+    ["146", "claude"],
+    ["146", "codex"]
+  ],
+  "repos": {
+    "mac": [
+      "/Users/cherrot/kimi-mobile-app",
+      "/Users/cherrot/kimi-ios",
+      "/Users/cherrot/kimi-desktop",
+      "/Users/cherrot/task-ledger",
+      "/Users/cherrot/cotyk-bridge"
+    ],
+    "146": [
+      "/home/larry/kimi-mobile-app/bridge",
+      "/mnt/存储/projects/kimi-mobile-app"
+    ]
+  },
+  "windows": {
+    "codex_zcode": {
+      "timezone": "Asia/Shanghai",
+      "nightly": {"start": "23:00", "end": "09:00"},
+      "weekend_extended": true
+    }
+  }
+}

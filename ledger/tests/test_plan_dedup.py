@@ -1,5 +1,4 @@
 """H7 plan/task dedup: normalization, threshold, force and terminal compatibility."""
-import copy
 import concurrent.futures
 import json
 import os
@@ -38,7 +37,10 @@ class ObjectiveDedupTest(unittest.TestCase):
                 force_dup=False):
         plan = _valid_plan(plan_id=plan_id)
         plan["objective"] = objective
+        registry = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "resource_registry_fixture.json")
         return plan_flow.submit_plan(plan, actor="test", db=self.db,
+                                     registry_path=registry,
                                      review_llm=_review_ok, notify=lambda *_: None,
                                      force_dup=force_dup)
 
@@ -182,58 +184,6 @@ class ObjectiveDedupTest(unittest.TestCase):
         payload = json.loads(row["payload_json"])
         self.assertEqual(payload["duplicate"]["id"], "t-existing")
         self.assertEqual(payload["force_dup_actor"], "test-forcer")
-
-    def test_feishu_dispatch_sentence_dedup_reply(self):
-        """对话补派（feishu_dispatch）：近义直派被拒并指向已有任务；force_dup 旁路。"""
-        ledger = Ledger(self.db)
-        first = ledger.create_task("店小虾淘宝多店改造", "{}",
-                                   actor="feishu_dispatch")
-
-        class _Bot:
-            def recent_messages(self):
-                # 飞书 recent_messages 返回新→旧，tick 里 reversed 成旧→新
-                return [
-                    {"message_id": "m2",
-                     "body": {"content": json.dumps(
-                         {"text": "force_dup：店小虾淘宝多店改造工作"},
-                         ensure_ascii=False)}},
-                    {"message_id": "m1",
-                     "body": {"content": json.dumps(
-                         {"text": "自动：店小虾淘宝多店改造工作"},
-                         ensure_ascii=False)}},
-                ]
-
-            def send(self, text):
-                self.replies.append(text)
-
-        # 不真调网关：expand 直接返回固定合同（title 归一化后与已有任务同 objective）
-        def _expand(sentence):
-            return {"title": sentence, "backend": "claude", "host": "146",
-                    "repo": "/tmp/repo", "prompt": "p", "g0_command": "true"}
-
-        from ledger.feishu_dispatch import FeishuDispatch
-        bot = _Bot()
-        bot.replies = []
-        work_ledger = Ledger(self.db)
-        fd = FeishuDispatch(work_ledger, bot, dispatched_path=Path(self.tmp.name) / "seen.json",
-                            plan_db=self.db, expand=_expand)
-        # tick 会 sleep poll_seconds（默认 30s）；测试里把它压成 0
-        fd.poll_seconds = 0
-        fd._save_seen([])
-        fd.tick()
-        [reject_reply, force_reply] = bot.replies
-        self.assertIn("H7 重复任务", reject_reply)
-        self.assertIn(first, reject_reply)  # 拒绝指向已有任务单号
-        self.assertIn("force_dup", reject_reply)
-        self.assertIn("✅ 已派 T-", force_reply)
-        conn = sqlite3.connect(self.db)
-        try:
-            n_forced = conn.execute(
-                "SELECT COUNT(*) FROM events WHERE event_type='task.dedup_forced'"
-            ).fetchone()[0]
-        finally:
-            conn.close()
-        self.assertEqual(n_forced, 1)
 
     def _run_direct(self, title, force=False, expect_error=False):
         argv = ["--title", title, "--backend", "claude", "--host", "146",

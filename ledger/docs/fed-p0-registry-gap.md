@@ -56,12 +56,12 @@
 
 - 新增 `scripts/registry_reconcile.py`：
   - 输入源：a) `data/runner.json` bridges 段；b) 可选配置文件 `data/app-bridges.json`（从 `~/.cotyk/config.properties` host_profiles 导出的脱敏清单，含 ad-hoc 桥）；c) `GET /api/v1/realms/{realm}/bridges`。
-  - 对账：app/调度器清单 − 注册表 = 未注册集合；注册表 − 清单 = 幽灵注册。未注册→飞书告警（复用 `ledger/feishu_dispatch.py` 的 runner.json 凭证）；幽灵→高危告警。
+  - 对账：app/调度器清单 − 注册表 = 未注册集合；注册表 − 清单 = 幽灵注册。未注册→告警（stdout，app/巡检汇聚）；幽灵→高危告警。
   - 心跳核验：对注册表内 `last_seen` 超 90s（registry `ONLINE_WINDOW_SECONDS`）的桥标 offline 并告警。
 - systemd user timer（deck，`cotyk-registry-reconcile.timer`，每 15min）。
 - 涉及模块清单：
   - `scripts/registry_reconcile.py`（新增）
-  - `ledger/feishu_dispatch.py`（复用告警通道，或抽公共 notify）
+  - `scripts/registry_reconcile.py`（告警通道，FEISHU-RETIRE 后落 stdout）
   - `data/runner.json`（可选加 `registry` 段：url/realm/token）
   - deck systemd：新增 timer 单元（仿 `cotyk-registry.service` 写法）
 - ② runbook 草图：`docs/enrollment-runbook.md`——每座桥人工 `POST /api/v1/bridges/register`（realm/bridge_id/host_name/endpoint/public_key/capabilities + `cotyk-reg-v1` 签名，按 `registry/security.py::register_signing_bytes`），并钉扎 endpoint；动态端口桥改用 Tailscale 固定 IP+固定端口映射或 MagicDNS 名，注册表记录随之更新。
@@ -70,7 +70,7 @@
 
 1. D0：执行 ② runbook，先注册 7 座桥中的 5 座固定桥（token/公钥现成，风险最低）。
 2. D1：注册 2 座 58627 ad-hoc 桥（先给 mac/beelink 的 kimi-webbridge 做固定端口映射，避免动态端口反复失配）。
-3. D2：上线 ③ reconcile timer，先 `--dry-run` 观察一轮无误报，再启用飞书告警。
+3. D2：上线 ③ reconcile timer，先 `--dry-run` 观察一轮无误报，再启用告警。
 4. D7：核验注册表心跳全绿、无幽灵注册后，把"注册在表"接入 `ledger/contract_preflight.py`（桥不在表 → 合同预检警告），完成闭环。
 5. 二期：① 三端自动注册（app 首连弹出配对确认 → 签名注册），替代人工 runbook。
 

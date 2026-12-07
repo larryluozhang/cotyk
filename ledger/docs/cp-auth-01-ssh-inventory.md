@@ -9,7 +9,7 @@
 
 | 位置 | 用途 | 处置 |
 |---|---|---|
-| `ledger/runner.py:45` | runner 把 ssh 注入 retry/gates/feishu | 保留（诊断/门禁执行，属 service 职责） |
+| `ledger/runner.py:45` | runner 把 ssh 注入 retry/gates/merge_gate | 保留（诊断/门禁执行，属 service 职责） |
 | `ledger/monitor.py:143` | 跨主机进程/状态查询 | 保留（运维/诊断） |
 | `ledger/dispatch.py:316-430` | 交付检查、worktree 漂移检测、session 探测 | 保留（诊断） |
 | `ledger/gates.py` | 门禁跨主机执行 | 保留 |

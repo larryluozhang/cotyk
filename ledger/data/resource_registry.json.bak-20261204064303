@@ -1,0 +1,89 @@
+{
+  "hosts": {
+    "mac": {
+      "ssh": "mac",
+      "role": "execution"
+    },
+    "146": {
+      "ssh": "146",
+      "role": "execution"
+    },
+    "deck": {
+      "role": "scheduler"
+    },
+    "beelink": {
+      "ssh": "beelink",
+      "role": "execution"
+    },
+    "x1": {
+      "ssh": "x1",
+      "role": "execution"
+    }
+  },
+  "backends": [
+    "claude",
+    "codex",
+    "kimi"
+  ],
+  "valid_pairs": [
+    [
+      "146",
+      "claude"
+    ],
+    [
+      "146",
+      "codex"
+    ],
+    [
+      "beelink",
+      "kimi"
+    ],
+    [
+      "mac",
+      "claude"
+    ],
+    [
+      "mac",
+      "codex"
+    ],
+    [
+      "mac",
+      "kimi"
+    ],
+    [
+      "x1",
+      "claude"
+    ],
+    [
+      "x1",
+      "kimi"
+    ]
+  ],
+  "repos": {
+    "mac": [
+      "/Users/cherrot/kimi-mobile-app",
+      "/Users/cherrot/kimi-ios",
+      "/Users/cherrot/kimi-desktop",
+      "/Users/cherrot/task-ledger",
+      "/Users/cherrot/cotyk-bridge"
+    ],
+    "146": [
+      "/home/larry/kimi-mobile-app/bridge",
+      "/mnt/存储/projects/kimi-mobile-app",
+      "/mnt/存储/build/deeptutor-mobile",
+      "/mnt/存储/build/deeptutor-custom"
+    ]
+  },
+  "windows": {
+    "codex_zcode": {
+      "timezone": "Asia/Shanghai",
+      "nightly": {
+        "start": "23:00",
+        "end": "09:00"
+      },
+      "weekend_extended": true
+    }
+  },
+  "generated_from": "bridge_registry",
+  "generation": 1
+}

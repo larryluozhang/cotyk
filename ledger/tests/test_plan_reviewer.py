@@ -89,41 +89,47 @@ class TestGateRows(unittest.TestCase):
 
 
 class TestReviewPlan(unittest.TestCase):
+    _REGISTRY = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "resource_registry_fixture.json")
+
     def test_critical_mock(self):
-        result = review_plan(_plan(), objective="x", call_llm=_mock(critical=True))
+        result = review_plan(_plan(), objective="x", call_llm=_mock(critical=True), registry_path=self._REGISTRY)
         self.assertEqual(result["verdict"], "reject")
         self.assertEqual(result["recommendation"], "revise")
 
     def test_high_mock(self):
-        result = review_plan(_plan(), objective="x", call_llm=_mock(high=True))
+        result = review_plan(_plan(), objective="x", call_llm=_mock(high=True), registry_path=self._REGISTRY)
         self.assertEqual(result["verdict"], "warning")
 
     def test_medium_mock_pass(self):
-        result = review_plan(_plan(), objective="x", call_llm=_mock(medium=True))
+        result = review_plan(_plan(), objective="x", call_llm=_mock(medium=True), registry_path=self._REGISTRY)
         self.assertEqual(result["verdict"], "pass")
         self.assertEqual(result["recommendation"], "proceed")
 
     def test_illegal_llm_output_raises(self):
         with self.assertRaises(PlanReviewError):
-            review_plan(_plan(), objective="x", call_llm=lambda p: "不是 JSON")
+            review_plan(_plan(), objective="x", call_llm=lambda p: "不是 JSON", registry_path=self._REGISTRY)
         with self.assertRaises(PlanReviewError):
-            review_plan(_plan(), objective="x", call_llm=lambda p: '{"verdict": "ok"}')
+            review_plan(_plan(), objective="x", call_llm=lambda p: '{"verdict": "ok"}', registry_path=self._REGISTRY)
 
     def test_fenced_json_accepted(self):
         fenced = "```json\n" + json.dumps(
             {"verdict": "pass", "summary": "s", "findings": []}) + "\n```"
-        result = review_plan(_plan(), objective="x", call_llm=lambda p: fenced)
+        result = review_plan(_plan(), objective="x", call_llm=lambda p: fenced, registry_path=self._REGISTRY)
         self.assertEqual(result["verdict"], "pass")
 
 
 class TestDbWrite(unittest.TestCase):
+    _REGISTRY = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "resource_registry_fixture.json")
+
     def test_write_rows_by_gate(self):
         fd, db_path = tempfile.mkstemp(suffix=".db")
         os.close(fd)
         try:
             conn = sqlite3.connect(db_path)
             try:
-                review = review_plan(_plan(), objective="x", call_llm=_mock(high=True))
+                review = review_plan(_plan(), objective="x", call_llm=_mock(high=True), registry_path=self._REGISTRY)
                 rows = write_plan_validations(conn, _plan(), review)
                 self.assertEqual(len(rows), 1)
                 self.assertEqual((rows[0][1], rows[0][2]), ("P2", "warning"))

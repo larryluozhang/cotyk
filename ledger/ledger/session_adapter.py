@@ -51,7 +51,15 @@ class BridgeSessionAdapter:
                                result.get("session_id"), result.get("evidence") or {})
         if not binding.get("session_id"):
             return ProbeResult(ProbeStatus.UNKNOWN, evidence={"reason": "CREATE_RESPONSE_MISSING"})
-        info = self.bridge.session_info(binding["session_id"])
+        try:
+            info = self.bridge.session_info(binding["session_id"])
+        except Exception:
+            # 桥侧会话已消失（外力删除/桥重启丢注册表）：按 NOT_FOUND 终态
+            # 对账，让 reconciler 走 terminate 回收绑定，而不是让异常冒泡
+            # 炸掉整个 reconcile_stale tick。
+            return ProbeResult(ProbeStatus.NOT_FOUND, binding["session_id"],
+                               {"reason": "SESSION_INFO_UNAVAILABLE",
+                                "worker_confirmed_stopped": True})
         if not info:
             return ProbeResult(ProbeStatus.UNKNOWN, evidence={"reason": "META_MISSING"})
         metadata = info.get("metadata") or info

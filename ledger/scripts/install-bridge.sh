@@ -132,13 +132,13 @@ print(json.dumps({"realm_id": sys.argv[1], "bridge_id": sys.argv[2], "host_name"
     -H 'Content-Type: application/json' ${INSTALL_TOKEN:+-H "X-Install-Token: $INSTALL_TOKEN"} \
     -d "$REG_BODY" 2>/dev/null || echo 000)"
   if [ "$HTTP" = "200" ] || [ "$HTTP" = "201" ]; then
-    log "注册表签约成功（HTTP $HTTP）：$(cat "$DATA_DIR/.reg-resp.json")"
+    log "注册表签约成功（HTTP ${HTTP}）：$(cat "$DATA_DIR/.reg-resp.json")"
     REG_OK=1
   elif [ "$HTTP" = "409" ]; then
     log "注册表已有同 bridge_id 记录（幂等跳过重新注册）"
     REG_OK=1
   else
-    log "注册表签约失败（HTTP $HTTP）：$(cat "$DATA_DIR/.reg-resp.json" 2>/dev/null || echo 不可达)"
+    log "注册表签约失败（HTTP ${HTTP}）：$(cat "$DATA_DIR/.reg-resp.json" 2>/dev/null || echo 不可达)"
     log "可稍后重跑本脚本（幂等）；或先 curl $REGISTRY/api/v1/realms/$REALM/bridges 实查"
   fi
   rm -f "$DATA_DIR/.reg-resp.json"
@@ -148,7 +148,7 @@ fi
 if [ -z "$SERVER_DIR" ]; then
   log "未提供 --server-dir，跳过 runner.json 登记（在桥宿主上跑属正常）"
 elif [ ! -d "$SERVER_DIR" ]; then
-  log "server-dir 不存在（$SERVER_DIR）：跳过 runner.json 登记（纯远程桥模式）"
+  log "server-dir 不存在（${SERVER_DIR}）：跳过 runner.json 登记（纯远程桥模式）"
 else
   RUNNER="$SERVER_DIR/runner.json"
   if [ ! -f "$RUNNER" ]; then
@@ -160,7 +160,7 @@ else
     case "$TOKEN_REL" in "$SERVER_DIR"/*) TOKEN_REL="${TOKEN_REL#"$SERVER_DIR"/}";; *) TOKEN_REL="$TOKEN_FILE";; esac
     if [ ! -f "$TOKEN_FILE" ]; then
       umask 077; : > "$TOKEN_FILE"
-      log "token 占位文件已建：$TOKEN_FILE（请把该桥的 Bearer token 写入；页面不回显）"
+      log "token 占位文件已建：${TOKEN_FILE}（请把该桥的 Bearer token 写入；页面不回显）"
     fi
     "$PYBIN" - "$RUNNER" "$BRIDGE_ID" "$ENDPOINT" "$TOKEN_REL" <<'PY'
 import json, sys
@@ -221,9 +221,9 @@ HB_UNIT="cotyk-bridge-${BRIDGE_ID//:/-}-heartbeat"
 if [ "$(uname -s)" = "Darwin" ]; then
   PLIST="$HOME/Library/LaunchAgents/ai.cotyk.$HB_UNIT.plist"
   if [ "$DRY_RUN" = 1 ]; then
-    log "DRY-RUN: launchd 常驻 $PLIST（ProgramArguments=$PYBIN $HB_SCRIPT）"
+    log "DRY-RUN: launchd 常驻 ${PLIST}（ProgramArguments=$PYBIN ${HB_SCRIPT}）"
   elif [ -f "$PLIST" ]; then
-    log "launchd 已配置：$PLIST（幂等跳过）"
+    log "launchd 已配置：${PLIST}（幂等跳过）"
   else
     mkdir -p "$HOME/Library/LaunchAgents"
     cat > "$PLIST" <<EOF
@@ -244,9 +244,9 @@ else
   UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
   UNIT="$UNIT_DIR/$HB_UNIT.service"
   if [ "$DRY_RUN" = 1 ]; then
-    log "DRY-RUN: systemd --user 常驻 $UNIT（ExecStart=$PYBIN $HB_SCRIPT）"
+    log "DRY-RUN: systemd --user 常驻 ${UNIT}（ExecStart=$PYBIN ${HB_SCRIPT}）"
   elif [ -f "$UNIT" ]; then
-    log "systemd 单元已配置：$UNIT（幂等跳过重建）"
+    log "systemd 单元已配置：${UNIT}（幂等跳过重建）"
   else
     mkdir -p "$UNIT_DIR"
     cat > "$UNIT" <<EOF

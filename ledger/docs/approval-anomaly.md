@@ -20,7 +20,7 @@ g15_approval 卡，`/api/v1/approve` 服务端强制要求
 1. `ledger/approval_anomaly.py::compute_anomaly_flags`：五种启发式纯函数
    计算（ssh 注入可测；计算失败保守跳过，宁慢一步启发式不误伤正常卡）。
 2. `ledger/merge_gate.py::_run_g15`：G1.5 扫描完成后计算并落库
-   `merge_requests.anomaly_flags`（JSON 列表），同时附在飞书批2 卡文案。
+   `merge_requests.anomaly_flags`（JSON 列表），同时附在 app 批2 卡文案。
 3. `ledger/api.py`：`/api/v1/inbox` 的 g15_approval 卡带 `anomaly_flags`
    字段；`_approve_g15` 在 flags 非空时执行确认闸门（409/放行/审计）。
 4. schema：`merge_requests.anomaly_flags TEXT`，

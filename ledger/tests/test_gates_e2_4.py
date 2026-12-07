@@ -32,6 +32,12 @@ class FakeJudgeBridge:
         self.created += 1
         return f"j{self.created}"
 
+    def _create_session(self, request):
+        # session_allocator._create_session 契约：返回 session_id（falsy→
+        # CREATE_RESPONSE_UNKNOWN）。FakeJudgeBridge 无真会话，返回桩 id。
+        self.created += 1
+        return f"j{self.created}"
+
     def send_prompt(self, sid, text, permission_mode="manual"):
         self.busy_map[sid] = True
 
@@ -59,6 +65,9 @@ def fresh(ssh, contract_extra=None, judge=None):
     if judge:
         bridges["mac:codex"] = judge
     g = GateRunner(L, bridges, notify=lambda t: notes.append(t), ssh_runner=ssh)
+    # session_allocator 调度器租约：transition_task_guarded 要求 fencing_token
+    # 已获取且租约有效，否则 SchedulerFenced（2026-12-01 基线红）。
+    g.session_allocator.guard_scheduler()
     return tmp, L, g, notes
 
 

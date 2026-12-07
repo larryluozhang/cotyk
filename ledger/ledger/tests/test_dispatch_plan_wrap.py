@@ -144,7 +144,7 @@ class CliRedirectTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("plan_id: disp-", r.stdout)
         self.assertIn("awaiting_approval", r.stdout)
-        self.assertIn("批计划", r.stdout)
+        self.assertIn("批计划即执行", r.stdout)
         plans = self._rows("SELECT plan_id, status, run_mode FROM plans")
         self.assertEqual(len(plans), 1)
         self.assertEqual(plans[0]["status"], "awaiting_approval")

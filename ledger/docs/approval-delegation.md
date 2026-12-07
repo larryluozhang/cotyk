@@ -34,9 +34,9 @@ G1.5 批2（高风险合并二次批准）的默认执行者是主控 agent（`a
 落库形态：`merge_decisions.decision='g15_delegated_approve'`，
 `evidence.approved_by='agent:main'`、`evidence.channel='agent'`、
 `evidence.delegation={scope, policy_version, delegated_by:'owner'}`、
-`evidence.diff_review={...}`。merge_gate 轮询与 `/api/v1/approve` 同认
-该决策：`g15_status` 已置 approved 的 MR 直接进 candidate 管道，与人工
-飞书「批2」完全同效。
+`evidence.diff_review={...}`。`/api/v1/approve` 同认该决策：
+`g15_status` 已置 approved 的 MR 直接进 candidate 管道，与人工
+app「批2」完全同效。
 
 ### 2. 升级路径（必须转 owner 人工，agent 不得批）
 
@@ -66,7 +66,7 @@ POST /api/v1/delegation/revoke
 - 恢复：`{"restore": true}`，同事件流回放，**最新事件为准**。
 - 单条红线的撤回：`scope='redline:<id>'`（红线表记 `revoked_at` +
   realm 事件双留痕）。
-- 人工批2（飞书「批2」/ app 不带 `delegated_by`）**永不受撤回影响**——
+- 人工批2（app 不带 `delegated_by`）**永不受撤回影响**——
   收回委托只是收回 agent 的代批权，owner 自己的按钮永远在。
 
 ### 4. 审计报表（留痕是委托的合法性基础）

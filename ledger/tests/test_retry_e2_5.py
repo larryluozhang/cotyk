@@ -6,6 +6,7 @@ import json
 import shutil
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -85,6 +86,9 @@ def fresh(contract_extra=None):
         return 0, ""
 
     r = RetryManager(L, {"h": fb}, notify=lambda t: notes.append(t), ssh=ssh)
+    # session_allocator 调度器租约：transition_task_guarded 要求 fencing_token
+    # 已获取且租约有效，否则 SchedulerFenced（2026-12-01 基线红）。
+    r.session_allocator.guard_scheduler()
     return tmp, L, fb, r, notes
 
 
@@ -126,8 +130,13 @@ def test_rework_cap():
     try:
         t = mk_task(L, {"max_reworks": 1})
         a1 = L.create_attempt(t, dispatch_id=f"{t}:a1")
+        # core 活跃 attempt 唯一：a1 仍 active 时建 a2 被拒——先置 stale
+        L.transition_attempt(a1, "stale", actor_type="dispatcher")
         a2 = L.create_attempt(t, dispatch_id=f"{t}:a2",
                               supersedes_attempt_id=a1)
+        # 返工 cap 评估要求 latest attempt 为终态（core 新逻辑：非终态暂缓返工）；
+        # a2 已 supersede a1，置 stale 使 tick 进入 cap 评估分支。
+        L.transition_attempt(a2, "stale", actor_type="dispatcher")
         L.transition_task(t, "pending", actor_type="planner")
         L.transition_task(t, "dispatched", actor_type="d")
         L.transition_task(t, "running", actor_type="d")
@@ -147,8 +156,20 @@ def test_attempts_cap():
     tmp, L, fb, r, notes = fresh()
     try:
         t = mk_task(L, {"max_attempts": 2})
-        L.create_attempt(t, dispatch_id=f"{t}:a1")
-        L.create_attempt(t, dispatch_id=f"{t}:a2")
+        a1 = L.create_attempt(t, dispatch_id=f"{t}:a1")
+        L.transition_attempt(a1, "stale", actor_type="dispatcher")
+        a2 = L.create_attempt(t, dispatch_id=f"{t}:a2")
+        # attempts 上限统计排除 stale（FIX-20261121-10）——需 2 个非 stale
+        # 终态 attempt 才触发 cap；a1 stale 不计，补 a2+a2b 两个 failed。
+        for aid in (a2,):
+            L.transition_attempt(aid, "launching", actor_type="dispatcher")
+            L.transition_attempt(aid, "running", actor_type="dispatcher")
+            L.transition_attempt(aid, "failed", actor_type="dispatcher")
+        a2b = L.create_attempt(t, dispatch_id=f"{t}:a2b",
+                               supersedes_attempt_id=a2)
+        L.transition_attempt(a2b, "launching", actor_type="dispatcher")
+        L.transition_attempt(a2b, "running", actor_type="dispatcher")
+        L.transition_attempt(a2b, "failed", actor_type="dispatcher")
         L.transition_task(t, "pending", actor_type="planner")
         L.transition_task(t, "dispatched", actor_type="d")
         L.transition_task(t, "running", actor_type="d")
@@ -159,6 +180,158 @@ def test_attempts_cap():
         ok("3 attempt 总数封顶：超限 blocked(attempts_exhausted)")
     finally:
         L.close(); shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_infra_failures_exempt_from_attempt_cap():
+    """2026-12-04 实证：网关 429/额度耗尽的 attempt 不计入 max_attempts。
+
+    否则一轮网关冷却就能烧光 3 次预算把任务永久 blocked——而"修额度分类"
+    的任务本身也烧在其中（死锁实证：backlog-w1 五单全灭于此）。
+    """
+    import json as _json
+    from ledger.recovery import infra_attempt_ids
+    tmp = tempfile.mkdtemp(prefix="retry-infra-")
+    L = Ledger(Path(tmp) / "ledger.db")
+    t = mk_task(L, {"max_attempts": 2})
+    ids = []
+    for i in range(3):
+        a = L.create_attempt(t, dispatch_id=f"{t}:infra{i}")
+        for st in ("launching", "running", "failed"):
+            L.transition_attempt(a, st, actor_type="dispatcher")
+        ids.append(a)
+    # 三条都是 quota_exhausted 基础设施故障（active）
+    for a in ids:
+        L.conn.execute(
+            "INSERT INTO failure_records (failure_id, event_id, attempt_id, task_id,"
+            " failure_class, plane, confidence, classifier_version, status,"
+            " detected_at) VALUES (?,?,?,?,?,?,?,?,?, datetime('now'))",
+            (f"f-{a}", f"e-{a}", a, t, "quota_exhausted", "integration", 0.8,
+             "test", "active"))
+    L.conn.commit()
+    assert len(infra_attempt_ids(L.conn) & set(ids)) == 3
+    # 3 次 infra 失败（> max_attempts=2）后仍应可重派而非 blocked
+    L.transition_task(t, "pending", actor_type="planner")
+    L.transition_task(t, "dispatched", actor_type="d")
+    L.transition_task(t, "running", actor_type="d")
+    L.transition_task(t, "failed", actor_type="dispatcher")
+    L.transition_task(t, "pending", actor_type="planner")
+    ok("infra 故障 attempt 不计入 ceiling：3 次额度死亡后任务未 blocked")
+    L.close(); shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _quota_fail(L, t, i, tail):
+    aid = L.create_attempt(t, dispatch_id=f"{t}:q{i}")
+    L.transition_attempt(aid, "launching", actor_type="dispatcher")
+    L.transition_attempt(aid, "running", actor_type="dispatcher")
+    L.transition_attempt(aid, "failed", actor_type="dispatcher",
+                         payload={"reason": "quota"})
+    L.record_validation(attempt_id=aid, gate="G1", status="failed",
+                        subject_sha="0" * 40, evaluator_type="llm",
+                        idempotency_key=f"v:{aid}:G1",
+                        evidence={"output_tail": tail})
+    return aid
+
+
+def test_quota_keywords_classified_as_quota_exhausted():
+    from ledger.recovery import classify_failure
+    for kw in ("no active model quota", "models exhausted", "rate-limited",
+               "rate limited", "insufficient_quota", "shim error",
+               "no candidate model", "NO ACTIVE MODEL QUOTA"):
+        v = classify_failure(None, f"[g1 failed] {kw}")
+        assert v["failure_class"] == "quota_exhausted", (kw, v)
+        assert v["plane"] == "integration"
+
+
+def _quota_chain(tmp, tails, max_attempts):
+    """依次制造 tails 所列失败，每次经 recovery 分类入账。"""
+    from ledger.recovery import ShadowRecoveryController
+
+    class _PlainAllocator:
+        def transition_task_guarded(self_, task_id, to, **kw):
+            return L.transition_task(task_id, to, **kw)
+
+    Path(tmp).mkdir(parents=True, exist_ok=True)
+    L = Ledger(Path(tmp) / "ledger.db")
+    t = mk_task(L, {"max_attempts": max_attempts})
+    rc = ShadowRecoveryController(L, notify=lambda m: None)
+    rc.session_allocator = _PlainAllocator()
+    r = RetryManager(L, {}, notify=lambda m: None, recovery=rc)
+    r.session_allocator = _PlainAllocator()
+    for i, tail in enumerate(tails):
+        if L.get_task(t)["status"] != "pending":
+            L.transition_task(t, "pending", actor_type="planner")
+        _quota_fail(L, t, i, tail)
+        L.transition_task(t, "dispatched", actor_type="d")
+        L.transition_task(t, "running", actor_type="d")
+        L.transition_task(t, "failed", actor_type="dispatcher")
+        # 最后一次只分类不接管：任务停在 failed，交给 retry 判定是否 blocked
+        if i < len(tails) - 1:
+            rc.tick()
+    rc._classify_new_failures()
+    return L, t, rc, r
+
+
+def _expire_hold(L, rc, t):
+    """模拟 hold_until 到期（上一轮接管留下的挂起窗口）。"""
+    past = (datetime.now(timezone.utc)
+            - timedelta(minutes=1)).isoformat()
+    L.conn.execute("UPDATE tasks SET hold_until=? WHERE task_id=?", (past, t))
+    L.conn.commit()
+    assert not rc.hold_active(t)
+
+
+def test_three_quota_failures_not_blocked_and_revive_after_hold():
+    """3 次 quota 失败（新关键词）不 blocked；hold 到期自动可重派。"""
+    tmp = tempfile.mkdtemp(prefix="retry-quota-")
+    tails = ["zcode: no active model quota for this account",
+             "gateway: models exhausted (rate-limited)",
+             "shim error: no candidate model · insufficient_quota"]
+    try:
+        L, t, rc, r = _quota_chain(tmp, tails, max_attempts=3)
+        classes = [row["failure_class"] for row in L.conn.execute(
+            "SELECT failure_class FROM failure_records WHERE task_id=?"
+            " ORDER BY detected_at, failure_id", (t,))]
+        assert classes == ["quota_exhausted"] * 3, classes
+        assert L.get_task(t)["status"] == "failed"
+        # hold 窗口内 retry 不动手（不 blocked）
+        r._maybe_rework(t, L.get_task(t)["contract"])
+        assert L.get_task(t)["status"] == "failed"
+        # 到期后判定：3 次 quota 全豁免 → 回 pending，调度器可重派
+        _expire_hold(L, rc, t)
+        r._maybe_rework(t, L.get_task(t)["contract"])
+        assert L.get_task(t)["status"] == "pending", L.get_task(t)["status"]
+        assert t in L.ready_tasks()
+    finally:
+        L.close(); shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_mixed_quota_and_real_failure_still_counts_real_one():
+    """2 quota + 1 真失败：quota 豁免，真失败照常计数。"""
+    tmp = tempfile.mkdtemp(prefix="retry-mixed-")
+    L = None
+    try:
+        L, t, rc, r = _quota_chain(
+            tmp, ["no active model quota", "models exhausted",
+                  "tests failed: assertion error in foo"],
+            max_attempts=1)
+        assert L.get_task(t)["status"] == "failed"
+        _expire_hold(L, rc, t)
+        r._maybe_rework(t, L.get_task(t)["contract"])
+        assert L.get_task(t)["status"] == "blocked"
+        # 放宽到 2：仅 1 次真失败 → 不 blocked
+        L2, t2, rc2, r2 = _quota_chain(
+            tmp + "b", ["no active model quota", "models exhausted",
+                        "tests failed: assertion error in foo"],
+            max_attempts=2)
+        _expire_hold(L2, rc2, t2)
+        r2._maybe_rework(t2, L2.get_task(t2)["contract"])
+        assert L2.get_task(t2)["status"] == "pending", L2.get_task(t2)["status"]
+        L2.close()
+    finally:
+        if L is not None:
+            L.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(tmp + "b", ignore_errors=True)
 
 
 def test_cancel_running_task():
@@ -228,6 +401,9 @@ def main():
     test_cancel_running_task()
     test_cancel_quarantine()
     test_cancel_pending_direct()
+    test_quota_keywords_classified_as_quota_exhausted()
+    test_three_quota_failures_not_blocked_and_revive_after_hold()
+    test_mixed_quota_and_real_failure_still_counts_real_one()
     print(f"\nE2.5 retry/cancel 全部通过：{len(PASS)} 项")
 
 

@@ -8,7 +8,7 @@
 - registry GET /api/v1/realms/{realm}/bridges。
 
 三输出（FED-P0b ③草图）：
-- 未注册集合（清单 − 注册表）→ 飞书告警；
+- 未注册集合（清单 − 注册表）→ 告警（stdout，app/巡检汇聚）；
 - 幽灵注册（注册表 − 清单）→ 高危告警；
 - 注册表内 last_seen 超 90s（registry ONLINE_WINDOW_SECONDS）→ offline 告警。
 
@@ -107,24 +107,14 @@ def exit_code(result: dict) -> int:
 
 
 def send_alert(text: str, runner: dict) -> bool:
-    """复用 ledger/merge_gate.py::FeishuBot，凭证取 runner.json feishu 段。"""
-    feishu = runner.get("feishu") or {}
-    if not (feishu.get("app_id") and feishu.get("chat_id")):
-        print("feishu 凭证缺失，跳过告警")
-        return False
-    try:
-        from ledger.merge_gate import FeishuBot
-        bot = FeishuBot(feishu["app_id"], feishu.get("app_secret", ""), feishu["chat_id"])
-        bot.send(text)
-        return True
-    except Exception as exc:  # 告警失败不影响退出码语义，只记日志
-        print(f"飞书告警发送失败：{exc}")
-        return False
+    """FEISHU-RETIRE：告警仅落 stdout（app/巡检从日志汇聚，不再发飞书）。"""
+    print(f"[registry-reconcile alert]\n{text}")
+    return True
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="注册表 reconciliation 巡逻")
-    ap.add_argument("--dry-run", action="store_true", help="只打印，不发飞书告警")
+    ap.add_argument("--dry-run", action="store_true", help="只打印，不发告警")
     args = ap.parse_args(argv)
 
     runner = load_json(ROOT / "data/runner.json") or {}
@@ -149,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
         print("--dry-run：不发送告警")
     elif exit_code(result) != EXIT_OK:
         sent = send_alert(text, runner)
-        print(f"飞书告警{'已发送' if sent else '未发送'}")
+        print(f"告警{'已发送' if sent else '未发送'}")
     return exit_code(result)
 
 

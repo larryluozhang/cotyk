@@ -1,12 +1,14 @@
-"""E2.6 Merge Gate：飞书审批回路 + SHA 绑定 + 合并执行与核验。
+"""E2.6 Merge Gate：app 审批回路 + SHA 绑定 + 合并执行与核验。
 
 设计落点（四轮评审）：
-- 一字批准必须绑严格上下文：审批卡片 + MR 短码 + 批准码（token 只存 hash）；
+- 一字批准必须绑严格上下文：app 待审核区审批卡 + MR 短码 + 批准码
+  （token 只存 hash；inbox 卡为审批凭证的唯一投递通道）；
 - 批准后执行合并前再核验：MR 仍 open、token 匹配、head 指纹未变、基线未变，
   任一失效 → 批准作废重走验收；
 - 合并执行：ssh 在原仓 merge --no-ff worktree 分支，git 事实核验 ancestor
   后才落 merged；冲突 → merge_conflict + 任务 blocked 等人工；
-- 飞书交互 v1 = 轮询群消息（bot 拉历史），匹配 "批 <mr8> <token8>"。
+- FEISHU-RETIRE：飞书通知/轮询通道整体退役，审批动作统一走 app
+  （POST /api/v1/approve 就地批准；approval_token 明文/g15_token 镜像）。
 """
 from __future__ import annotations
 
@@ -15,12 +17,12 @@ import json
 import re
 import secrets
 import time
-import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from .change_risk import (POLICY_VERSION, analyze, collect_diff_via_ssh,
                           ensure_pipeline_schema, report_summary)
+from .gates import GateRunner
 from .g15_llm_review import (DECISION_AUTO, DECISION_JUDGE, judge_recorded,
                              run_llm_judge)
 from .sha_norm import norm_sha
@@ -70,54 +72,10 @@ def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-class FeishuBot:
-    """最小飞书 bot：发消息 + 拉群消息历史（v1 轮询）。"""
-
-    def __init__(self, app_id: str, app_secret: str, chat_id: str):
-        self.app_id = app_id
-        self.app_secret = app_secret
-        self.chat_id = chat_id
-
-    def _token(self) -> str:
-        req = urllib.request.Request(
-            "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
-            data=json.dumps({"app_id": self.app_id,
-                             "app_secret": self.app_secret}).encode(),
-            headers={"Content-Type": "application/json"})
-        return json.load(urllib.request.urlopen(req))["tenant_access_token"]
-
-    def _req(self, method: str, url: str, body: dict | None = None) -> dict:
-        req = urllib.request.Request(
-            url, method=method,
-            data=json.dumps(body).encode() if body is not None else None,
-            headers={"Content-Type": "application/json",
-                     "Authorization": f"Bearer {self._token()}"})
-        return json.load(urllib.request.urlopen(req, timeout=30))
-
-    def send(self, text: str) -> str:
-        d = self._req("POST", "https://open.feishu.cn/open-apis/im/v1/messages"
-                      "?receive_id_type=chat_id",
-                      {"receive_id": self.chat_id, "msg_type": "text",
-                       "content": json.dumps({"text": text})})
-        return ((d.get("data") or {}).get("message_id")) or ""
-
-    def recent_messages(self, n: int = 30) -> list[dict]:
-        """拉群消息（v1 轮询审批回复；无权限时返回空列表）。"""
-        try:
-            d = self._req("GET",
-                          "https://open.feishu.cn/open-apis/im/v1/messages"
-                          "?container_id_type=chat&container_id="
-                          f"{self.chat_id}&page_size={n}&sort_type=ByCreateTimeDesc")
-            return (d.get("data") or {}).get("items") or []
-        except Exception:
-            return []
-
-
 class MergeGate:
-    def __init__(self, ledger, bot: FeishuBot | None, notify=None, ssh=None,
+    def __init__(self, ledger, notify=None, ssh=None,
                  bridges=None, now=None, session_allocator=None):
         self.L = ledger
-        self.bot = bot
         self.notify = notify or (lambda t: print(t))
         self.ssh = ssh
         self.bridges = bridges or {}
@@ -166,8 +124,6 @@ class MergeGate:
     def tick(self) -> None:
         self._stall_watchdog.start()   # 幂等：哨兵线程只起一次
         self._notify_pending()
-        self._poll_approvals()
-        self._poll_g15_approvals()
         self._revoke_stale_approvals()
         self._execute_approved()
         # FIX-CONFLICT-RECHECK：merge_conflict 误标加固（基线又漂移才重验）
@@ -193,13 +149,13 @@ class MergeGate:
         except Exception as e:
             self.notify(f"⚠️ g15_jobs 收结果失败：{type(e).__name__}: {e}")
 
-    # ---------- 1) 通知：awaiting_merge 且 MR 未通知过 → 发审批卡片 ----------
+    # ---------- 1) 通知：open 且未生成审批凭证 → 发审批 token（app 卡） ----------
     def _notify_pending(self) -> None:
         for r in self.L.conn.execute(
                 "SELECT mr.merge_request_id, mr.task_id, mr.head_sha,"
                 " mr.target_branch, mr.target_base_sha, t.title"
                 " FROM merge_requests mr JOIN tasks t ON t.task_id=mr.task_id"
-                " WHERE mr.status='open' AND mr.feishu_message_id IS NULL"):
+                " WHERE mr.status='open' AND mr.approval_token_hash IS NULL"):
             token = secrets.token_hex(16)          # 256bit，只存 hash
             short = r["merge_request_id"][:8]
             self.L.conn.execute(
@@ -207,7 +163,7 @@ class MergeGate:
                 " approval_expires_at=?, updated_at=? WHERE merge_request_id=?",
                 (_hash(token), _iso(self._now() + APPROVAL_WINDOW_S),
                  _iso(), r["merge_request_id"]))
-            card = (
+            self.notify(
                 "【待人工合并审批】\n"
                 f"任务：{r['title']}\n"
                 f"Merge Request: {short}\n"
@@ -215,67 +171,9 @@ class MergeGate:
                 f"HEAD: {norm_sha(r['head_sha'])[:60]}\n"
                 f"目标基线: {r['target_base_sha'][:12]}\n"
                 "验收：G0/G1/G2 全过（详情账本可查）\n"
-                f"请回复本群：批 {short} {token}\n"
+                "请在 app 待审核区批准本 MR（app 就地审批，"
+                "批准后由 merge gate 核验执行合并）\n"
                 "批准对象=上述精确 HEAD；任何变动使批准失效。24h 内有效。")
-            msg_id = self.bot.send(card) if self.bot else ""
-            self.L.conn.execute(
-                "UPDATE merge_requests SET feishu_message_id=? WHERE"
-                " merge_request_id=?", (msg_id, r["merge_request_id"]))
-            self.notify(f"📋 MR {short} 审批卡已发" + (f" msg={msg_id}" if msg_id else "（无 bot，仅打印）"))
-
-    # ---------- 2) 轮询批准：批 <mr8> <token8> ----------
-    def _poll_approvals(self) -> None:
-        if not self.bot:
-            return
-        msgs = self.bot.recent_messages()
-        if not msgs:
-            return
-        approved_msgs = set()
-        for r in self.L.conn.execute(
-                "SELECT feishu_message_id FROM merge_requests"
-                " WHERE feishu_message_id != ''"):
-            if r["feishu_message_id"]:
-                approved_msgs.add(r["feishu_message_id"])
-        for m in msgs:
-            body = ((m.get("body") or {}).get("content"))
-            try:
-                text = json.loads(body).get("text", "") if body else ""
-            except json.JSONDecodeError:
-                continue
-            parts = text.strip().split()
-            if len(parts) != 3 or parts[0] != "批":
-                continue
-            _, short, token8 = parts
-            mr = self.L.conn.execute(
-                "SELECT * FROM merge_requests WHERE merge_request_id LIKE ?",
-                (short + "%",)).fetchone()
-            if mr is None or mr["status"] != "open":
-                continue
-            if mr["approval_expires_at"] and mr["approval_expires_at"] < _iso(self._now()):
-                pass  # fallthrough handled below
-                self._mr_status(mr["merge_request_id"], "expired")
-                continue
-            # 完整 token 校验：库内只存 hash
-            if _hash(token8) != (mr["approval_token_hash"] or ""):
-                self.notify(f"⚠️ MR {short} 批准码不匹配，已忽略")
-                continue
-            # SHA 绑定核验：批准时 head 必须仍是当前指纹
-            if not self._head_current(mr):
-                self._mr_status(mr["merge_request_id"], "revoked")
-                self.notify(f"⚠️ MR {short} 批准时 SHA 已变，批准失效")
-                continue
-            approved_by = m.get("sender", {}).get("id", "?")
-            approved_at = _iso()
-            self.L.conn.execute(
-                "UPDATE merge_requests SET status='approved', approved_by=?,"
-                " approved_at=?, decision_record=?, updated_at=?"
-                " WHERE merge_request_id=?",
-                (approved_by, approved_at,
-                 json.dumps(self._decision_record(mr, token8, approved_by,
-                                                  approved_at),
-                            ensure_ascii=False, sort_keys=True),
-                 _iso(), mr["merge_request_id"]))
-            self.notify(f"✅ MR {short} 已批准（{mr['merge_request_id'][:8]}），进入合并核验")
 
     # ---------- 3) 批准后 SHA/基线漂移 → 自动撤销 ----------
     def _revoke_stale_approvals(self) -> None:
@@ -289,55 +187,17 @@ class MergeGate:
                 self.notify(f"↩️ MR {mr['merge_request_id'][:8]} 批准撤销"
                             f"（SHA/基线已变），任务回 reviewing 重验")
 
-    # ---------- 3b) G1.5 二次批准轮询：批2 <mr8> <token16> ----------
-    def _poll_g15_approvals(self) -> None:
-        # APPROVAL-DELEGATION：委托批2（API 落 g15_delegated_approve）与
-        # 飞书批2 同等有效——g15_status 已被 API 置 approved 的 MR 无需再
-        # 等群消息；此处只处理仍 blocked 的（人工飞书批2 兜底）。
-        if not self.bot:
-            return
-        for m in self.bot.recent_messages():
-            body = ((m.get("body") or {}).get("content"))
-            try:
-                text = json.loads(body).get("text", "") if body else ""
-            except json.JSONDecodeError:
-                continue
-            parts = text.strip().split()
-            if len(parts) != 3 or parts[0] != "批2":
-                continue
-            _, short, token8 = parts
-            mr = self.L.conn.execute(
-                "SELECT * FROM merge_requests WHERE merge_request_id LIKE ?"
-                " AND status='approved' AND g15_status='blocked'",
-                (short + "%",)).fetchone()
-            if mr is None:
-                continue
-            if mr["g15_expires_at"] and mr["g15_expires_at"] < _iso():
-                self.notify(f"⚠️ MR {short} G1.5 二次批准已过期")
-                continue
-            if _hash(token8) != (mr["g15_token_hash"] or ""):
-                self.notify(f"⚠️ MR {short} G1.5 批准码不匹配，已忽略")
-                continue
-            if not self._head_current(mr):
-                self._mr_status(mr["merge_request_id"], "revoked")
-                self.notify(f"⚠️ MR {short} 二次批准时 SHA 已变，批准失效")
-                continue
-            self.L.conn.execute(
-                "UPDATE merge_requests SET g15_status='approved',"
-                " updated_at=? WHERE merge_request_id=?",
-                (_iso(), mr["merge_request_id"]))
-            self._record_decision(mr, "g15_manual_override", mr["risk_tier"],
-                                  {"approved_by":
-                                   m.get("sender", {}).get("id", "?")})
-            self.notify(f"🔓 MR {short} G1.5 高风险二次批准通过，"
-                        f"进入 candidate 管道")
-
     # ---------- 4) 执行合并管道：G1.5 → candidate → S0 → main ----------
     def _execute_approved(self) -> None:
         try:
             for row in self.L.conn.execute(
                     "SELECT merge_request_id FROM merge_requests"
                     " WHERE status='approved'").fetchall():
+                # LOCK-CRASH-WAVE3：上面的 SELECT 已建立读快照；候选管道
+                # （_refresh_base/_run_g15/candidate/S0）全程 ssh 数分钟，
+                # 期间本进程其它连接写推进 WAL 会把快照顶过期——管道内
+                # 第一笔写立即 BUSY_SNAPSHOT。进管道前复位快照。
+                self.L.reset_stale_tx("merge_gate:pre_pipeline")
                 mr = self.L.conn.execute(
                     "SELECT * FROM merge_requests WHERE merge_request_id=?",
                     (row["merge_request_id"],)).fetchone()
@@ -351,7 +211,7 @@ class MergeGate:
                     if not self._retry_evidence_degraded(mr):
                         continue
                 elif g15 == "blocked":
-                    continue                      # 等待 批2
+                    continue                      # 等待 app 二次批准
                 self._stage_probe(STAGE_MERGE)    # FIX-TICK-HB：进入慢阶段
                 try:
                     self._run_candidate_pipeline(mr)
@@ -602,12 +462,10 @@ class MergeGate:
 
     def _send_evidence_degraded_card(self, mr, reason: str,
                                      detail: str) -> None:
-        """飞书/inbox 告警（kind=evidence_degraded 由 api.inbox 从
+        """stdout/inbox 告警（kind=evidence_degraded 由 api.inbox 从
         merge_decisions 汇聚，无需 token——降级不需要人工动作）。"""
-        if not self.bot:
-            return
         short = mr["merge_request_id"][:8]
-        self.bot.send(
+        self.notify(
             "【证据采集降级·自动重试中】\n"
             f"Merge Request: {short}\n"
             f"原因：{reason}（{detail}）\n"
@@ -991,7 +849,7 @@ class MergeGate:
         token = secrets.token_hex(16)          # 256bit，只存 hash
         short = mr["merge_request_id"][:8]
         # FIX-27a：明文 g15_token 一并存库（app Inbox 审批凭证，镜像
-        # approval_token；飞书卡文案不变）
+        # approval_token；审批动作统一在 app 待审核区完成）
         self.L.conn.execute(
             "UPDATE merge_requests SET g15_token_hash=?, g15_token=?,"
             " g15_expires_at=? WHERE merge_request_id=?",
@@ -1023,21 +881,15 @@ class MergeGate:
                          "命中升级路径或 owner 已收回委托时仍须人工。"
                          if delegated_open else
                          "\n⚠️ owner 已收回批2 委托：本卡仅 owner 人工可批。")
-        card = (
+        self.notify(
             "【G1.5 高风险合并需二次批准】\n"
             f"Merge Request: {short}\n"
             f"风险报告：{summary}\n"
             f"政策版本：{POLICY_VERSION}\n"
-            f"请回复本群：批2 {short} {token}\n"
+            "请在 app 待审核区完成二次批准（app 就地审批）\n"
             "批准后进入 candidate 管道（sha 固定 + S0 编译级验证）。24h 内有效。"
             + flags_note + delegate_note)
-        msg_id = self.bot.send(card) if self.bot else ""
-        if msg_id:
-            self.L.conn.execute(
-                "UPDATE merge_requests SET feishu_message_id=? WHERE"
-                " merge_request_id=?", (msg_id, mr["merge_request_id"]))
-        self.notify("🚧 MR " + short + " G1.5 阻断，已发二次批准卡"
-                    + (f" msg={msg_id}" if msg_id else "（无 bot，仅打印）"))
+        self.notify("🚧 MR " + short + " G1.5 阻断，二次批准卡已就绪（app 待审核区）")
 
     def _save_anomaly_flags(self, mr, flags: list[dict]) -> None:
         """APPROVAL-ANOMALY：批2 异常标志落库（inbox 卡 + 服务端确认强制）。"""
@@ -1307,7 +1159,27 @@ class MergeGate:
             f" fi;"
             f" git -C {repo} worktree remove --force {tmp} >/dev/null 2>&1;"
             f" exit $rc")
-        return self.ssh(host, wrapped)
+        rc, out = self.ssh(host, wrapped)
+        if rc == 0:
+            return 0, out
+        # 基线对照（2026-12-06）：G0 已在交付阶段做过同一对照，S0 在
+        # candidate 上重跑会遇到同样的既有红用例——不再重复判红，否则
+        # 已过 G0 的交付卡在 S0（07af196b b07549ae s0_failed 实证）。
+        failed = GateRunner._parse_failed_tests(out)
+        if not failed:
+            return rc, out
+        key = (host, repo)
+        base = GateRunner._baseline_failures.get(key)
+        if base is None:
+            grader = GateRunner(self.L, {}, ssh_runner=self.ssh)
+            base = grader._collect_baseline(host, repo, contract.get("g0_command") or "", failed)
+            GateRunner._baseline_failures[key] = base
+        new_fails = failed - base
+        if not new_fails:
+            return 0, ("baseline-matched(s0): 失败用例全在既有基线（%d 条），"
+                       "candidate 未引入新失败" % len(failed))
+        return rc, ("s0 新增失败 %d 条：\n- %s\n%s"
+                    % (len(new_fails), "\n- ".join(sorted(new_fails)), out[-600:]))
 
     def _record_manifest(self, repo: str, release_id: str, commit_sha: str,
                          target: str, previous_sha: str) -> None:

@@ -344,6 +344,18 @@ class SessionAllocator:
                          "owner_agent_id": "dispatcher", "title": task["title"],
                          "permission_mode": "auto"},
         }
+        # 模型池三层分离（2026-11-30）：派单建会话统一校验——Realm
+        # Policy + 合同 backend + 目标桥能力（重试/改派走同一入口，撤权
+        # 不豁免）。
+        from ledger import model_pool as _model_pool
+        target_route = json.loads(binding["resolved_target_json"]).get(
+            "route_key", "")
+        _model_pool.validate_model_request(
+            self.ledger.conn,
+            task_contract=contract,
+            requested_model=contract.get("model") or "",
+            execution_target=target_route,
+            cli_default_model=getattr(bridge, "default_model", "") or "")
         binding = self.repository.start_creation(binding["id"], binding["version"], request=request,
                                                   scheduler_id=self.scheduler_id, epoch=self.fencing_token)
         try:
@@ -455,6 +467,20 @@ class SessionAllocator:
             return turn
         target = json.loads(allocation.binding["resolved_target_json"])
         bridge = self.bridges[target["route_key"]]
+        # 模型池三层分离：prompt 转发前二次校验（接单与发送间撤权窗口；
+        # 被撤权/转 Deny 拒绝发送，不静默降级）。model 取 attempt 记录的
+        # requested_model（用户请求原样），合同兜底。
+        from ledger import model_pool as _model_pool
+        att = self.ledger.get_attempt(attempt_id)
+        contract = json.loads(
+            self.ledger.get_task(att["task_id"])["contract"])
+        _model_pool.validate_model_request(
+            self.ledger.conn,
+            task_contract=contract,
+            requested_model=(att.get("requested_model")
+                             or contract.get("model") or ""),
+            execution_target=target.get("route_key", ""),
+            cli_default_model=getattr(bridge, "default_model", "") or "")
         try:
             self.repository.assert_scheduler(self.scheduler_id, self.fencing_token)
             parameters = inspect.signature(bridge.send_prompt).parameters

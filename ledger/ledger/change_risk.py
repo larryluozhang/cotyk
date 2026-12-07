@@ -75,8 +75,6 @@ CREATE TABLE IF NOT EXISTS merge_requests (
      'g15_blocked','s0_failed')),
   approval_token_hash TEXT,
   approval_expires_at TEXT,
-  feishu_chat_id     TEXT,
-  feishu_message_id  TEXT,
   approved_by        TEXT,
   approved_at        TEXT,
   required_approvals INTEGER NOT NULL DEFAULT 1,
@@ -117,11 +115,15 @@ def ensure_pipeline_schema(conn) -> None:
             conn.execute("DROP TABLE merge_requests")
             conn.execute(_NEW_MR_SQL)
             if rows:
-                ph = ",".join("?" for _ in old_cols)
+                # FEISHU-RETIRE：旧表可能带 feishu_chat_id/feishu_message_id
+                # 历史列，新表已剔除——迁移时丢弃这两列（飞书通道已退役）。
+                keep = [c for c in old_cols
+                        if c not in ("feishu_chat_id", "feishu_message_id")]
+                ph = ",".join("?" for _ in keep)
                 conn.executemany(
-                    f"INSERT INTO merge_requests ({','.join(old_cols)})"
+                    f"INSERT INTO merge_requests ({','.join(keep)})"
                     f" VALUES ({ph})",
-                    [[r[c] for c in old_cols] for r in rows])
+                    [[r[c] for c in keep] for r in rows])
             # 重建后补新增列（老列清单里没有的），防"枚举未扩旧表"路径漏列
             have = {r[1] for r in conn.execute(
                 "PRAGMA table_info(merge_requests)")}

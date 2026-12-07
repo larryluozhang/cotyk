@@ -1,8 +1,8 @@
 """SQLite 连接统一纪律（FIX-LOCKSTORM 2026-11-28）：全仓唯一 connect helper。
 
 背景：调度器 '[lock-heal] exit42' 每晚 170+ 次——多写者（scheduler tick /
-API server / G15 评审线程池共享 sqlite 连接 / feishu_dispatch）并发写同一
-库，busy_timeout 不足 + 连接跨线程共享 → SQLITE_BUSY 即自杀。
+API server / G15 评审线程池共享 sqlite 连接）并发写同一库，
+busy_timeout 不足 + 连接跨线程共享 → SQLITE_BUSY 即自杀。
 
 纪律（本模块为唯一落点）：
 1. 连接禁止跨线程共享：本模块创建的每个连接记录 owner 线程；在其它线程
@@ -13,9 +13,16 @@ API server / G15 评审线程池共享 sqlite 连接 / feishu_dispatch）并发�
    指数退避重试（默认 3 次，总预算 ≤10s），仍失败才上抛；
    [lock-heal] exit42 保留为最后手段，预期触发率归零。
 4. 观测：锁等待耗时直方图（p50/p99）进 healthz/stats（db_lock_stats()）。
+5. LOCK-CRASH-WAVE3（2026-11-30）：进程级连接登记簿（__init__ 即登记，
+   关闭即注销）——锁错误瞬间可 dump 进程内全部连接的 in_transaction
+   状态（crash-loop 三波 lsof 只见'自己'的连接，病灶却在进程内某个
+   残留事务/旧读快照上，外部 lsof 永远看不见自己线程的事务态）。
+   每次锁重试打 [lock-retry] 观测行（waited_ms/attempt/连接标识/
+   in_transaction），慢写者是谁从日志直接可读。
 """
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 import time
@@ -52,13 +59,31 @@ class GuardedConnection:
     对既有代码零侵入；row_factory 等属性读写透传到底层连接。
     """
 
-    __slots__ = ("_raw", "_owner", "_db_path", "_allow_cross")
+    __slots__ = ("_raw", "_owner", "_db_path", "_allow_cross", "_conn_id",
+                 "_component", "_closed")
 
-    def __init__(self, raw: sqlite3.Connection, db_path: str):
+    def __init__(self, raw: sqlite3.Connection, db_path: str,
+                 component: str = ""):
         object.__setattr__(self, "_raw", raw)
         object.__setattr__(self, "_owner", threading.get_ident())
         object.__setattr__(self, "_db_path", db_path)
         object.__setattr__(self, "_allow_cross", False)
+        object.__setattr__(self, "_conn_id",
+                           f"{os.getpid()}-{id(raw):x}")
+        object.__setattr__(self, "_component", component)
+        object.__setattr__(self, "_closed", False)
+        _register_conn(self)
+
+    @property
+    def conn_id(self) -> str:
+        return object.__getattribute__(self, "_conn_id")
+
+    def describe(self) -> str:
+        """锁诊断/日志用的连接标识：组件名 + 线程 + 路径尾。"""
+        comp = object.__getattribute__(self, "_component") or "?"
+        return (f"{comp}#{object.__getattribute__(self, '_conn_id')}"
+                f"@t{object.__getattribute__(self, '_owner')}"
+                f"({object.__getattribute__(self, '_db_path')})")
 
     def allow_cross_thread(self) -> None:
         """显式关闭跨线程守卫（逃生门）。
@@ -88,7 +113,7 @@ class GuardedConnection:
         # 重试，此层若重试会部分重放破坏原子性。
         if _is_write_sql(sql) and not self._raw.in_transaction:
             return exec_with_lock_retry(
-                lambda: self._raw.execute(*args, **kwargs))
+                lambda: self._raw.execute(*args, **kwargs), conn=self._raw)
         return self._raw.execute(*args, **kwargs)
 
     def executemany(self, *args, **kwargs):
@@ -96,7 +121,7 @@ class GuardedConnection:
         sql = args[0] if args else ""
         if _is_write_sql(sql) and not self._raw.in_transaction:
             return exec_with_lock_retry(
-                lambda: self._raw.executemany(*args, **kwargs))
+                lambda: self._raw.executemany(*args, **kwargs), conn=self._raw)
         return self._raw.executemany(*args, **kwargs)
 
     def executescript(self, *args, **kwargs):
@@ -113,7 +138,11 @@ class GuardedConnection:
 
     def close(self):
         self._check_thread()
-        return self._raw.close()
+        try:
+            return self._raw.close()
+        finally:
+            object.__setattr__(self, "_closed", True)
+            _unregister_conn(self)
 
     def __getattr__(self, name):
         # row_factory / in_transaction / isolation_level 等透传
@@ -141,7 +170,7 @@ def raw_connection(conn: sqlite3.Connection) -> sqlite3.Connection:
 
 def connect(db_path, *, read_only: bool = False, timeout_s: float = 30.0,
             isolation_level: str | None = "", uri: bool = False,
-            guard: bool = True) -> sqlite3.Connection:
+            guard: bool = True, component: str = "") -> sqlite3.Connection:
     """全仓唯一连接入口：统一 PRAGMA + 线程归属守卫。
 
     - read_only=True：mode=ro URI 打开（不切换 journal_mode，不建 WAL）；
@@ -165,7 +194,55 @@ def connect(db_path, *, read_only: bool = False, timeout_s: float = 30.0,
     except sqlite3.Error:
         conn.close()
         raise
-    return GuardedConnection(conn, path) if guard else conn
+    return GuardedConnection(conn, path, component=component) if guard else conn
+
+
+# ---------- 进程级连接登记簿（LOCK-CRASH-WAVE3） ----------
+# 调度器 crash-loop 三波（2026-11-30）的悖论形态：lsof 只见'自己'，
+# 病灶是进程内某个残留事务/旧读快照——lsof 看不见进程内事务态。
+# 每个 GuardedConnection 创建即登记、close 即注销；锁错误时
+# dump_conn_states() 一把列出进程内所有连接的 in_transaction，
+# 持锁/持快照者从日志直接可读，不再靠猜。
+_registry_lock = threading.Lock()
+_conn_registry: list[GuardedConnection] = []
+
+
+def _register_conn(conn: "GuardedConnection") -> None:
+    with _registry_lock:
+        _conn_registry.append(conn)
+
+
+def _unregister_conn(conn: "GuardedConnection") -> None:
+    with _registry_lock:
+        try:
+            _conn_registry.remove(conn)
+        except ValueError:
+            pass
+
+
+def dump_conn_states() -> str:
+    """进程内全部已登记连接的即时状态（锁错误观测用；只读，永不抛出）。"""
+    lines = []
+    with _registry_lock:
+        conns = list(_conn_registry)
+    for conn in conns:
+        try:
+            raw = object.__getattribute__(conn, "_raw")
+            in_tx = bool(raw.in_transaction)
+            closed = bool(object.__getattribute__(conn, "_closed"))
+            comp = object.__getattribute__(conn, "_component") or "?"
+            cid = object.__getattribute__(conn, "_conn_id")
+            owner = object.__getattribute__(conn, "_owner")
+            path = object.__getattribute__(conn, "_db_path")
+            cur = " main-thread" if owner == threading.get_ident() else ""
+            lines.append(f"{comp}#{cid}@t{owner}{cur}"
+                         f" in_transaction={in_tx} closed={closed}"
+                         f" db={os.path.basename(str(path))}")
+        except Exception as e:
+            lines.append(f"<conn state unreadable: {type(e).__name__}>")
+    if not lines:
+        lines.append("<no registered connections>")
+    return "\n".join(lines)
 
 
 # ---------- per-thread 连接（threading.local） ----------
@@ -239,12 +316,18 @@ def _is_lock_error(exc: BaseException) -> bool:
 
 def exec_with_lock_retry(fn, *, attempts: int = LOCK_RETRY_ATTEMPTS,
                          budget_s: float = LOCK_RETRY_BUDGET_S,
-                         sleeper=time.sleep):
+                         sleeper=time.sleep, conn=None):
     """锁冲突指数退避重试：fn() 抛 SQLITE_BUSY/LOCKED 时 0.1s→0.4s→1.6s
     （总预算 ≤budget_s，默认 10s）重试，非锁错误或预算耗尽原样上抛。
 
     fn 必须幂等或可整体重入（事务函数典型形态：内部自带 BEGIN/COMMIT/
     ROLLBACK，失败后已回滚干净）。返回 fn 的返回值。
+
+    BUSY-SNAPSHOT-HEAL（2026-11-30）：传入 conn 时，重试前先 ROLLBACK
+    重置连接读快照——WAL 下连接若持旧读快照再写入会立即 SQLITE_BUSY
+    （busy_timeout 不适用），同连接不回滚重试永不成功（runner.py
+    LOCK-HEAL v2 实证的'连接级中毒'源头之一）；回滚后重试即可恢复，
+    不再走到 exit42。conn 未传或无打开事务时为零成本 no-op。
     """
     global _lock_retries, _lock_exhausted
     delay = 0.1
@@ -258,6 +341,12 @@ def exec_with_lock_retry(fn, *, attempts: int = LOCK_RETRY_ATTEMPTS,
                     with _lock_stats_lock:
                         _lock_exhausted += 1
                 raise
+            if conn is not None:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass  # 回滚失败不遮蔽原始锁错误，按原路径退避重试
             wait = min(delay, max(budget_s - spent, 0.0))
             if wait <= 0:
                 with _lock_stats_lock:
@@ -267,6 +356,19 @@ def exec_with_lock_retry(fn, *, attempts: int = LOCK_RETRY_ATTEMPTS,
             sleeper(wait)
             waited_ms = (time.monotonic() - started) * 1000.0
             spent += waited_ms / 1000.0
+            # LOCK-CRASH-WAVE3 观测：每次锁重试打一行——等待时长、第几次、
+            # 哪个连接、是否事务中、连接标识。三波 crash-loop 缺的就是
+            # '谁在等、等了多久、等时谁持锁'的直接证据。
+            try:
+                desc = (conn.describe() if isinstance(conn, GuardedConnection)
+                        else (f"conn={type(conn).__name__}" if conn is not None
+                              else "conn=None"))
+                in_tx = bool(conn.in_transaction) if conn is not None else "?"
+                print(f"[lock-retry] attempt={attempt + 1}/{attempts}"
+                      f" waited_ms={waited_ms:.1f} in_transaction={in_tx}"
+                      f" {desc}", flush=True)
+            except Exception:
+                pass
             with _lock_stats_lock:
                 _lock_retries += 1
                 _lock_wait_ms.append(waited_ms)

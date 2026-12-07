@@ -1,0 +1,45 @@
+{
+ "ledger_db": "data/task-ledger.db",
+ "tick_seconds": 20,
+ "bridges": {
+  "146:claude": {
+   "base": "http://100.111.255.71:9100",
+   "token_file": "data/bridge-146-claude.token"
+  },
+  "146:codex": {
+   "base": "http://100.111.255.71:9101",
+   "token_file": "data/bridge-146.token",
+   "default_model": "auto:codex"
+  },
+  "beelink:kimi": {
+   "base": "http://100.93.61.49:9102",
+   "token_file": "data/bridge-beelink.token",
+   "default_model": "kimi-for-coding"
+  },
+  "mac:claude": {
+   "base": "http://100.73.220.23:9100",
+   "token_file": "data/bridge-mac.token"
+  },
+  "mac:codex": {
+   "base": "http://100.73.220.23:9101",
+   "token_file": "data/bridge-mac.token",
+   "default_model": "auto:codex"
+  },
+  "mac:kimi": {
+   "base": "http://100.73.220.23:9102",
+   "token_file": "data/bridge-kimi.token",
+   "default_model": "kimi-for-coding"
+  },
+  "x1:claude": {
+   "base": "http://100.107.27.96:9100",
+   "token_file": "data/bridge-x1.token"
+  },
+  "x1:kimi": {
+   "base": "http://100.107.27.96:9102",
+   "token_file": "data/bridge-x1-kimi.token",
+   "default_model": "kimi-for-coding"
+  }
+ },
+ "generated_from": "bridge_registry",
+ "generation": 1
+}

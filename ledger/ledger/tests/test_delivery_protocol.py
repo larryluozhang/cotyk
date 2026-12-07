@@ -132,7 +132,7 @@ class TestSensitiveFilesGuard(unittest.TestCase):
         self.assertEqual(inject_sensitive_files_guard(""), "")
 
     def test_build_contract_prompt_contains_guard(self):
-        from ledger.feishu_dispatch import build_contract
+        from scripts.dispatch_nl import build_contract
         title, contract = build_contract(
             {"title": "t", "backend": "codex", "repo": "/tmp/x",
              "prompt": "做点事", "g0_command": "true"},

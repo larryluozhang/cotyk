@@ -20,7 +20,8 @@ import time
 from .core import ActiveAttemptConflict, Ledger
 from .bridge_client import BridgeClient
 from . import dag
-from .delivery_protocol import (inject_delivery_protocol, inject_sensitive_files_guard,
+from .delivery_protocol import (inject_delivery_four, inject_delivery_protocol,
+                                       inject_sensitive_files_guard,
                                        inject_turn_discipline)
 from .monitor import Monitor
 from .gates import GateRunner, resolve_execution_location
@@ -56,6 +57,76 @@ def _workdir_guard(bridge, sid, contract) -> str:
     except Exception:
         return ""
 
+def is_canary_contract(contract: dict) -> bool:
+    """G3 验收 canary 合同判定（bridge_acceptance.build_canary_contract）。"""
+    return bool(contract.get("canary"))
+
+
+def _registry_gate(conn, route: str, contract: dict) -> str | None:
+    """BRIDGE-REG-P1 validating 门禁：返回 None 放行，否则拒绝原因。
+
+    - Registry 无记录/表不存在 → 放行（存量部署未迁移，registry 非门禁）；
+    - active → 放行；validating → 仅 canary 合同放行；
+    - 其他状态（pending/registered/draining/disabled/retired）→ 拒派。
+
+    ADR-REALM-v1 M4 追加：桥 realm 归属闸——任务库 realm（realm_state）
+    与桥 bridge_registry.realm_id 不符即拒派（跨 realm 调度路由封闭：
+    family realm 任务只能派 x1:* 桥）。桥注册表在 default 库，realm
+    任务库无该表时经 default 库连接查询；查询失败 fail open（不阻断
+    存量派单主链路，与表缺失语义一致）。
+    """
+    from ledger import bridge_registry as _br
+    try:
+        if not _br._table_exists(conn, "bridge_registry"):
+            return None
+        row = _br.get_bridge(conn, route)
+    except Exception:
+        return None   # 注册表故障不阻断存量派单主链路（对账兜底发现）
+    if row is None:
+        return None
+    status = row["status"]
+    if status == _br.DISPATCHABLE_STATUS:
+        pass
+    elif status == _br.CANARY_STATUS:
+        if is_canary_contract(contract):
+            pass
+        else:
+            return f"bridge_validating:{route}"
+    else:
+        return f"bridge_status_{status}:{route}"
+    # M4：realm 归属闸（桥 realm_id 与任务库 realm 不符 → 拒派）。
+    # ADR-REALM-v1 D2 例外通道：存在共享 grant（bridge_realm_grants）
+    # 的跨 realm 桥放行——共享授权与归属正交，仅豁免归属不符这一条，
+    # 状态门禁（validating/draining 等）照旧生效。
+    try:
+        task_realm = _task_realm_id(conn)
+        bridge_realm = row["realm_id"] if "realm_id" in row.keys() else None
+        if bridge_realm and task_realm and bridge_realm != task_realm \
+                and not _br.realm_has_grant(conn, route, task_realm):
+            return f"bridge_realm_mismatch:{route}({bridge_realm}!={task_realm})"
+    except Exception:
+        pass   # realm 判定故障不阻断派单（对账兜底）
+    return None
+
+
+def _task_realm_id(conn) -> str:
+    """当前派单连接对应库的 realm_id（realm_state 真源，default='default'）。"""
+    try:
+        row = conn.execute(
+            "SELECT realm_id FROM realm_state LIMIT 1").fetchone()
+        if row and row["realm_id"]:
+            rid = row["realm_id"]
+            # default realm 的 UUID 真源归一化为 'default'（与
+            # bridge_registry.realm_id 的 'default' 口径一致）
+            from ledger import auth as _la
+            if rid == _la.DEFAULT_REALM_ID:
+                return "default"
+            return rid
+    except Exception:
+        pass
+    return "default"
+
+
 class Dispatcher:
     def __init__(self, ledger: Ledger, bridges: dict[str, BridgeClient],
                  notify=None, ssh=None):
@@ -85,7 +156,7 @@ class Dispatcher:
         self.retry = RetryManager(ledger, bridges, notify=self.notify,
                                   session_allocator=self.session_allocator,
                                   recovery=self.recovery, budget=self.budget)
-        self.merge_gate = MergeGate(ledger, None, notify=self.notify)
+        self.merge_gate = MergeGate(ledger, notify=self.notify)
         self.session_reconciler = SessionReconciler(
             ledger, bridges, session_allocator=self.session_allocator,
             notify=self.notify)
@@ -93,10 +164,50 @@ class Dispatcher:
         # （2026-11-24 ac2d0474 实证，backlog allocator-silent-hang R4）
         self.launch_triage = LaunchTriage(
             ledger, bridges, self.session_allocator, notify=self.notify)
-        self._feishu = None
-        self._seen_busy: set[str] = set()   # 运行期状态：见过 busy 的 attempt
+        # 见过 busy 的 attempt：持久化在 dispatcher_meta（内存态重启即清零，
+        # 护栏失明——2026-11-28/29 四夜实证根因），Monitor 统一读写。
+        self._seen_busy: set[str] = self.monitor.seen_busy_load(ledger)
+        # 车道并发闸日志节流（route → 上次打印 monotonic），防每 tick 刷屏
+        self._route_cap_last_log: dict[str, float] = {}
         # FIX-20261128：控制面租约续租节流状态（上次续租 monotonic 时刻）
         self._cp_lease_renewed_mono = None
+
+    def _persist_seen_busy(self) -> None:
+        try:
+            self.monitor.seen_busy_save(self.L, self._seen_busy)
+        except Exception:
+            pass   # 持久化失败不阻塞监控主路径（下 tick 重写）
+
+    # ---------- 车道并发闸（host:backend 在跑 attempt 上限） ----------
+    ROUTE_CONCURRENCY_META_KEY = "route_concurrency_limits"
+
+    def _route_concurrency(self, route: str, task_id: str) -> tuple[int | None, int]:
+        """返回 (上限, 其它任务在跑数)；路由未配置上限返回 (None, 0)。"""
+        try:
+            row = self.L.conn.execute(
+                "SELECT value FROM dispatcher_meta WHERE key=?",
+                (self.ROUTE_CONCURRENCY_META_KEY,)).fetchone()
+            limits = json.loads(row["value"]) if row and row["value"] else {}
+            limit = limits.get(route, limits.get("*"))
+            limit = int(limit) if limit is not None else None
+        except (TypeError, ValueError, json.JSONDecodeError):
+            limit = None
+        if limit is None:
+            return None, 0
+        active = self.L.conn.execute(
+            "SELECT COUNT(*) c FROM attempts"
+            " WHERE host_id=? AND task_id != ?"
+            " AND status IN ('launching','running','suspected')",
+            (route, task_id)).fetchone()["c"]
+        return limit, active
+
+    def _throttled_route_log(self, route: str, msg: str,
+                             interval_s: float = 60.0) -> None:
+        now = time.monotonic()
+        last = self._route_cap_last_log.get(route, 0.0)
+        if now - last >= interval_s:
+            self._route_cap_last_log[route] = now
+            print(msg, flush=True)
 
     # ---------- T14：旧主双写栅栏 ----------
     # 租约到期换主时旧调度器若仅卡顿未死（T6 恢复），SQLite 写锁只串行化
@@ -113,6 +224,21 @@ class Dispatcher:
     def tick(self) -> None:
         if not self.session_allocator.guard_scheduler():
             return
+        # LOCK-CRASH-WAVE3：tick 内各阶段计时（长 tick 216s 实证——门禁
+        # ssh 跑测试数分钟与高频 monitor 写并发，慢阶段必须日志可见）。
+        _t0 = time.monotonic()
+
+        def _mark(stage: str) -> None:
+            nonlocal _t0
+            now = time.monotonic()
+            dt = (now - _t0) * 1000.0
+            _t0 = now
+            self._tick_stage_ms[stage] = round(dt, 1)
+            if dt > 30000:
+                print(f"[tick-stage] SLOW dispatcher.{stage}"
+                      f" {dt / 1000.0:.1f}s", flush=True)
+
+        self._tick_stage_ms: dict[str, float] = {}
         # ADR-REALM-003 控制面单写者租约：本进程持本 realm 租约才可 tick；
         # 备份恢复脑裂（epoch 已递增）时旧实例在此被栅栏。
         try:
@@ -128,6 +254,13 @@ class Dispatcher:
             print(f"[dispatcher] control-plane fenced: {exc}", flush=True)
             return
         self.recover()
+        _mark("recover")
+        # 依赖已满足的 blocked 任务自动复活（2026-12-05）：attempts_exhausted
+        # 的 blocked 任务不在 ready_tasks()（只扫 pending）里，前序 merged
+        # 后也永远卡住（9877a96f 挂 30h 实证）。仅对 blocked 且依赖全满足者
+        # 放回 pending；返工/人工召回的 blocked 依赖不满足，不受影响。
+        self._unblock_ready()
+        _mark("unblock")
         for tid in self.L.ready_tasks():
             unmet = dag.unsatisfied_dependencies(self.L, tid)
             if unmet:
@@ -144,21 +277,31 @@ class Dispatcher:
                                  for d in dag.dependencies_of(self.L, tid)]})
             dag.record_event(self.L, tid, "task_released", {})
             self._dispatch(tid)
+        _mark("dispatch_ready")
         dag.propagate_failure(self.L, notify=self.notify)
         # 返工任务（changes_requested→dispatched）直接续派
         for r in self.L.conn.execute(
                 "SELECT task_id FROM tasks WHERE status='dispatched'"):
             self._dispatch(r["task_id"])
+        _mark("dispatch_rework")
         self._watch()
+        _mark("watch")
         self.monitor.tick()
+        _mark("monitor")
         self.gates.tick()
+        _mark("gates")
         self.retry.tick()
+        _mark("retry")
         self.recovery.tick()
+        _mark("recovery")
         self.session_reconciler.reconcile_stale()
+        _mark("reconciler")
         # R4 三态分流必须在 reconciler 之后：本清扫把"交付已发"的 attempt
         # 推进 UNKNOWN 交给 reconciler 探针，reconciler 下 tick 接管
         self.launch_triage.sweep()
+        _mark("launch_triage")
         self.merge_gate.tick()
+        _mark("merge_gate")
 
     def _kpi_event(self, event_type: str, att: dict,
                    payload: dict | None = None,
@@ -179,6 +322,18 @@ class Dispatcher:
             pass  # KPI 旁路：绝不影响主链路
 
     # ---------- 派单（幂等） ----------
+
+    def _bridge_default_model(self, contract: dict) -> str:
+        """取合同目标桥的 default_model（键为 host:backend，host 兜底）。"""
+        host = contract.get("host") or ""
+        backend = contract.get("backend") or ""
+        if host and backend:
+            b = self.bridges.get(f"{host}:{backend}")
+            if b is not None:
+                return getattr(b, "default_model", "") or ""
+        b = self.bridges.get(host)
+        return getattr(b, "default_model", "") or ""
+
     def _dispatch(self, task_id: str) -> None:
         if not self.session_allocator.guard_scheduler():
             return
@@ -207,6 +362,22 @@ class Dispatcher:
                                       ("provider", backend)):
             if not self.breakers.allow(scope_type, scope_key):
                 return
+        # 模型池三层分离（2026-11-30 产品化定稿）：派单入口统一校验
+        # validate_model_request——Realm Policy（open/allowlist+
+        # 显式 Deny）+ 合同 backend + 目标桥能力。重试/改派复派均重入本
+        # 函数，撤权/转 Deny 不豁免。requested_model 用户请求原样保留，
+        # resolved_model 实际执行目标落 attempts（防 CLI 默认漂移失真）。
+        from ledger import model_pool as _model_pool
+        resolved_model = _model_pool.validate_model_request(
+            self.L.conn,
+            task_contract=contract,
+            requested_model=contract.get("model") or "",
+            execution_target="",
+            # bridges 的键是 host:backend 完整路由（runner.json 同构），
+            # 只取 host 字段必然查不到 → default_model 恒空 → ALLOWLIST 下
+            # 每个任务都 ModelNotAllowed 崩掉整个 tick（2026-12-06 实证：
+            # 4 张单全部卡 pending 十几小时）。host 兜底保留兼容旧调用。
+            cli_default_model=self._bridge_default_model(contract))
         # ADR-REALM-v1 D2：用户/app 选择=requested，调度器解析=resolved 并落
         # 路由证据（fallback_reason 事件 task.route_resolved）。受限任务
         # （restricted/allowed_targets）解析不出 eligible 目标即 BLOCK，
@@ -239,6 +410,29 @@ class Dispatcher:
             # requested 原样保留在证据事件里；下游按 resolved 走
             contract["host"], contract["backend"] = (
                 route_targets.route_host_backend(route, self.bridges, contract))
+        # BRIDGE-REG-P1 validating 门禁：validating 桥禁止普通派单、允许
+        # canary 派单；其余非 active 状态一律拒派（可解除：状态回转后重派）
+        gate_reason = _registry_gate(self.L.conn, route, contract)
+        if gate_reason:
+            self._st(task_id, "blocked", actor_type="dispatcher",
+                     payload={"blocked_reason": gate_reason})
+            return
+        # 车道并发闸（owner 2026-12-07 指令落地）：按 host:backend 计数
+        # 在跑 attempt（launching/running/suspected=调度器认为工作可能在
+        # 途的集合），达上限的本 tick 不派（任务留 pending/dispatched，
+        # 下 tick 重试）——防止并发对话超 provider 侧账号额度吃 429
+        # （zcode "user concurrency limit exceeded" 烧 attempt 实证）。
+        # 上限存 dispatcher_meta.route_concurrency_limits（JSON，如
+        # {"mac:codex": 7}；支持 "*" 通配默认），未配置的路由不限——
+        # 纯增量闸，不碰 attempts/allocator 状态机。本任务自身在跑
+        # attempt 不计（续派/返工不得被自己的车位闸死）。
+        cap_limit, cap_active = self._route_concurrency(route, task_id)
+        if cap_limit is not None and cap_active >= cap_limit:
+            self._throttled_route_log(
+                route, f"[dispatcher] 车道 {route} 并发上限 {cap_limit}"
+                       f"（在跑 {cap_active}）：任务 {task_id[:8]} 缓派，"
+                       f"下 tick 重试")
+            return
         # 1) 派单意图先落账。dispatch_id=f"{task}:a{n}"：崩溃重试时最新无会话
         #    的 attempt 被复用（续窗口），已终结的 attempt 则递增进新号。
         # LOST-REUSE-FIX（2026-11-26 三案实证，backlog/cancel-cascade-cleanup.md）：
@@ -271,7 +465,8 @@ class Dispatcher:
                 no = (latest["attempt_no"] if latest else 0) + 1
                 dispatch_id = f"{task_id}:a{no}"
                 aid = self._create_attempt_guarded(task_id, contract, latest,
-                                                   dispatch_id)
+                                                   dispatch_id,
+                                                   resolved_model=resolved_model)
                 if aid is None:
                     return
             elif latest["status"] not in ("created", "launching"):
@@ -280,10 +475,19 @@ class Dispatcher:
             no = (latest["attempt_no"] if latest else 0) + 1
             dispatch_id = f"{task_id}:a{no}"
             aid = self._create_attempt_guarded(task_id, contract, latest,
-                                               dispatch_id)
+                                               dispatch_id,
+                                               resolved_model=resolved_model)
             if aid is None:
                 return
         att = self.L.get_attempt(aid)
+        # BRIDGE-REG-P1：attempt 记录 dispatch_config_generation+bridge_id 入账
+        try:
+            from ledger import config_reload as _cr
+            _cr.record_attempt_config(
+                self.L.conn, aid, bridge_id=route,
+                generation=getattr(_cr.STATE, "applied_generation", None))
+        except Exception:
+            pass   # 入账失败不阻断派单主链路
         allocation = self.session_allocator.ensure_session(task, att)
         if not allocation.ready:
             self._defer_session(task_id, allocation)
@@ -307,19 +511,21 @@ class Dispatcher:
                 extra = self.retry.rework_prompt_extra(task_id)
                 _sid = self.L.get_attempt(aid)["session_key"]
                 self.session_allocator.submit_turn(
-                    allocation, aid, inject_turn_discipline(
-                        inject_sensitive_files_guard(
-                            inject_delivery_protocol(
-                                _workdir_guard(bridge, _sid, contract)
-                                + contract["prompt"] + extra,
-                                cli=contract.get("backend", "")))))
+                    allocation, aid, inject_delivery_four(
+                        inject_turn_discipline(
+                            inject_sensitive_files_guard(
+                                inject_delivery_protocol(
+                                    _workdir_guard(bridge, _sid, contract)
+                                    + contract["prompt"] + extra,
+                                    cli=contract.get("backend", ""))))))
             except Exception as e:
                 self.L.conn.execute(
                     "UPDATE attempts SET exit_reason=? WHERE attempt_id=?",
                     (f"prompt_error: {e}", aid))
 
     def _create_attempt_guarded(self, task_id: str, contract: dict,
-                                latest: dict, dispatch_id: str) -> str | None:
+                                latest: dict, dispatch_id: str,
+                                resolved_model: str = "") -> str | None:
         """新建 attempt（活跃位冲突返回 None）+ 依赖快照冻结 + KPI 事件。
 
         _dispatch 的 else 分支与 lost→stale 回收后的新建路径共用，
@@ -329,7 +535,9 @@ class Dispatcher:
             aid = self.L.create_attempt(
                 task_id, backend=contract.get("backend"),
                 dispatch_id=dispatch_id,
-                supersedes_attempt_id=latest["attempt_id"] if latest else None)
+                supersedes_attempt_id=latest["attempt_id"] if latest else None,
+                requested_model=contract.get("model") or None,
+                resolved_model=resolved_model or None)
         except ActiveAttemptConflict:
             return None
         # 冻结依赖 SHA 快照（T5）：上游无 sha 的依赖项记 ""
@@ -373,10 +581,9 @@ class Dispatcher:
                     task_id, "blocked", actor_type="dispatcher",
                     payload={"blocked_reason": f"session:{allocation.reason_code}"})
 
-    def attach_feishu(self, bot, ssh=None):
-        """runner 注入真实飞书 bot + ssh 后，merge gate 全功能生效。"""
-        self._feishu = bot
-        self.merge_gate = MergeGate(self.L, bot, notify=self.notify,
+    def attach_merge_gate(self, ssh=None):
+        """runner 注入 ssh 后，merge gate 全功能生效（合并执行走 ssh）。"""
+        self.merge_gate = MergeGate(self.L, notify=self.notify,
                                     ssh=ssh, bridges=self.bridges,
                                     now=time.time)
 
@@ -388,7 +595,47 @@ class Dispatcher:
         return self.retry.cancel_attempt(attempt_id, **kw)
 
     # ---------- 监控（v1：busy 翻转判完成） ----------
+    def _unblock_ready(self) -> None:
+        """只复活「因依赖等待而 blocked」的任务（2026-12-06 收窄）。
+
+        背景：2026-12-05 版按「依赖已满足」复活所有 blocked，把门禁失败
+        （attempts_exhausted / reworks_exhausted）也一并复活——G0 环境故障
+        时每 30 秒烧一个 attempt（1831755f 烧到 508 个实证）。门禁失败是
+        必须让人看的信号，绝不能自动重试。
+
+        白名单：仅 dependency_wait / dependency_unsatisfied 这类明确的依赖
+        等待态。当前派发链路依赖不满足时只保持 pending、不置 blocked，故本
+        方法通常无事可做——保留为未来依赖阻塞语义的兜底。
+        """
+        from ledger.core import IllegalTransition
+        reasons = ("dependency_wait", "dependency_unsatisfied",
+                   "dependencies_unsatisfied")
+        marks = ",".join("?" * len(reasons))
+        for r in self.L.conn.execute(
+                "SELECT task_id FROM tasks WHERE status='blocked'"
+                " AND blocked_reason IN (%s)" % marks, reasons).fetchall():
+            tid = r["task_id"]
+            try:
+                if dag.unsatisfied_dependencies(self.L, tid):
+                    continue
+                self.L.transition_task(
+                    tid, "pending", actor_type="system", actor_id="dispatcher",
+                    event_type="task.unblocked_ready",
+                    payload={"reason": "dependencies satisfied"})
+                self.notify(f"🔓 任务 {tid[:8]} 依赖已满足，blocked → pending 重新入队")
+            except IllegalTransition:
+                continue
+            except Exception as e:
+                print(f"[dispatcher] unblock {tid[:8]} failed: {e}", flush=True)
+
     def _watch(self) -> None:
+        # 调度器重启后护栏不失明：持久态之外的 running attempt 用桥侧
+        # 当前 busy 现查回填（_seen_busy 原为纯内存态，重启清零后
+        # busy→idle 翻转路径全灭，空交付护栏跟着失明）。
+        if self._seen_busy != self.monitor.seen_busy_load(self.L):
+            self._seen_busy |= self.monitor.rehydrate_seen_busy(self._seen_busy)
+            self._persist_seen_busy()
+        dirty_seen = False
         for r in self.L.conn.execute(
                 "SELECT attempt_id, session_key, host_id FROM attempts"
                 " WHERE status='running' AND session_key != ''"):
@@ -401,13 +648,16 @@ class Dispatcher:
             except Exception:
                 continue  # bridge 故障：下轮再看，不猜
             if busy:
-                self._seen_busy.add(aid)
+                if aid not in self._seen_busy:
+                    self._seen_busy.add(aid)
+                    dirty_seen = True
             elif aid in self._seen_busy:
                 # 见过忙→闲：本轮完成（v1 语义；E2.3 以三信号精化）。
                 # 空交付护栏（2026-11-18 FED-0 八连观察）：工人"分析完就停笔"，
                 # turn 结束但分支无提交 → 不立即收卷，先发续跑指令（每 attempt 上限 2 次），
                 # 仍无交付才走 _complete_attempt 的 empty_delivery 判定。
                 self._seen_busy.discard(aid)
+                dirty_seen = True
                 self.session_allocator.finish_attempt_turn(aid)
                 att = self.L.get_attempt(aid)
                 nudged = self.L.conn.execute(
@@ -415,60 +665,99 @@ class Dispatcher:
                     " AND event_type='attempt.continue_nudge'", (aid,)).fetchone()["c"]
                 if (att["status"] == "running" and nudged < 2
                         and not self._has_commits(att)):
-                    # P2 收敛：意图续接转调 RecoveryController 单一出口——
-                    # 与 steering 唤醒互斥（同一 attempt 单在途恢复）、
-                    # recovery_id 幂等、按 wait_kind 策略判定该催/该等、
-                    # 每触发类别预算耗尽自动升级 blocked。
-                    # 续跑指令发送失败绝不可落入收卷（工人可能活着在干活，
-                    # 2026-11-18 a9 事故：发送成功后事件写入撞 db-lock，
-                    # except 落入 _complete_attempt 误杀正在提交的工人）。
-                    # 任何异常都跳过本轮收卷，下 tick 再判。
-                    try:
-                        allocation = self.session_allocator.ensure_session(
-                            self.L.get_task(att["task_id"]), att, operation="inspect")
-                        if not allocation.ready:
-                            continue
-                        def _submit(att, prompt, _alloc=allocation,
-                                    _seq=nudged + 2):
-                            self.session_allocator.submit_turn(
-                                _alloc, att["attempt_id"], prompt,
-                                sequence=_seq)
-                        self.recovery_controller._submit_turn = _submit
-                        # 上次续接已观察到 busy→idle 新周期（走到这里说明工人
-                        # 又空停一轮）：收尾旧在途动作，允许新一代次续接——
-                        # 预算计数持久化不重置，防唤醒风暴语义不变。
-                        prev = self.recovery_controller.inflight_of(aid)
-                        if prev is not None:
-                            self.recovery_controller.finish_recovery(
-                                prev["recovery_id"], ok=True,
-                                evidence={"detail": "new idle cycle observed;"
-                                                    " supersede previous nudge"})
-                        result = self.recovery_controller.recover(
-                            aid, "continue_nudge",
-                            prompt=inject_delivery_protocol(
-                                "【调度器】你的上一轮已结束，但分支上没有任何提交。"
-                                "现在继续：直接修改合同允许路径内的文件、完成实现并"
-                                " git commit。不要只输出分析或计划。",
-                                cli="scheduler-nudge"),
-                            payload={"sequence": nudged + 2})
-                        if result["outcome"] == "budget_exhausted":
-                            continue   # 已升级 blocked，不再收卷
-                        if result["outcome"] in ("started", "inflight_duplicate",
-                                                 "mutex_held"):
-                            if result["outcome"] == "started":
-                                try:
-                                    self.session_allocator.repository.record_continue_nudge(
-                                        aid, nudged + 1)
-                                except Exception:
-                                    pass  # 事件没记上不致命（下轮按消息数重新评估）
-                            self._seen_busy.add(aid)
-                            continue
-                        # wait_blocked（WAIT_HUMAN 等该等分类）：不催也不收卷，
-                        # 下 tick 再判；failed：发送失败同样跳过本轮收卷
+                    if self._nudge_continue(att, nudged):
+                        self._seen_busy.add(aid)
                         continue
-                    except Exception:
-                        continue
+                    # nudge 未发出/被策略拦下：跳过本轮收卷，下 tick 再判
+                    continue
                 self._complete_attempt(aid)
+        if dirty_seen:
+            self._persist_seen_busy()
+
+    def _nudge_continue(self, att: dict, nudged: int,
+                        prompt: str | None = None, *,
+                        direct: bool = False) -> bool:
+        """空交付补交 nudge：P2 收敛后意图续接经 RecoveryController 单一出口
+        （与 steering 唤醒互斥、recovery_id 幂等、wait_kind 策略、预算耗尽
+        自动升级 blocked）。
+
+        direct=False（running attempt）：经 session_allocator.submit_turn 发
+        （走 turn 状态机/幂等键）。direct=True（stale/lost 恢复路径）：
+        submit_turn 要求 execution-eligible（launching/running），stale 被拒；
+        退回 RecoveryController 默认直发桥 prompt（发送事实仍由
+        recovery_actions 幂等/互斥/预算约束，单一出口语义不变）。
+
+        返回 True=已发（或已有同类别在途，工人被催）→ 调用方应收进
+        _seen_busy 等下一个 busy→idle 周期；False=未发出/该等/失败 →
+        调用方跳过本轮收卷，下 tick 再判。发送失败绝不可落入收卷
+        （2026-11-18 a9 事故：except 落入 _complete_attempt 误杀正在提交的
+        工人）——任何异常一律 False。
+        """
+        aid = att["attempt_id"]
+        try:
+            if direct:
+                # stale/lost 恢复路径：submit_turn 拒非 execution-eligible
+                # attempt；直发桥 prompt。host_id 未回填的旧数据从合同 host
+                # 回退解析（与 _branch_has_commits 同款），桥不可达则不催。
+                def _submit_direct(att_, prompt):
+                    host_id = att_.get("host_id") or ""
+                    host = host_id.split(":")[0]
+                    bridge = self.bridges.get(host_id) or self.bridges.get(host)
+                    if bridge is None and not host:
+                        try:
+                            contract = json.loads(
+                                self.L.get_task(att_["task_id"])["contract"])
+                            host = (contract.get("host") or "").split(":")[0]
+                            bridge = self.bridges.get(host)
+                        except Exception:
+                            bridge = None
+                    if bridge is None:
+                        raise RuntimeError(f"no bridge for host {host_id}")
+                    bridge.send_prompt(att_["session_key"], prompt)
+                self.recovery_controller._submit_turn = _submit_direct
+            else:
+                allocation = self.session_allocator.ensure_session(
+                    self.L.get_task(att["task_id"]), att, operation="inspect")
+                if not allocation.ready:
+                    return False
+                def _submit(att, prompt, _alloc=allocation,
+                            _seq=nudged + 2):
+                    self.session_allocator.submit_turn(
+                        _alloc, att["attempt_id"], prompt,
+                        sequence=_seq)
+                self.recovery_controller._submit_turn = _submit
+            # 上次续接已观察到 busy→idle 新周期（走到这里说明工人
+            # 又空停一轮）：收尾旧在途动作，允许新一代次续接——
+            # 预算计数持久化不重置，防唤醒风暴语义不变。
+            prev = self.recovery_controller.inflight_of(aid)
+            if prev is not None:
+                self.recovery_controller.finish_recovery(
+                    prev["recovery_id"], ok=True,
+                    evidence={"detail": "new idle cycle observed;"
+                                        " supersede previous nudge"})
+            result = self.recovery_controller.recover(
+                aid, "continue_nudge",
+                prompt=prompt or inject_delivery_protocol(
+                    "【调度器】你的上一轮已结束，但分支上没有任何提交。"
+                    "现在继续：直接修改合同允许路径内的文件、完成实现并"
+                    " git commit。不要只输出分析或计划。",
+                    cli="scheduler-nudge"),
+                payload={"sequence": nudged + 2})
+            if result["outcome"] == "budget_exhausted":
+                return True    # 已升级 blocked：本轮不收卷（attempt 已不在 running）
+            if result["outcome"] in ("started", "inflight_duplicate",
+                                     "mutex_held"):
+                if result["outcome"] == "started":
+                    try:
+                        self.session_allocator.repository.record_continue_nudge(
+                            aid, nudged + 1)
+                    except Exception:
+                        pass  # 事件没记上不致命（下轮按消息数重新评估）
+                return True
+            # wait_blocked（WAIT_HUMAN 等该等分类）：不催也不收卷
+            return False
+        except Exception:
+            return False
 
     def _has_commits(self, att: dict) -> bool:
         """worktree 分支相对合同 base 有无提交（只读；查不出=True 防误续）。"""
@@ -498,6 +787,65 @@ class Dispatcher:
             return int(out.strip().splitlines()[-1] or "0") > 0
         except Exception:
             return True
+
+    def _delivery_facts(self, att: dict) -> tuple[bool, bool]:
+        """交付事实双信号（与空交付护栏同一纪律）：(分支有提交, worktree 脏)。
+
+        交付验证统一定义：分支领先基线 ≥1 commit 且 worktree
+        `git status --porcelain` 为空。脏树（含 untracked 新文件）单独成
+        信号：commit 了但新文件未 add 的半提交态（session-mode-truth 实证）
+        不再被"分支有提交"掩盖，也不再被当成"完全无交付"误杀。
+        查询失败/无法定位 worktree 返回 (False, False)——stale 路径保守
+        方向：证据不足不复活、不催交。
+        """
+        import shlex
+        import subprocess
+        try:
+            contract = json.loads(self.L.get_task(att["task_id"])["contract"])
+            branch = contract.get("target_branch") or contract.get("branch_base") or "main"
+        except Exception:
+            return False, False
+        # host 解析与 monitor._branch_has_commits 同款回退链：host_id 未回填
+        # 的 stale 旧数据从合同 host 取 bridge/ssh 别名（resolve_execution_location
+        # 在该场景拿不到 host 会整体判死，丢失真实交付事实）。
+        host_id = att.get("host_id") or ""
+        host = host_id.split(":")[0]
+        if not host:
+            host = ((contract.get("host") or "").split(":")[0])
+        bridge = self.bridges.get(host_id) or self.bridges.get(host)
+        wt = ""
+        if bridge:
+            try:
+                wt = bridge.get_worktree(att["session_key"]).get("path") or ""
+            except Exception:
+                wt = ""
+        if not wt or not host:
+            return False, False
+        base_ref = "origin/" + branch
+        cmd = (f"cd {shlex.quote(wt)} && git rev-list --count {base_ref}..HEAD"
+               f" 2>/dev/null || git rev-list --count"
+               f" $(git merge-base HEAD {base_ref})..HEAD"
+               f"; git status --porcelain | head -1")
+        try:
+            if self._ssh is not None:
+                rc, out = self._ssh(host, cmd)
+            else:
+                r = subprocess.run(["ssh", "-o", "BatchMode=yes", host, cmd],
+                                   capture_output=True, text=True, timeout=60)
+                rc, out = r.returncode, r.stdout + r.stderr
+            if rc != 0:
+                return False, False
+            lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
+            if not lines:
+                return False, False
+            has_commits = False
+            try:
+                has_commits = int(lines[0]) > 0
+            except (ValueError, IndexError):
+                pass
+            return has_commits, len(lines) > 1
+        except Exception:
+            return False, False
 
     def _deliverable_files_done(self, att: dict):
         """合同声明外部交付物（deliverables 路径清单，运维类任务）时：
@@ -531,6 +879,17 @@ class Dispatcher:
         返回是否有实际提交；提交失败只记证据不阻断（验收会挡）。
         运维类任务（合同有 deliverables）改按文件存在判定，不走 git 提交。
         """
+        # delivery_kind=external（非代码仓/发版运维类）：分支提交判定对这类
+        # 任务必然空交付（2026-11-29 rel-1.1.21 空交付连击），跳过 git 检测
+        # 直接按交付成立走门禁/人工验收卡
+        try:
+            _c = json.loads(self.L.get_task(att["task_id"])["contract"])
+            if _c.get("delivery_kind") == "external":
+                self.notify(f"ℹ️ attempt {att['attempt_id'][:8]} 外部交付任务，"
+                            f"跳过分支提交检测，交人工验收卡")
+                return True
+        except Exception:
+            pass
         _ext = self._deliverable_files_done(att)
         if _ext is not None:
             return _ext
@@ -808,7 +1167,59 @@ class Dispatcher:
                         f"worktree: {wt.get('path', '?')}")
 
     # ---------- 启动恢复：先对账，找不到才准新 attempt ----------
+    def _release_orphan_binding(self, task_id: str, bridge) -> None:
+        """对账无果（会话桥侧消失）后回收仍 ACTIVE 的孤儿绑定。
+
+        走 allocator 的 terminate 通道（probe=NOT_FOUND），与 reconciler 同
+        一决策树，不直改库；失败只记日志不阻断——下 tick reconciler 会兜底。
+        """
+        try:
+            binding = self.session_allocator.repository.active(task_id)
+            if not binding:
+                return
+            from .session_policy import ProbeResult, ProbeStatus
+            from .session_adapter import BridgeSessionAdapter
+            adapter = BridgeSessionAdapter(bridge)
+            probe = ProbeResult(ProbeStatus.NOT_FOUND,
+                                binding.get("session_id") or "",
+                                {"reason": "ORPHAN_SESSION_GONE",
+                                 "worker_confirmed_stopped": True})
+            self.session_allocator._terminate(binding, probe, adapter)
+        except Exception:
+            pass
+
+    def _recover_reconcile(self, att: dict, bridge) -> str:
+        """对账单一权威来源：返回桥侧确认存活的 session_id（找不到返 ""）。
+
+        两路证据，任一确证存活即返回：
+        1. dispatch_id 反查（session 注册表幂等键，崩溃丢记录窗口唯一可靠
+           锚点）——桥注册表有该 dispatch 的会话直接采信；
+        2. attempt.session_key 直查桥活性——dispatch_id 反查不到（桥重启丢
+           注册表/老会话未登记 dispatch_id）时，session_key 指向的会话若
+           桥侧仍存活（session_info 可查）则采信，不冤判 orphan。
+        两路都落空才判"对账无果"。只读，不写。
+        """
+        did = att.get("dispatch_id") or ""
+        if did:
+            try:
+                sid = bridge.find_by_dispatch_id(did)
+                if sid:
+                    return sid
+            except Exception:
+                pass
+        sid = att.get("session_key") or ""
+        if sid:
+            try:
+                bridge.session_info(sid)
+                return sid
+            except Exception:
+                return ""
+        return ""
+
     def recover(self, full_scan: bool = False) -> None:
+        # 调度器租约自声明：recover 可能由 runner 在 tick 外直接调用
+        # （启动恢复/手动触发），没有 tick 开头的 guard_scheduler 兜底。
+        self.session_allocator._claim_scheduler()
         for r in self.L.conn.execute(
                 "SELECT attempt_id, dispatch_id, host_id, lease_until FROM attempts"
                 " WHERE status IN ('launching','running','suspected')"):
@@ -819,39 +1230,79 @@ class Dispatcher:
             if bridge is None:
                 continue
             att = self.L.get_attempt(aid)
-            allocation = self.session_allocator.ensure_session(
-                self.L.get_task(att["task_id"]), att, operation="inspect")
-            if allocation.ready:
-                sid = allocation.session_id
-                contract = json.loads(self.L.get_task(att["task_id"])["contract"])
-                self.session_allocator.bind_attempt(allocation, att, contract)
-                # 完成事件丢失恢复：会话已闲且派单后超过宽限期 → 判 completed。
-                # （busy 翻转可能因 turn 短于 tick 间隔而永远没被见证；
-                # updated_at 不可靠：无 jsonl 的会话（kimi）updated_at=创建时刻。
-                # 质量由门禁兜底，空交付由 merge gate 挡。）
+            sid = self._recover_reconcile(att, bridge)
+            if not sid:
+                # 对账无果：桥侧已无该 dispatch 的会话（外力删除/桥重启丢
+                # 注册表）。suspected 是 reconcile 已判的死亡候选，直接落
+                # lost(orphan) 让 _dispatch 下 tick 走新 attempt 重派；
+                # launching/running 先转 suspected 给一轮宽限。
+                if att["status"] == "suspected":
+                    task_id = att["task_id"]
+                    # 先落 lost（suspected→lost 合法）：语义是"对账无果、会话
+                    # 确认死亡"。必须在回收绑定之前——release 只扫
+                    # ACTIVE_ATTEMPT_STATES 把活跃 attempt 转 stale，先落
+                    # lost 让它成为终态，绑定回收就不会再碰它。
+                    self._sa(aid, "lost", actor_type="dispatcher",
+                             event_type="attempt.orphan_lost",
+                             payload={"reason": "orphan: session not found "
+                                                "by dispatch_id at recover"})
+                    self.L.conn.execute(
+                        "UPDATE attempts SET exit_reason=? WHERE attempt_id=?",
+                        ("orphan: session gone", aid))
+                    # attempt 落 lost 后任务不能滞留 running（活跃 attempt
+                    # 已死）——转 failed(retryable)，retry/人工才能从
+                    # failed→pending 重派新 attempt。
+                    if self.L.get_task(task_id)["status"] in ("dispatched",
+                                                              "running"):
+                        self._st(task_id, "failed", actor_type="dispatcher",
+                                 payload={"reason": "orphan_lost"})
+                    # 回收孤儿绑定：会话已死但 binding 仍 ACTIVE，不终止会让
+                    # 下 tick _dispatch 的 ensure_session 复用死会话/拒绝新建，
+                    # 重派永远落不了地。
+                    self._release_orphan_binding(task_id, bridge)
+                elif att["status"] in ("launching", "running"):
+                    self._sa(aid, "suspected", actor_type="dispatcher",
+                             payload={"reason": "orphan: session not found "
+                                                "by dispatch_id at recover"})
+                continue
+            # 找回会话：崩溃丢记录窗口（session_key 空）按 dispatch_id 补回，
+            # 不重复 spawn；桥侧注册表是唯一事实源。
+            if not att.get("session_key"):
+                self.L.conn.execute(
+                    "UPDATE attempts SET session_key=? WHERE attempt_id=?"
+                    " AND session_key=''", (sid, aid))
                 att = self.L.get_attempt(aid)
+            try:
+                info = bridge.session_info(sid)
+            except Exception:
+                info = {"busy": True}      # 查不到就当还在跑，不猜完成
+            # 完成事件丢失恢复：会话已闲且派单后超过宽限期 → 判 completed。
+            # （busy 翻转可能因 turn 短于 tick 间隔而永远没被见证；
+            # updated_at 不可靠：无 jsonl 的会话（kimi）updated_at=创建时刻。
+            # 质量由门禁兜底，空交付由 merge gate 挡。）
+            import datetime as _dt
+            grace = 90
+            started_ts = 0.0
+            if att["started_at"]:
                 try:
-                    info = bridge.session_info(sid)
-                except Exception:
-                    info = {"busy": True}      # 查不到就当还在跑，不猜完成
-                import datetime as _dt
-                grace = 90
-                started_ts = 0.0
-                if att["started_at"]:
-                    try:
-                        started_ts = _dt.datetime.fromisoformat(
-                            att["started_at"]).timestamp()
-                    except ValueError:
-                        pass
-                if (not info.get("busy") and started_ts
-                        and time.time() - started_ts > grace):
+                    started_ts = _dt.datetime.fromisoformat(
+                        att["started_at"]).timestamp()
+                except ValueError:
+                    pass
+            idle_past_grace = (not info.get("busy") and started_ts
+                               and time.time() - started_ts > grace)
+            if att["status"] == "launching":
+                # launching 是对账窗口不是终态：会话确证在跑→补回 running
+                # 续监控；已闲过宽限→直接收卷走门禁。
+                if idle_past_grace:
+                    self._sa(aid, "running", actor_type="dispatcher",
+                             payload={"reason": "reattach idle past grace"})
                     self._complete_attempt(aid)
-            elif allocation.decision == Decision.TERMINATE and allocation.binding["state"] == "RELEASED":
-                task_id = att["task_id"]
-                if self.L.get_task(task_id)["status"] in ("dispatched", "running"):
-                    self._st(task_id, "failed", actor_type="dispatcher",
-                                           payload={"reason": "session_terminated",
-                                                    "terminal_reason_code": allocation.reason_code})
+                elif info.get("busy"):
+                    self._sa(aid, "running", actor_type="dispatcher",
+                             payload={"reason": "reattached"})
+            elif idle_past_grace:
+                self._complete_attempt(aid)
         # G15-LLM-A stale-delivery：调度器重启窗口内工人照常交付（attempt 分支
         # 出现新提交），但 attempt 已被标 stale（人工清障/会话回收），recover()
         # 不扫 stale、监控不扫非 running——交付事实永远无人收卷，任务永久
@@ -1012,9 +1463,38 @@ class Dispatcher:
         if not skip_precheck and not self._stale_rescue_precheck(aid):
             return False
         # 探测阶段：纯 ssh 只读，零写事务零写锁（monitor._branch_has_commits
-        # 内部 ssh 异常一律 False，保守方向不复活）
-        if not self.monitor._branch_has_commits(att):
+        # 内部 ssh 异常一律 False，保守方向不复活）。
+        # 与空交付护栏同一交付验证纪律：分支领先基线 ≥1 commit 且 worktree
+        # 干净才算可收卷交付；半提交态（已 commit 但新文件 untracked / 改了
+        # 未 commit，session-mode-truth 实证）不算可收卷，但也不判"无交付"
+        # ——先走与护栏相同的补交 nudge（复用 RecoveryController 出口），
+        # 催工人把剩余改动 commit 干净；会话已死催不动才退回原复活路径
+        # （收卷侧 _commit_delivery 会自动提交兜底，不丢交付）。
+        has_commits, has_dirty = self._delivery_facts(att)
+        if not has_commits and not has_dirty:
             return False
+        if has_dirty and not has_commits:
+            nudged = self.L.conn.execute(
+                "SELECT COUNT(*) c FROM events WHERE aggregate_id=?"
+                " AND event_type='attempt.continue_nudge'", (aid,)).fetchone()["c"]
+            if nudged < 2 and self._nudge_continue(
+                    att, nudged,
+                    direct=True,
+                    prompt=inject_delivery_protocol(
+                        "【调度器】你的任务 worktree 里有改动但尚未提交"
+                        "（git status 非空）。交付要求：分支领先基线至少 1 个"
+                        " commit 且工作区干净。现在执行 git add -A（合同"
+                        " allowed_paths 内）并 git commit，确认 git status"
+                        " --porcelain 为空后再结束。不要只输出分析或计划。",
+                        cli="scheduler-nudge")):
+                dag.record_event(self.L, tid, "stale_delivery_commit_nudged", {
+                    "attempt_id": aid,
+                    "reason": "stale attempt worktree dirty without commits; "
+                              "commit nudge sent before rescue",
+                }, dedup=False)
+                self.notify(f"🟡 任务 {tid[:8]} stale attempt worktree 有未提交"
+                            f"改动：先发补交 nudge 催 commit，干净后再收卷")
+                return True     # 已催交：本 tick 不复活，等工人 commit
         # 写入阶段：事件 + 状态迁移各自短事务
         dag.record_event(self.L, tid, "stale_delivery_rescued", {
             "attempt_id": aid,

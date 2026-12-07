@@ -65,8 +65,8 @@ def test_migration_idempotent():
     ok("存量行自动落 default realm（不重建表）")
 
 
-def test_legacy_bridge_mapping():
-    print("[2] 静态 token → legacy_bridge principal（绑定 default realm）")
+def test_static_token_explicit_capability_mapping():
+    print("[2] 静态 token → 显式 capability 映射（M5：legacy_bridge 全权映射退役）")
     conn = fresh_conn()
     token = "dtk_test_static_token"
     auth.create_grant(conn, principal_id="dispatcher:app-main",
@@ -74,12 +74,32 @@ def test_legacy_bridge_mapping():
                       capability=["task.dispatch"], token=token)
     info = auth.verify_dispatcher_token(conn, token)
     ctx = auth.map_static_token_context(info)
-    assert ctx["principal_id"] == auth.LEGACY_BRIDGE_PRINCIPAL
+    # M5：principal_id 保留 grant 真实身份，不再坍缩为 legacy_bridge
+    assert ctx["principal_id"] == "dispatcher:app-main"
     assert ctx["origin_principal"] == "dispatcher:app-main"
+    # capabilities 取 grant 显式授权（无隐含全权）
+    assert ctx["capabilities"] == ["task.dispatch"]
     assert ctx["realm_id"] == auth.DEFAULT_REALM_ID
     assert ctx["realm_epoch"] == auth.DEFAULT_REALM_EPOCH
-    assert ctx["transitional"] is True
-    ok("映射为 legacy_bridge + default realm + transitional 标记")
+    assert ctx["token_kind"] == "dispatcher"
+    ok("显式 capability 映射 + 真实 principal + default realm")
+
+    # family realm Owner 能力包（M5 迁移补齐目标）：记账派单/审批/建码
+    fam_token = "rtk_family_admin"
+    auth.create_grant(
+        conn, principal_id="dispatcher:family-admin",
+        principal_type="dispatcher",
+        capability=list(auth.FAMILY_OWNER_CAPABILITIES),
+        token=fam_token, realm_id="family")
+    info = auth.verify_dispatcher_token(conn, fam_token,
+                                        expected_realm_id="family")
+    ctx = auth.map_static_token_context(info)
+    assert ctx["realm_id"] == "family"
+    for cap in ("task.dispatch", "task.read", "write",
+                "approval.read", "approval.decide", "pairing.create"):
+        assert cap in ctx["capabilities"], cap
+    assert "admin.ops" not in ctx["capabilities"]  # 全局管理面不进 realm 包
+    ok("family Owner 能力包：task.dispatch/read/write/approval.*/pairing.create，无 admin.ops")
 
 
 def test_t3_cross_realm_token():
@@ -160,7 +180,7 @@ def test_realm_b_grant_untouched():
 
 if __name__ == "__main__":
     test_migration_idempotent()
-    test_legacy_bridge_mapping()
+    test_static_token_explicit_capability_mapping()
     test_t3_cross_realm_token()
     test_t2_cross_realm_api_context()
     test_realm_b_grant_untouched()

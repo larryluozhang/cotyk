@@ -4,7 +4,7 @@
 
 调度器 `[lock-heal] 连接中毒，进程退出待 systemd 重启`（exit42）每晚崩溃
 170+ 次。根因：多写者（scheduler tick、API server、G15/LLM 评审线程池
-共享 sqlite 连接、feishu_dispatch）并发写同一 sqlite，busy_timeout 不足 +
+共享 sqlite 连接）并发写同一 sqlite，busy_timeout 不足 +
 连接跨线程共享 → SQLITE_BUSY 即自杀。exit42+systemd 只是创可贴（还制造
 死租约）。本段根治：统一连接 helper + 锁重试替代自杀。
 

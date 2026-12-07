@@ -9,7 +9,7 @@
 #                       [--role hub|worker] [--non-interactive]
 #
 # 两种角色：
-#   hub    独立 realm 中心：账本 + API + 调度器 + 注册表 + 飞书监听（全装）
+#   hub    独立 realm 中心：账本 + API + 调度器 + 注册表（全装）
 #   worker 加入现有 realm 的从节点：只装桥（引导走 B 段 install-bridge.sh）
 #
 # 铁律：
@@ -37,9 +37,6 @@ REGISTRY_REPO_URL=""
 ROLE=""
 TAILSCALE_HOST=""
 REGISTER_SERVICE=1
-FEISHU_APP_ID=""
-FEISHU_APP_SECRET=""
-FEISHU_CHAT_ID=""
 STEP_LOG=()          # 执行过的步骤名（幂等检测用）
 RUN_LOG_FILE=""      # 全程日志文件
 
@@ -89,9 +86,6 @@ REPO_URL=$REPO_URL
 REGISTRY_REPO_URL=$REGISTRY_REPO_URL
 TAILSCALE_HOST=$TAILSCALE_HOST
 REGISTER_SERVICE=$REGISTER_SERVICE
-FEISHU_APP_ID=$FEISHU_APP_ID
-FEISHU_APP_SECRET=$FEISHU_APP_SECRET
-FEISHU_CHAT_ID=$FEISHU_CHAT_ID
 LEDGER_PORT=$LEDGER_PORT
 REGISTRY_PORT=$REGISTRY_PORT
 EOF
@@ -101,7 +95,7 @@ EOF
 load_state() {
     local f
     f="${1:-$(STATE_FILE)}"
-    [ -f "$f" ] || die "状态文件不存在: $f（先跑访谈阶段）"
+    [ -f "$f" ] || die "状态文件不存在: ${f}（先跑访谈阶段）"
     # shellcheck disable=SC1090
     . "$f"
     export LEDGER_PORT REGISTRY_PORT
@@ -165,6 +159,10 @@ pkg_hint() {
 
 detect_py() {
     # python3.11+ 优先序：python3.13/3.12/3.11/3
+    # ssh 非登录 shell / CI 的 PATH 常精简为 /usr/bin:/bin，漏掉
+    # /usr/local/bin（mac python.org）、/opt/homebrew/bin（Apple Silicon
+    # brew）里的 python3.11+，只剩系统 python3（mac 为 3.9）→ 误判缺依赖
+    # （2026-12-02 G0 验证机 dry-run 全红根因）。补显式路径探测。
     local c
     for c in python3.13 python3.12 python3.11 python3; do
         if have "$c"; then
@@ -172,18 +170,36 @@ detect_py() {
                 && { echo "$c"; return 0; }
         fi
     done
+    local p
+    for p in /usr/local/bin /opt/homebrew/bin; do
+        for c in python3.13 python3.12 python3.11; do
+            if [ -x "$p/$c" ]; then
+                "$p/$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' \
+                    && { echo "$p/$c"; return 0; }
+            fi
+        done
+    done
     return 1
 }
 
 port_free() {
-    # $1=端口；本机占用探测（ss 或 python 兜底）
+    # $1=端口；本机占用探测（ss 或 python 兜底）。
+    # python 逻辑：connect_ex==0 表示能连上（端口被占）→ exit 1；
+    # 连接失败（端口空闲）→ exit 0。原实现把判断写反（!=0 时 exit 0），
+    # 任何端口都报"被占"（2026-12-01 基线红实证 install_server 全灭）。
+    # 另：不用 `! cmd`——bash 3.2（macOS 自带）函数内 `!` 取反不生效。
     local port="$1"
     if have ss; then
-        ! ss -tlnH "sport = :$port" 2>/dev/null | grep -q .
-    else
-        ! python3 -c "import socket,sys;s=socket.socket();
-sys.exit(0 if s.connect_ex(('127.0.0.1',$port))!=0 else 1)" 2>/dev/null
+        if ss -tlnH "sport = :$port" 2>/dev/null | grep -q .; then
+            return 1
+        fi
+        return 0
     fi
+    if python3 -c "import socket,sys;s=socket.socket();
+sys.exit(1 if s.connect_ex(('127.0.0.1',$port))==0 else 0)" 2>/dev/null; then
+        return 0
+    fi
+    return 1
 }
 
 precheck() {
@@ -235,7 +251,7 @@ interview() {
     fi
     case "$ROLE" in
         hub|worker) ;;
-        *) die "--role 只能是 hub 或 worker（收到: $ROLE）" ;;
+        *) die "--role 只能是 hub 或 worker（收到: ${ROLE}）" ;;
     esac
     log "角色: $ROLE"
 
@@ -257,19 +273,6 @@ interview() {
         if [ "$DRY_RUN" != "1" ]; then
             write_state
         fi
-        if [ "$REGISTER_SERVICE" = "1" ]; then
-            FEISHU_APP_ID="$(ask "飞书 app_id（无则回车，跳过 feishu 服务）" "")"
-            if [ -n "$FEISHU_APP_ID" ]; then
-                FEISHU_APP_SECRET="$(ask "飞书 app_secret" "")"
-                FEISHU_CHAT_ID="$(ask "飞书 chat_id" "")"
-            else
-                REGISTER_SERVICE=0
-                warn "未提供飞书凭证：跳过 cotyk-feishu 服务（后续可补 data/runner.json 再装）"
-            fi
-            if [ "$DRY_RUN" != "1" ]; then
-                write_state   # feishu 选择也入库
-            fi
-        fi
     fi
     mark_step interview
 }
@@ -279,7 +282,7 @@ setup_repos() {
     [ "$ROLE" = "hub" ] || return 0
     log "== 步骤 2：克隆账本 + 建裸仓镜像 =="
     if [ -d "$INSTALL_DIR/.git" ]; then
-        log "已存在 $INSTALL_DIR（git 仓库）——跳过克隆"
+        log "已存在 ${INSTALL_DIR}（git 仓库）——跳过克隆"
     else
         # 清掉上次中断留下的状态文件，保证克隆目标是空目录
         rm -f "$(STATE_FILE)"
@@ -348,7 +351,7 @@ write_config() {
         ( umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(32))' \
             > "$token_file" ) || die "生成 admin token 失败"
         chmod 600 "$token_file"
-        log "admin token 已生成: data/$ADMIN_TOKEN_FILE（0600，勿入库/勿外发）"
+        log "admin token 已生成: data/${ADMIN_TOKEN_FILE}（0600，勿入库/勿外发）"
     else
         log "admin token: ${token_file}（已存在或 dry-run，跳过生成）"
     fi
@@ -356,23 +359,13 @@ write_config() {
     if [ -f "$INSTALL_DIR/data/runner.json" ]; then
         log "runner.json 已存在 ——跳过（幂等）"
     else
-        local feishu_json='{}'
-        if [ -n "$FEISHU_APP_ID" ]; then
-            feishu_json=$(python3 -c 'import json,sys; print(json.dumps({
-                "app_id": sys.argv[1], "app_secret": sys.argv[2],
-                "chat_id": sys.argv[3]}))' \
-                "$FEISHU_APP_ID" "$FEISHU_APP_SECRET" "$FEISHU_CHAT_ID")
-        fi
-        # runner 需要 feishu 段；无凭证时填占位（runner 启动读不到会 tick 报错但不退出）
-        [ -n "$FEISHU_APP_ID" ] || feishu_json='{"app_id":"","app_secret":"","chat_id":""}'
         [ "$DRY_RUN" = "1" ] && { log "[dry-run] 写 $INSTALL_DIR/data/runner.json"; mark_step write_config; return 0; }
         mkdir -p "$INSTALL_DIR/data"
         cat > "$INSTALL_DIR/data/runner.json.tmp" <<EOF
 {
   "ledger_db": "data/task-ledger.db",
   "tick_seconds": 20,
-  "bridges": {},
-  "feishu": $feishu_json
+  "bridges": {}
 }
 EOF
         run mv "$INSTALL_DIR/data/runner.json.tmp" "$INSTALL_DIR/data/runner.json"
@@ -418,7 +411,7 @@ systemd_unit() {
 
 install_services() {
     [ "$ROLE" = "hub" ] || return 0
-    log "== 步骤 6：systemd user 服务（runner / inbox / feishu）=="
+    log "== 步骤 6：systemd user 服务（runner / inbox）=="
     local py="$INSTALL_DIR/.venv/bin/python"
     systemd_unit cotyk-runner "task-ledger scheduler runner (调度器)" \
         "$py -m ledger.runner" \
@@ -426,13 +419,6 @@ install_services() {
     systemd_unit cotyk-inbox "task-ledger API + admin (inbox/API/管理台 :$LEDGER_PORT)" \
         "$py ledger/api.py" \
         "LEDGER_API_HOST=0.0.0.0 LEDGER_API_PORT=$LEDGER_PORT LEDGER_DATA_DIR=$INSTALL_DIR/data LEDGER_REGISTRY_URL=http://127.0.0.1:$REGISTRY_PORT"
-    if [ "$REGISTER_SERVICE" = "1" ] && [ -n "$FEISHU_APP_ID" ]; then
-        systemd_unit cotyk-feishu "task-ledger Feishu dispatch listener (飞书派工)" \
-            "$py -m ledger.feishu_dispatch" \
-            "LEDGER_DATA_DIR=$INSTALL_DIR/data"
-    else
-        log "feishu 凭证未提供 ——跳过 cotyk-feishu 单元"
-    fi
     mark_step install_services
 }
 
@@ -449,9 +435,6 @@ enable_services() {
         return 0
     fi
     local units=(cotyk-runner.service cotyk-inbox.service)
-    if [ "$REGISTER_SERVICE" = "1" ] && [ -n "$FEISHU_APP_ID" ]; then
-        units+=(cotyk-feishu.service)
-    fi
     local u
     for u in "${units[@]}"; do
         run systemctl --user daemon-reload
@@ -472,7 +455,7 @@ enable_services() {
 # ---------- hub：registry venv + 服务（step 7） ----------
 install_registry() {
     [ "$ROLE" = "hub" ] || return 0
-    log "== 步骤 7：联邦注册表（cotyk-registry :$REGISTRY_PORT）=="
+    log "== 步骤 7：联邦注册表（cotyk-registry :${REGISTRY_PORT}）=="
     local rdir="$HOME/cotyk-registry"
     if [ -d "$rdir/.git" ]; then
         log "注册表目录已存在: $rdir ——跳过克隆"
@@ -599,7 +582,7 @@ ssh_non_interactive_install() {
             worker_guidance
             ;;
     esac
-    log "全部步骤完成（角色=$ROLE）。"
+    log "全部步骤完成（角色=${ROLE}）。"
 }
 
 main() {
@@ -626,7 +609,10 @@ main() {
     if [ "$ROLE" = "hub" ]; then
         # 交互式本体只负责访谈（装在哪台主机由 INSTALL_DIR 决定）；
         # hub 实体安装经 ssh 重入非交互阶段（INSTALL_DIR 指向本机时 ssh 到 127.0.0.1）。
-        if [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_TTY:-}" ]; then
+        # dry-run 不真正 ssh（下方只打印重入命令行并本地展开），故豁免此守卫——
+        # 否则 G0 门禁经 ssh 派单跑 pytest 时 install-server 用例全红（2026-12-06 实证）。
+        if [ "$DRY_RUN" != "1" ] \
+                && { [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_TTY:-}" ]; }; then
             die "检测到已在 ssh 会话内，拒绝再次 ssh（请在目标主机直接跑本脚本）"
         fi
         local host self

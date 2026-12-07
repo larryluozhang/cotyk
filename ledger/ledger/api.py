@@ -32,7 +32,7 @@ from typing import Optional
 from pathlib import Path
 
 from pydantic import BaseModel
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from ledger.core import IllegalTransition, Ledger
@@ -166,30 +166,61 @@ def _realm_fence_dep(x_realm_id: Optional[str] = Header(None, alias="X-Realm-Id"
                      x_realm_epoch: Optional[str] = Header(
                          None, alias="X-Realm-Epoch"),
                      _principal: None = Depends(_try_authenticate)) -> None:
-    """ADR-REALM-v1 §7-5：所有服务请求携带 realm_id+realm_epoch，服务端
-    建立 Verified Realm Context（T2/T3）。未携带的旧客户端按 M5 适配器
-    映射 default realm 放行（realm_id 不突然变必填）。router 级依赖，
-    覆盖 /api/v1 全部端点。
+    """ADR-REALM-v1 §7-5 + M5 收官：Realm Fence 默认拒绝（T2/T3/T6）。
 
-    绑定 realm token 的请求（§7-6）：X-Realm-Id 声明与 token 绑定 realm
-    不符 → 401（跨 realm 凭证一律拒绝，优先级高于 409 fence）；声明与
-    绑定一致 → 按绑定 realm 库校验 epoch。未绑定 token 维持 default 库
-    fence（存量行为零回归）。
+    effective_realm 一律从已验证 principal 推导（token→realm 绑定的
+    服务端事实），绝不来自客户端 header：
+
+    - 已认证请求：X-Realm-Id 与 principal 绑定 realm 不符 → 403
+      （跨 realm 声明一律拒绝）；不带 header → 按绑定 realm 选库
+      （contextvar 已在 _authenticate 写好），不可能跨 realm；
+    - 未认证读请求（health/inbox 等存量免 token 面）：无 header 放行
+      （读路径，写端点自有 _authenticate 闸）；带 X-Realm-Id 声明 →
+      无法与 principal 对账，默认拒绝 403（M5 前旧行为是按 default 库
+      fence 409，但「不带 header 也不可能跨 realm」的反面是「带 header
+      必须有已验证身份」，匿名声明不再被信任）；
+    - epoch 校验：声明 epoch 与 effective realm 库 realm_state 不符 →
+      409（旧 epoch 实例拒写，T6）。
     """
-    if x_realm_id is None and x_realm_epoch is None:
-        return
     from ledger import realm as ledger_realm
     try:
         claimed_epoch = int(x_realm_epoch) if x_realm_epoch is not None else None
     except ValueError:
         raise HTTPException(status_code=400, detail="X-Realm-Epoch 必须是整数")
     binding = _request_realm_binding.get()
-    if binding and x_realm_id is not None \
-            and x_realm_id != binding["realm_id"]:
+    if x_realm_id is None and claimed_epoch is None:
+        return  # 无声明：effective realm 已由绑定选库决定，无跨 realm 面
+    principal_realm = None
+    skip_principal_check = False
+    if _principal is not None:
+        if _principal.get("principal_id") != "auth-disabled":
+            principal_realm = _principal.get("realm_id")
+        else:
+            # auth-disabled 测试/过渡开关：不做 principal 对账，fence
+            # 退化为纯库 realm_state 校验（M5 前旧行为，见下方 409 路径）。
+            skip_principal_check = True
+    elif not _auth_enabled():
+        # 认证关闭（测试/过渡）：匿名请求不做 principal 对账，落库校验。
+        skip_principal_check = True
+    effective_realm = (binding.get("realm_id") if binding else None) \
+        or principal_realm
+    if binding is None:
+        # 匿名/未绑定请求带 realm 声明：默认拒绝（声明无法与已验证
+        # principal 对账）。绑定 token 路径 binding 必非 None；
+        # auth-disabled 测试开关豁免（principal_realm 已放行）。
+        if _principal is None and x_realm_id is not None \
+                and not skip_principal_check:
+            raise HTTPException(
+                status_code=403,
+                detail="realm fence 默认拒绝：X-Realm-Id 声明需持可验证"
+                       "该 realm 的凭证（effective_realm 只来自已验证 "
+                       "principal，不来自客户端 header）")
+    if x_realm_id is not None and effective_realm is not None \
+            and x_realm_id != effective_realm:
         raise HTTPException(
-            status_code=401,
-            detail="跨 realm 凭证拒绝：token 绑定 realm "
-                   f"{binding['realm_id']}，X-Realm-Id 声明 {x_realm_id}")
+            status_code=403,
+            detail="realm fence 默认拒绝：凭证绑定 realm "
+                   f"{effective_realm}，X-Realm-Id 声明 {x_realm_id}")
     conn = _connect_rw(_db_path())
     try:
         ledger_realm.verify_realm(conn, x_realm_id, claimed_epoch)
@@ -230,11 +261,16 @@ def server_meta() -> dict:
 
 
 def require_caps(*caps: str):
-    """短期 capability token 的 scope 闸（长期 dispatcher token 放行——
-    它是 P0 已签发的过渡凭证；后续收紧可移除）。"""
+    """capability scope 闸（ADR-REALM-v1 M5 终态）。
+
+    所有 principal 走显式 capability_grants：dispatcher token 与短期
+    capability token 一视同仁——capabilities 列表（grant 显式授权，
+    _authenticate 已从服务端 grant 真相投影）覆盖任一所需 capability
+    即放行，不再有 token_kind=='dispatcher' 的隐含全权旁路
+    （legacy_bridge 全权映射已退役）。auth-disabled 测试开关保留。
+    """
     def dep(principal: dict = Depends(_authenticate)) -> dict:
-        if principal.get("principal_id") == "auth-disabled" \
-                or principal.get("token_kind") == "dispatcher":
+        if principal.get("principal_id") == "auth-disabled":
             return principal
         if not any(c in (principal.get("capabilities") or []) for c in caps):
             raise HTTPException(status_code=403,
@@ -242,6 +278,92 @@ def require_caps(*caps: str):
                                        f" {'/'.join(caps)}")
         return principal
     return dep
+
+
+# ---------- ADR-REALM-v1 M5：global-admin 端点真 fence ----------
+#
+# M5 前置补偿闸（denylist）已退役，被真 fence 取代：global-admin 端点
+# （realm 清单/桥管理/config reload 等跨 realm 全局资源）的授权模型
+# 终态——realm 绑定 token 的显式 capability bundle 本就不含跨 realm
+# 全局管理权（family Owner 包=task.dispatch/task.read/write/
+# approval.*/pairing.create，scope=realm:family），effective_realm 从
+# 已验证 principal 推导，绑定 realm token 天然够不到全局端点。
+# 本闸保留为显式语义闸：realm 绑定 token 访问 global-admin 端点
+# 一律 403 + 审计（不再是"补偿"，而是 fence 的组成部分——全局资源
+# 不属于任何单一 realm，realm-scoped 凭证按定义无权访问）。
+
+def global_admin_only(*caps: str):
+    """global-admin 端点 fence：realm 绑定 token 一律 403 + 审计，其余走
+    require_caps 显式 capability 语义（auth-disabled / admin.ops
+    capability 放行）。绑定 realm token 只能操作本 realm 资源，
+    全局管理面（realm 清单/桥管理/config reload 等）对它封闭——
+    这是 fence 终态，非临时补偿。"""
+    def dep(principal: dict = Depends(_authenticate),
+            _request: Request = None) -> dict:
+        binding = _request_realm_binding.get()
+        if binding:
+            endpoint = (f"{_request.method} {_request.url.path}"
+                        if _request is not None else "unknown")
+            _audit_global_admin_denied(principal, binding, endpoint)
+            raise HTTPException(
+                status_code=403,
+                detail="global-admin 端点对 realm 绑定 token 关闭"
+                       f"（M5 fence；绑定 realm: {binding.get('realm_id')}）")
+        # 未绑定 token：显式 capability 判定（auth-disabled / admin.ops
+        # capability 放行；其余 403）。
+        if principal.get("principal_id") == "auth-disabled":
+            return principal
+        if not any(c in (principal.get("capabilities") or []) for c in caps):
+            raise HTTPException(status_code=403,
+                                detail=f"token 缺少 capability:"
+                                       f" {'/'.join(caps)}")
+        return principal
+    return dep
+
+
+def _audit_global_admin_denied(principal: dict, binding: dict,
+                               endpoint: str) -> None:
+    """authz.global_admin_denied 审计事件（落 default realm 库——管理面
+    审计的唯一真源）。审计失败绝不放大为 500：拒绝本身已生效。"""
+    try:
+        conn = _connect_rw(_default_realm_db_path())
+        try:
+            from ledger.observability import write_event
+            write_event(
+                conn, event_type="authz.global_admin_denied",
+                aggregate_type="authz",
+                aggregate_id=binding.get("realm_id") or "unknown",
+                actor_type="system",
+                actor_id=(principal.get("origin_principal")
+                          or principal.get("principal_id") or ""),
+                payload={"principal_id": principal.get("principal_id"),
+                         "origin_principal": principal.get("origin_principal"),
+                         "realm_id": binding.get("realm_id"),
+                         "endpoint": endpoint or "unknown",
+                         "token_kind": principal.get("token_kind"),
+                         "reason": "realm-bound token 访问 global-admin 端点"
+                                   "（M5 补偿闸）"})
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass  # 审计失败不阻断 403
+
+
+def _default_realm_db_path() -> str:
+    """default realm 库路径（跨 realm 管理面审计落点；与选库 contextvar
+    无关——绑定 token 的请求已被切到本 realm 库，审计必须回 default）。"""
+    from ledger.realm_db import from_env as _router_from_env
+    return str(_router_from_env().realm_db_path("default"))
+
+
+def bound_realm_id() -> str | None:
+    """当前请求 token 的绑定 realm（服务端事实；未绑定返回 None）。
+
+    供端点内做『realm token 只见本 realm』过滤（如 available-hosts）。
+    """
+    binding = _request_realm_binding.get()
+    return binding.get("realm_id") if binding else None
 
 
 # ADR-REALM-v1 §7-6：token→realm 绑定请求级缓存。_authenticate 验证绑定
@@ -321,7 +443,7 @@ def _ensure_approval_token_column() -> None:
 
 
 def _token_ok(row: sqlite3.Row, token: str) -> bool:
-    """校验审批 token：优先比对 approval_token 明文；否则回退 token hash（飞书码）。"""
+    """校验审批 token：优先比对 approval_token 明文；否则回退 token hash。"""
     stored = row["approval_token"] if "approval_token" in row.keys() else None
     if stored:
         return secrets.compare_digest(token, stored)
@@ -616,8 +738,12 @@ def _redispatch_grace_seconds() -> float:
 
 
 @router.get("/inbox")
-def inbox() -> dict:
-    """Owner Inbox；新增数据源保持独立 kind，旧客户端可跳过未知项。"""
+def inbox(_principal: None = Depends(_try_authenticate)) -> dict:
+    """Owner Inbox；新增数据源保持独立 kind，旧客户端可跳过未知项。
+
+    可选认证（REALM-INBOX-01）：带 Bearer 时按 token→realm 绑定选库
+    （配对设备只看本 realm 待处理）；不带 token 维持 default 库，
+    兼容存量免 token 客户端。"""
     conn = _connect_rw(_db_path())
     try:
         now = datetime.now(timezone.utc).isoformat()
@@ -667,7 +793,7 @@ def inbox() -> dict:
             " JOIN tasks t ON t.task_id=mr.task_id"
             " WHERE mr.status='open' ORDER BY mr.created_at")]
 
-        # FIX-27a：G1.5 二次批准卡（app 端等价飞书「批2」）
+        # FIX-27a：G1.5 二次批准卡（app 端批2 入口）
         # g15_blocked 且无明文 token（老数据）→ 补生成存库
         for r in conn.execute(
                 "SELECT merge_request_id FROM merge_requests"
@@ -1032,6 +1158,16 @@ def inbox() -> dict:
             auto_merge_cards = [_broken("auto_merge", err,
                                         section="auto_merge_cards")]
         items = auto_merge_cards + items
+        # CONFIG-DRIFT：配置对账未决卡投影（realm 幽灵/桥漂移/桥不健康；
+        # 表不存在时静默跳过——老库未跑对账前无该表）
+        try:
+            from ledger.config_reconcile import inbox_config_drift_cards
+            config_drift_cards = _isolate_list(
+                inbox_config_drift_cards(conn), "config_drift_cards")
+        except Exception as err:
+            config_drift_cards = [_broken("config_drift", err,
+                                          section="config_drift_cards")]
+        items = config_drift_cards + items
         # EVIDENCE-DEGRADE：证据采集降级告警卡（merge_decisions 最近
         # evidence_degraded 事件；降级期间绝不送 LLM，自动重采，无需人工
         # 动作，仅告警可观测——2026-11-24 MR 6a334d50 实证）
@@ -1137,6 +1273,7 @@ def inbox() -> dict:
                 "reviewing_stalled": len(reviewing_stalls),
                 "merge_conflicts": len(merge_conflicts),
                 "redispatch_waits": len(redispatch_waits),
+                "config_drift": len(config_drift_cards),
             },
             "items": items,
         }
@@ -1286,7 +1423,10 @@ def create_idea(body: IdeaBody,
 
 
 @router.get("/ideas")
-def get_ideas(status: Optional[str] = None) -> dict:
+def get_ideas(status: Optional[str] = None,
+              _principal: None = Depends(_try_authenticate)) -> dict:
+    """创意箱列表。可选认证（REALM-INBOX-01）：带 Bearer 按绑定 realm
+    选库，不带维持 default 库兼容旧客户端。"""
     if status is not None and status not in ("inbox", "triaged", "discussing",
                                              "planned", "rejected"):
         raise HTTPException(status_code=400, detail="非法 ideas status")
@@ -1300,8 +1440,10 @@ def get_ideas(status: Optional[str] = None) -> dict:
 
 
 @router.get("/ideas/{idea_id}")
-def get_idea(idea_id: str) -> dict:
-    """透出锚/讨论/dossier/就绪/linked_plan（IDEA-CORE-01 最小集）。"""
+def get_idea(idea_id: str,
+             _principal: None = Depends(_try_authenticate)) -> dict:
+    """透出锚/讨论/dossier/就绪/linked_plan（IDEA-CORE-01 最小集）。
+    可选认证选库同 get_ideas（REALM-INBOX-01）。"""
     conn = _connect(_db_path())
     try:
         from ledger.idea_context import IdeaContextError, get_idea_view
@@ -1566,7 +1708,7 @@ class RejectBody(BaseModel):
 
 def _g15_token_ok(row: sqlite3.Row, token: str) -> bool:
     """校验 G1.5 二次批准 token：优先比对明文 g15_token；否则回退
-    g15_token_hash（飞书批2 码，同 _poll_g15_approvals 哈希比对）。"""
+    g15_token_hash（批2 凭证哈希，与 merge gate 写入侧同一哈希口径）。"""
     stored = row["g15_token"] if "g15_token" in row.keys() else None
     if stored:
         return secrets.compare_digest(token, stored)
@@ -1580,7 +1722,7 @@ def _g15_token_ok(row: sqlite3.Row, token: str) -> bool:
 def _approve_g15(conn: sqlite3.Connection, mr: sqlite3.Row, token: str,
                  body: "ApproveBody",
                  principal: dict) -> dict:
-    """FIX-27a：app 端 G1.5 二次批准（等价飞书「批2 <mr8> <token>」）。"""
+    """FIX-27a：app 端 G1.5 二次批准（FEISHU-RETIRE 后为批2 唯一入口）。"""
     from ledger.change_risk import POLICY_VERSION
     now = datetime.now(timezone.utc).isoformat()
     if mr["g15_status"] == "approved":
@@ -1737,9 +1879,11 @@ class MrRejectBody(BaseModel):
 
 
 def _mr_reject_restore(merge_request_id: str, decision_id: str) -> None:
-    """HOTFIX 2026-11-26: 任务联动失败时还原 MR 到 approved+blocked（等同
-    拒绝未发生）并撤掉 owner_reject 决策行——不留"MR 已死、任务未打回"的
-    中间态（两次 500 实证，详见 backlog/mr-reject-txn-and-rework-race）。"""
+    """HOTFIX 2026-11-26（已被 2026-12-07 先验后写重写取代，保留兼容）：
+    旧实现"先 revoked 后联动"失败时还原 MR 到 approved+blocked 并撤掉
+    owner_reject 决策行。现行 mr_reject 为单事务先验后写（校验/证据链/
+    状态机预检全部前置，任何失败零写入），正常情况下不再需要还原；
+    本函数仅供回滚兜底与旧调用方兼容。"""
     conn = _connect_rw(_db_path())
     try:
         from ledger.change_risk import ensure_pipeline_schema as _eps
@@ -1754,10 +1898,20 @@ def _mr_reject_restore(merge_request_id: str, decision_id: str) -> None:
     finally:
         conn.close()
 
-
 @router.post("/mr/{prefix}/reject")
 def mr_reject(prefix: str, body: MrRejectBody,
               principal: dict = Depends(_authenticate)) -> dict:
+    """G15-REJECT 人工二审拒绝（真事务版，2026-12-07 重写）。
+
+    缺陷根治（backlog/mr-reject-txn-and-rework-race 缺陷 1，两次 500 实证）：
+    旧实现先 UPDATE merge_requests SET status=revoked 落库，再验证据链
+    （request_changes → validate_evidence）——证据三源缺失抛 EvidenceChainError
+    500 时 revoked 已提交不回滚，留下"MR 已死、任务停在 awaiting_merge"的
+    中间态（HOTFIX _mr_reject_restore 只能事后补救）。
+    现改为**先验后写**：token/状态/任务状态/证据链/状态机合法性全部前置
+    校验（纯读），通过后 MR revoked + owner_reject 决策 + 任务联动在同一
+    事务（BEGIN IMMEDIATE … COMMIT）提交；任何异常整体 ROLLBACK，
+    MR 状态与任务状态零变化。"""
     if not prefix or not all(c.isalnum() or c == "-" for c in prefix):
         raise HTTPException(status_code=400, detail="非法 MR 前缀")
     if not body.reason.strip():
@@ -1765,9 +1919,12 @@ def mr_reject(prefix: str, body: MrRejectBody,
     if body.outcome not in ("changes_requested", "cancelled"):
         raise HTTPException(status_code=400,
                             detail="outcome 须为 changes_requested / cancelled")
-    conn = _connect_rw(_db_path())
+    ledger = Ledger(_db_path())
+    conn = ledger.conn
+    decision_id = None
     try:
         from ledger.change_risk import POLICY_VERSION, ensure_pipeline_schema
+        from ledger.evidence_chain import EvidenceChainError, validate_evidence
         ensure_pipeline_schema(conn)
         rows = conn.execute(
             "SELECT * FROM merge_requests WHERE merge_request_id LIKE ?"
@@ -1786,80 +1943,121 @@ def mr_reject(prefix: str, body: MrRejectBody,
                        " approved+g15_blocked")
         if not _g15_token_ok(mr, body.token):
             raise HTTPException(status_code=403, detail="token 不匹配")
-        now = datetime.now(timezone.utc).isoformat()
-        # 1) MR 终结：'rejected' 不在 merge_requests status CHECK 枚举内，
-        #    用既有终态 revoked（批准后失效语义）；merge_gate 对该类 MR 不再处理
-        conn.execute(
-            "UPDATE merge_requests SET status='revoked', updated_at=?"
-            " WHERE merge_request_id=?", (now, mr["merge_request_id"]))
-        # 2) 决策审计（merge_decisions decision=owner_reject）
-        _decision_id = (f"md-{mr['merge_request_id'][:8]}-owner_reject-"
-                        f"{secrets.token_hex(4)}")
-        ev = {"rejected_by": principal.get("principal_id") or "owner",
-              "channel": "app", "reason": body.reason.strip(),
-              "outcome": body.outcome, "forced": body.force}
-        conn.execute(
-            "INSERT INTO merge_decisions (decision_id, merge_request_id,"
-            " task_id, decision, tier, policy_version, head_sha, base_sha,"
-            " evidence, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (_decision_id,
-             mr["merge_request_id"], mr["task_id"], "owner_reject",
-             mr["risk_tier"], POLICY_VERSION,
-             mr["head_sha"].split("|")[0], mr["target_base_sha"].split("|")[0],
-             json.dumps(ev, ensure_ascii=False), now))
-        conn.commit()
-    finally:
-        conn.close()
-    # 3) 任务联动（经 Ledger 状态机，非法流转显式 409）。
-    # HOTFIX 2026-11-26：联动段任何异常先还原 MR（_mr_reject_restore）再
-    # 重抛——原实现先 revoked 后联动，证据链校验失败 500 时留下"MR 已死、
-    # 任务未打回"中间态（两次实证）；force 亦已透传（原错误提示让带
-    # force=true 但字段不存在）。
-    ledger = Ledger(_db_path())
-    try:
         task_id = mr["task_id"]
+        now = datetime.now(timezone.utc).isoformat()
+        # ---------- 前置校验段（纯读，零写入；失败时 MR 分毫未动） ----------
         task_status = ledger.get_task(task_id).get("status")
-        try:
-            if body.outcome == "cancelled":
-                try:
-                    ledger.transition_task(
-                        task_id, "cancelled", actor_type="human", actor_id="app",
-                        payload={"cancel_reason": "owner_reject",
-                                 "reason": body.reason.strip(),
-                                 "mr_prefix": mr["merge_request_id"][:8]})
-                except IllegalTransition:
+        if body.outcome == "cancelled":
+            if task_status not in ("pending", "blocked", "failed",
+                                   "reviewing", "awaiting_merge",
+                                   "cancel_requested", "changes_requested"):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"任务状态为 {task_status}，不可取消（非 pending/"
+                           "blocked/failed，或已终态）")
+        else:
+            if task_status not in ("blocked", "awaiting_merge"):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"任务状态为 {task_status}，不可回 changes_requested"
+                    "（仅 blocked/awaiting_merge）")
+            # 证据链前置校验（原 500 事故点）：三源缺失/非法在写任何东西
+            # 之前就拒——force=true 透传紧急通道语义不变
+            evidence = {"source": "owner_reject",
+                        "mr_prefix": mr["merge_request_id"][:8],
+                        "head_sha_raw": mr["head_sha"],
+                        "collected_at": now,
+                        "forced": body.force}
+            try:
+                validate_evidence(evidence, forced=body.force)
+            except EvidenceChainError as exc:
+                raise HTTPException(status_code=422, detail=str(exc))
+        # ---------- 提交段（单事务：MR 终结 + 决策审计 + 任务联动） ----------
+        def _commit_all():
+            nonlocal decision_id
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # 1) MR 终结：'rejected' 不在 status CHECK 枚举内，用既有
+                #    终态 revoked（批准后失效语义）；merge_gate 不再处理
+                conn.execute(
+                    "UPDATE merge_requests SET status='revoked', updated_at=?"
+                    " WHERE merge_request_id=? AND status='approved'",
+                    (now, mr["merge_request_id"]))
+                # 2) 决策审计（merge_decisions decision=owner_reject）
+                decision_id = (f"md-{mr['merge_request_id'][:8]}-owner_reject-"
+                               f"{secrets.token_hex(4)}")
+                ev = {"rejected_by": principal.get("principal_id") or "owner",
+                      "channel": "app", "reason": body.reason.strip(),
+                      "outcome": body.outcome, "forced": body.force}
+                conn.execute(
+                    "INSERT INTO merge_decisions (decision_id,"
+                    " merge_request_id, task_id, decision, tier,"
+                    " policy_version, head_sha, base_sha, evidence,"
+                    " created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (decision_id,
+                     mr["merge_request_id"], task_id, "owner_reject",
+                     mr["risk_tier"], POLICY_VERSION,
+                     mr["head_sha"].split("|")[0],
+                     mr["target_base_sha"].split("|")[0],
+                     json.dumps(ev, ensure_ascii=False), now))
+                # 3) 任务联动（同事务内联实现：状态机校验 + tasks UPDATE +
+                #    events 落账一次 commit。不走 ledger.request_changes/
+                #    transition_task——基线版本无 in_transaction 参数，自带
+                #    BEGIN IMMEDIATE，外层再包事务会 "cannot start a
+                #    transaction within a transaction"；本端点是合同
+                #    allowed_paths 唯一允许文件，联动逻辑必须自包含。
+                #    语义与基线路径逐条对齐：TASK_TRANSITIONS 法定边 +
+                #    CAS version + events task.{to} + 证据快照 payload。
+                from ledger.core import TASK_TRANSITIONS
+                cur = conn.execute(
+                    "SELECT status, version FROM tasks WHERE task_id=?",
+                    (task_id,)).fetchone()
+                if cur is None:
+                    raise HTTPException(status_code=404,
+                                        detail=f"task 不存在: {task_id}")
+                frm = cur["status"]
+                to = ("cancelled" if body.outcome == "cancelled"
+                      else "changes_requested")
+                if to not in TASK_TRANSITIONS.get(frm, set()):
                     raise HTTPException(
                         status_code=409,
-                        detail=f"任务状态为 {task_status}，不可取消（非 pending/"
-                               f"blocked/failed，或已终态）")
-            else:
-                if task_status not in ("blocked", "awaiting_merge"):
+                        detail=f"任务状态已变化（{frm}），不可转 {to}，"
+                               "整体回滚（MR 未终结）")
+                extra_set, extra_args = "", ()
+                if to == "cancelled":
+                    extra_set = ", cancel_reason=?"
+                    extra_args = ("owner_reject",)
+                upd = conn.execute(
+                    f"UPDATE tasks SET status=?, version=version+1,"
+                    f" updated_at=?{extra_set}"
+                    " WHERE task_id=? AND status=? AND version=?",
+                    (to, now) + extra_args + (task_id, frm, cur["version"]))
+                if upd.rowcount != 1:
                     raise HTTPException(
                         status_code=409,
-                        detail=f"任务状态为 {task_status}，不可回 changes_requested"
-                        "（仅 blocked/awaiting_merge）")
-                from ledger.evidence_chain import EvidenceChainError
-                try:
-                    ledger.request_changes(
-                        task_id, reason=body.reason.strip(),
-                        evidence={"source": "owner_reject",
-                                  "mr_prefix": mr["merge_request_id"][:8],
-                                  "head_sha_raw": mr["head_sha"],
-                                  "collected_at": now,
-                                  "forced": body.force},
-                        actor_type="human", actor_id="app",
-                        forced=body.force)
-                except EvidenceChainError as exc:
-                    raise HTTPException(status_code=422, detail=str(exc))
-        except Exception:
-            _mr_reject_restore(mr["merge_request_id"], _decision_id)
-            raise
+                        detail=f"任务 {task_id} 并发修改（CAS 失败），整体回滚")
+                from ledger.event_writer import insert_event as _ins_event
+                payload = {"reason": body.reason.strip()}
+                if to == "cancelled":
+                    payload.update({"cancel_reason": "owner_reject",
+                                    "mr_prefix": mr["merge_request_id"][:8]})
+                else:
+                    payload.update({"evidence": evidence,
+                                    "forced": bool(body.force),
+                                    "evidence_collected_at":
+                                        evidence.get("collected_at")})
+                _ins_event(conn, "task", task_id, f"task.{to}",
+                           actor_type="human", actor_id="app",
+                           occurred_at=now, recorded_at=now, payload=payload)
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        ledger._tx(_commit_all)
         final_status = ledger.get_task(task_id).get("status")
     finally:
         ledger.close()
     return {"ok": True, "mr_status": "revoked", "task_status": final_status}
-
-
 
 @router.post("/approve")
 def approve(body: ApproveBody,
@@ -1867,7 +2065,7 @@ def approve(body: ApproveBody,
     """app 就地审批 MR：校验通过置 approved，合并与合并前 SHA 复核由
     merge_gate 下一次 tick 执行（此处不重复实现合并）。
 
-    kind="g15_approval"（FIX-27a）：G1.5 二次批准，等价飞书「批2」。
+    kind="g15_approval"（FIX-27a）：G1.5 二次批准（app 批2）。
     批准后若 head SHA 漂移，merge_gate._revoke_stale_approvals 会照旧
     将 MR 撤销为 revoked（app 端下次操作将收到状态不符 detail）。"""
     mr_prefix = body.mr_prefix
@@ -1908,6 +2106,21 @@ def approve(body: ApproveBody,
             "UPDATE merge_requests SET status='approved', approved_by='app',"
             " approved_at=?, updated_at=? WHERE merge_request_id=? AND"
             " status='open'", (now, now, mr["merge_request_id"]))
+        # 决策记录（原飞书轮询批准路径在 merge_gate._poll_approvals 写入；
+        # FEISHU-RETIRE 后 app 批准为唯一入口，此处同口径补写，供
+        # GET /decisions/{mr_prefix} 查询）。
+        try:
+            from ledger.merge_gate import MergeGate, _hash as _mg_hash
+            _g = MergeGate.__new__(MergeGate)
+            _g.L = type("L", (), {"conn": conn})()
+            rec = _g._decision_record(mr, body.token[:8], "app", now)
+            conn.execute(
+                "UPDATE merge_requests SET decision_record=?"
+                " WHERE merge_request_id=?",
+                (json.dumps(rec, ensure_ascii=False, sort_keys=True),
+                 mr["merge_request_id"]))
+        except Exception:
+            pass  # 决策记录写入失败不阻断批准主流程
         conn.commit()
         return {"ok": True}
     finally:
@@ -2025,10 +2238,46 @@ def task_action(prefix: str, body: ActionBody,
                     status_code=409,
                     detail=f"任务状态为 {task['status']}，不可取消（非 pending/"
                            f"blocked/failed，或已终态）")
+            # 取消级联清理（backlog/cancel-cascade-cleanup）：revoke open/
+            # approved MR + 清 rework_feedback + 审计事件；桥侧停会话由
+            # 调度器侧 cancel_task 负责（app 进程无 bridge 实例，自动跳过）。
+            from ledger.retry import RetryManager
+            RetryManager(ledger, {}).cancel_cascade(
+                task_id, reason="cancelled_via_app", actor="app")
             status = "cancelled"
         return {"ok": True, "status": status}
     finally:
         ledger.close()
+
+
+class UpstreamResolvedBody(BaseModel):
+    """cancel-cascade-cleanup：owner 直修直合 main 后标记任务「上游已解决」，
+    停止自动返工循环（reject→自动派 attempt→过时 MR→再拒 无限循环）。"""
+    reason: str = ""
+
+
+@router.post("/tasks/{prefix}/upstream-resolved")
+def task_upstream_resolved(prefix: str, body: UpstreamResolvedBody,
+                           principal: dict = Depends(require_caps('task.cancel'))) -> dict:
+    """标记任务上游已解决：自动返工循环立即短路，幂等（重复标记只生效一次）。"""
+    conn = _connect(_db_path())
+    try:
+        task = _find_task(conn, prefix)
+    finally:
+        conn.close()
+    task_id = task["task_id"]
+    from ledger.retry import RetryManager
+    ledger = Ledger(_db_path())
+    try:
+        rm = RetryManager(ledger, {})
+        newly = rm.mark_upstream_resolved(
+            task_id, reason=body.reason.strip(),
+            actor=principal.get("principal_id") or "app")
+        resolved = rm.upstream_resolved(task_id)
+    finally:
+        ledger.close()
+    return {"ok": True, "task_id": task_id, "upstream_resolved": resolved,
+            "was_already_marked": not newly}
 
 
 class AutoMergeCanaryBody(BaseModel):
@@ -2187,11 +2436,13 @@ def task_reject(prefix: str, body: RejectBody) -> dict:
 
 
 @router.get("/plans")
-def plans_list(status: Optional[str] = None, limit: int = 50) -> dict:
+def plans_list(status: Optional[str] = None, limit: int = 50,
+               _principal: None = Depends(_try_authenticate)) -> dict:
     """计划区列表（FIX-30）：双端 PlansScreen 数据源。
 
     每 plan 取最新 revision；status 过滤可选（缺省全量），created_at
-    倒序，limit 默认 50；空表/无匹配返回 {"items":[]}（200）。"""
+    倒序，limit 默认 50；空表/无匹配返回 {"items":[]}（200）。
+    可选认证选库同 inbox（REALM-INBOX-01）。"""
     from ledger import plan_read
     try:
         items = plan_read.list_plans(status=status, limit=limit,
@@ -2220,11 +2471,12 @@ class PlanActionBody(BaseModel):
 @router.post("/plans/{prefix}/action")
 def plan_action(prefix: str, body: PlanActionBody,
                 principal: dict = Depends(_authenticate)) -> dict:
-    """app 就地计划审批（T6a 主入口）：approve / reject / revise。
+    """app 就地计划审批（唯一入口）：approve / reject / revise。
 
-    与飞书三命令共用 ledger.plan_flow 同一函数与同一 approval_token；
-    不改 /approve（MR 级）语义。"""
+    审批走 ledger.plan_flow 与 approval_token；不改 /approve（MR 级）
+    语义。"""
     from ledger import plan_flow
+    from ledger.model_pool import ModelNotAllowed
     from ledger.plan_compiler import PlanCompileError
     if body.action not in ("approve", "reject", "revise"):
         raise HTTPException(status_code=400,
@@ -2249,6 +2501,10 @@ def plan_action(prefix: str, body: PlanActionBody,
     except PlanCompileError as e:
         # 物化期合同缺陷（如 stage 缺 repo）是计划内容问题，4xx 告知而非 500
         raise HTTPException(status_code=409, detail=f"计划合同不可物化: {e}")
+    except ModelNotAllowed as e:
+        # 模型池白名单/桥能力拒绝是策略问题（如 allowlist 未收录默认模型），
+        # 4xx 告知真实原因而非 500（2026-12-07 disp-cd2d6892 批准 500 根治）
+        raise HTTPException(status_code=409, detail=f"模型不被允许: {e}")
 
 
 class PlanBatchBody(BaseModel):
@@ -2259,8 +2515,8 @@ class PlanBatchBody(BaseModel):
 @router.post("/plans/{prefix}/merge-batch")
 def plan_merge_batch(prefix: str, body: PlanBatchBody,
                      principal: dict = Depends(_authenticate)) -> dict:
-    """app 批组批准（T6b 主入口）：整批置 approved，合并仍走 merge gate
-    tick 的既有 _execute_approved；与飞书「批组」命令共用同一函数。"""
+    """app 批组批准（T6b 唯一入口）：整批置 approved，合并仍走 merge gate
+    tick 的既有 _execute_approved。"""
     from ledger import batch_merge
     if body.action != "approve":
         raise HTTPException(status_code=400, detail="action 须为 approve")
@@ -2322,6 +2578,7 @@ class PlanReassignBody(BaseModel):
     assigned_route: Optional[str] = None
     host: Optional[str] = None          # FIX-35：旧客户端发 host+agent，归一为 assigned_route
     agent: Optional[str] = None
+    repo: Optional[str] = None          # 目标主机上的仓库绝对路径；缺省取注册表默认路径
 
     def __init__(self, **kw):
         # FIX-ROUTE-ALIAS：安卓客户端发 host+backend（字段名 backend 非 agent），兼容双别名
@@ -2366,7 +2623,7 @@ def plan_node_reassign(prefix: str, node_prefix: str,
         handler = (plan_ops.reassign_node_runtime if runtime
                    else plan_ops.reassign_node)
         return handler(prefix, node_prefix, body.assigned_route, actor="app",
-                       db=_db_path())
+                       db=_db_path(), repo=body.repo)
     except plan_ops.PlanOpsError as e:
         raise HTTPException(status_code=e.code, detail=e.detail)
 
@@ -2387,7 +2644,7 @@ def plan_node_reassign_runtime(prefix: str, node_prefix: str,
     try:
         return plan_ops.reassign_node_runtime(prefix, node_prefix,
                                               body.assigned_route, actor="app",
-                                              db=_db_path())
+                                              db=_db_path(), repo=body.repo)
     except plan_ops.PlanOpsError as e:
         raise HTTPException(status_code=e.code, detail=e.detail)
 
@@ -2447,6 +2704,20 @@ def create_app() -> FastAPI:
     app.include_router(bridge_ops_router)
     from ledger.pairing_api import router as pairing_router
     app.include_router(pairing_router)
+    # 模型池安全口（2026-11-30 设计定稿）：model-pool/管理面/能力上报
+    from ledger.model_pool_api import router as model_pool_router
+    app.include_router(model_pool_router)
+    # ADR-REALM-v1 M4：桥短期 capability token 签发 + 控制面桥代理
+    from ledger.bridge_tokens_api import router as bridge_tokens_router
+    app.include_router(bridge_tokens_router)
+    # 凭证控制面 B 期（2026-12-04）：LLM 凭证管理面 + 桥短 token 拉取
+    from ledger.llm_credentials_api import router as llm_creds_router
+    from ledger.llm_credentials_api import bridge_router as llm_creds_bridge_router
+    app.include_router(llm_creds_router)
+    app.include_router(llm_creds_bridge_router)
+    # BRIDGE-REG-P1：调度器内部控制面端点（/internal/config/reload|status）
+    from ledger.admin_api import internal_router as config_internal_router
+    app.include_router(config_internal_router)
 
     # CP-WEB-01：控制面 Web 管理台（单页无构建链）。先注册 /admin 页面
     # 路由，再挂 /admin/* 静态资源；不占用 /api/v1 命名空间。
@@ -2462,6 +2733,25 @@ def create_app() -> FastAPI:
     if static_dir.exists():
         app.mount("/admin", StaticFiles(directory=str(static_dir)),
                   name="admin-static")
+
+    # 桥安装脚本托管：/static/install-bridge.{sh,ps1} 供目标机 iwr/curl
+    # 拉取（文件名白名单，不整目录暴露）。副本与 cotyk-bridge 仓 scripts/
+    # 同源同步（见文件头注释），改动须回源。
+    _install_script_media = {
+        "install-bridge.sh": "text/x-shellscript",
+        "install-bridge.ps1": "application/octet-stream",
+    }
+
+    @app.get("/static/{filename}")
+    def install_script_download(filename: str) -> FileResponse:
+        if filename not in _install_script_media:
+            raise HTTPException(status_code=404, detail="未知静态资源")
+        path = static_dir / filename
+        if not path.exists():
+            raise HTTPException(status_code=404,
+                                detail="安装脚本未随部署分发")
+        return FileResponse(path,
+                            media_type=_install_script_media[filename])
     return app
 
 

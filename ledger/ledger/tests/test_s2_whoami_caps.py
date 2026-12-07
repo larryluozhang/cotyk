@@ -136,9 +136,10 @@ class WhoamiCapsTest(unittest.TestCase):
                             headers={"Authorization": f"Bearer {tok}"})
         self.assertEqual(r.status_code, 403, r.text)
 
-    def test_realm_fence_mismatch_409(self):
-        """router 级 realm fence 回归：X-Realm-Id 与服务端 realm 不符 → 409。"""
+    def test_realm_fence_mismatch_403(self):
+        """router 级 realm fence（M5 默认拒绝）：X-Realm-Id 与已验证
+        principal 绑定 realm 不符 → 403。"""
         r = self.client.get("/api/v1/whoami",
                             headers={"Authorization": f"Bearer {self.token}",
                                      "X-Realm-Id": "not-this-realm"})
-        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(r.status_code, 403, r.text)

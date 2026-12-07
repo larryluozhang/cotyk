@@ -1,6 +1,6 @@
 """ModelProvider 接口抽象（隐藏耦合 A 整改，2026-11-20）。
 
-Ledger 的 LLM 调用点（plan_reviewer / gates G2 llm 评判 / feishu_dispatch）
+Ledger 的 LLM 调用点（plan_reviewer / gates G2 llm 评判 / dispatch_nl）
 统一走本模块：模型路由从代码移入 ledger/config/model_routes.json，实现可替换
 （UnwalledProvider = 私有网关 Responses API；OpenAICompatibleProvider =
 通用 OpenAI 兼容 chat/completions，第三方用户 BYO 端点）。

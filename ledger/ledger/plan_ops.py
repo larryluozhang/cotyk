@@ -119,12 +119,18 @@ def _default_repo_for_host(registry: dict, host: str) -> str | None:
 
 
 def _sync_contract_to_route(contract: dict, assigned_route: str,
-                            registry: dict | None) -> dict:
+                            registry: dict | None,
+                            repo: str | None = None) -> dict:
     """REASSIGN-CONSISTENCY：route 解析后同步 contract——host/backend 必改，
     repo 按目标主机注册表路径联动（registry 无该主机条目时保持原值，
-    由 preflight 的环境校验兜底）。"""
+    由 preflight 的环境校验兜底）。显式 repo 优先于注册表默认路径——
+    注册表只记各主机第一个仓库，跨主机改派多仓库任务会被改错仓库
+    （2026-12-05 三单实证）。"""
     h, _, b = assigned_route.partition(":")
     contract["host"], contract["backend"] = h, b
+    if repo:
+        contract["repo"] = repo
+        return contract
     registry = registry or {}
     default_repo = _default_repo_for_host(registry, h)
     if default_repo:
@@ -429,16 +435,27 @@ def configure_run(prefix: str, run_mode: str | None = None,
         conn.close()
 
 
+def _validate_repo(repo: str | None) -> None:
+    if repo is None:
+        return
+    if not repo.startswith("/") or any(ch.isspace() for ch in repo) \
+            or repo.endswith("/"):
+        raise PlanOpsError("repo 须为目标主机上的绝对路径", 400)
+
+
 def reassign_node(plan_prefix: str, node_prefix: str, assigned_route: str,
                   actor: str = "app", db: str | Path = DEFAULT_DB,
-                  registry_path: str | Path | None = None) -> dict:
+                  registry_path: str | Path | None = None,
+                  repo: str | None = None) -> dict:
     """改派：未启动节点的 assigned_route 可改（合法 host:backend 枚举校验）。
 
     REASSIGN-CONSISTENCY（2026-11-24 事故档）：合同联动升级为整组一致写——
     host/backend/repo 同事务同步（repo 取目标主机注册表默认路径），
     杜绝"路由指向 mac 而 repo 保持 146 本地路径"的错位。
+    repo 显式给定时刻意覆盖注册表默认路径。
     """
     _validate_route(assigned_route)
+    _validate_repo(repo)
     if not assigned_route:
         raise PlanOpsError("缺少 assigned_route", 400)
     if not node_prefix or not all(
@@ -483,7 +500,8 @@ def reassign_node(plan_prefix: str, node_prefix: str, assigned_route: str,
                     (tid,)).fetchone()
                 if r is not None and r["status"] in ("draft", "pending"):
                     c = json.loads(r["contract"] or "{}")
-                    c = _sync_contract_to_route(c, assigned_route, registry)
+                    c = _sync_contract_to_route(c, assigned_route, registry,
+                                                repo)
                     text = json.dumps(c, ensure_ascii=False)
                     conn.execute(
                         "UPDATE tasks SET contract=?, contract_hash=?,"
@@ -584,9 +602,12 @@ def _release_binding_for_reassign(conn: sqlite3.Connection,
 def reassign_node_runtime(plan_prefix: str, node_prefix: str,
                           assigned_route: str, actor: str = "app",
                           db: str | Path = DEFAULT_DB,
-                          registry_path: str | Path | None = None) -> dict:
+                          registry_path: str | Path | None = None,
+                          repo: str | None = None) -> dict:
     """REASSIGN-CONSISTENCY：运行期改派——已启动计划内 pending/running 节点
     的正规改派入口（事故档 manual-reassign-unknown-binding 修法3）。
+
+    repo 显式给定时刻意覆盖注册表默认路径。
 
     静态期 reassign_node 对 started 计划 409，owner 只能手改 DB 合同走野路子，
     造成 host/backend/repo 错位 + UNKNOWN 孤儿绑定双重损坏（2026-11-24）。
@@ -611,7 +632,8 @@ def reassign_node_runtime(plan_prefix: str, node_prefix: str,
         if not plan["started_at"]:
             raise PlanOpsError(
                 "计划未启动，请用静态改派 POST /plans/{prefix}/nodes/{node}/reassign",
-                409)
+                                409)
+        _validate_repo(repo)
         rows = conn.execute(
             "SELECT * FROM plan_nodes WHERE plan_id=? AND plan_revision=?"
             " AND (node_id LIKE ? OR title LIKE ?) ORDER BY seq",
@@ -627,7 +649,7 @@ def reassign_node_runtime(plan_prefix: str, node_prefix: str,
             raise PlanOpsError(
                 f"节点状态为 {node['status']}，不可改派", 409)
         # 幂等：同路由再改派是 no-op（app 双击/重试安全）
-        if node["assigned_route"] == assigned_route:
+        if node["assigned_route"] == assigned_route and repo is None:
             return {"plan_id": plan_id, "revision": revision,
                     "node_id": node["node_id"], "title": node["title"],
                     "assigned_route": assigned_route, "runtime": True,
@@ -645,7 +667,8 @@ def reassign_node_runtime(plan_prefix: str, node_prefix: str,
                     (tid,)).fetchone()
                 if r is not None:
                     c = json.loads(r["contract"] or "{}")
-                    c = _sync_contract_to_route(c, assigned_route, registry)
+                    c = _sync_contract_to_route(c, assigned_route, registry,
+                                                repo)
                     text = json.dumps(c, ensure_ascii=False)
                     conn.execute(
                         "UPDATE tasks SET contract=?, contract_hash=?,"

@@ -51,7 +51,7 @@ class AutoMergeTest(unittest.TestCase):
         self.cmds = []
         self._name_status = ""
         self.gate = MergeGate(
-            self.L, None, notify=lambda x: self.notes.append(x),
+            self.L, notify=lambda x: self.notes.append(x),
             ssh=self._ssh, bridges={"h": FakeBridge()},
             now=lambda: time.time())
         self.ctrl = AutoMergeController(self.gate)

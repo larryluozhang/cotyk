@@ -489,8 +489,8 @@ def main() -> None:
             print(f"路由:\n  {r['route_summary'].replace(chr(10), chr(10) + '  ')}")
         if r.get("approval_token"):
             print(f"approval_token: {r['approval_token']}")
-            print("批计划即执行：app 待处理区，或飞书回复"
-                  f"「批计划 {r['plan_id']} {r['approval_token']}」")
+            print("批计划即执行：请在 app 待处理区批准本计划"
+                  f"（{r['plan_id']} Rev{r['revision']}）")
         if run_mode != "auto":
             print(f"启动配置: run_mode={run_mode}"
                   + (f" run_at={run_at}" if run_at else ""))

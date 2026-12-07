@@ -191,9 +191,11 @@ def d1_no_openclaw():
             ev.append(f"plan_gate.evaluate_plan 无 openclaw 依赖："
                       f"verdict={v.get('overall')}")
         # 3) LLM 评审的 key 可从 env 取，~/.openclaw/gateway.systemd.env 只是兜底
+        #（CP-PORT-01 后 key 读取迁至 model_provider.UnwalledProvider._key）
+        from ledger.model_provider import UnwalledProvider
         os.environ["FREELLMAPI_API_KEY"] = "test-key"
-        assert plan_reviewer._read_gateway_key() == "test-key"
-        ev.append("plan_reviewer key 可走 env，openclaw env 文件非必需（兜底）")
+        assert UnwalledProvider()._key() == "test-key"
+        ev.append("model_provider key 可走 env，openclaw env 文件非必需（兜底）")
         return True, ev, None
     except Exception as exc:
         return False, ev, f"{type(exc).__name__}: {exc}"
@@ -205,22 +207,20 @@ def d1_no_openclaw():
 
 
 def d2_no_feishu():
-    """D2 拔飞书：派工入口缺失时核心闭环与通知降级不受影响。"""
+    """D2 拔飞书：FEISHU-RETIRE 后飞书通道整体退役，核心闭环与通知不受影响。"""
     ev = []
     try:
-        # 1) ledger 核心（core/dispatch/plan_gate/plan_reviewer）不 import feishu
+        # 1) ledger 核心模块零 feishu import（飞书通道已退役，无入口层残留）
         root = Path(__file__).resolve().parent.parent
         leak = []
         for p in (root / "ledger").glob("*.py"):
-            if p.name == "feishu_dispatch.py":
-                continue
             for line in p.read_text(encoding="utf-8").splitlines():
                 s = line.strip()
                 if s.startswith(("import ", "from ")) and "feishu" in s:
                     leak.append(f"{p.name}: {s}")
         assert not leak, f"核心模块 import 泄漏 feishu 依赖: {leak}"
-        ev.append("ledger 核心模块零 feishu import（仅 feishu_dispatch.py 入口层）")
-        # 2) 无飞书通知（notify 静默）闭环照跑
+        ev.append("ledger 核心模块零 feishu import（FEISHU-RETIRE 后无残留）")
+        # 2) 无飞书通知（notify 静默/stdout）闭环照跑
         tmp = Path(tempfile.mkdtemp(prefix="dind-d2-"))
         L = Ledger(tmp / "ledger.db")
         try:
@@ -233,7 +233,7 @@ def d2_no_feishu():
             fb.finish("s1")
             d.tick()
             assert L.get_task(t)["status"] == "awaiting_merge"
-            ev.append("notify 静默（无飞书）时 dispatch→execute→verify→delivery 闭环 PASS")
+            ev.append("notify 静默时 dispatch→execute→verify→delivery 闭环 PASS")
         finally:
             L.close()
             shutil.rmtree(tmp, ignore_errors=True)
@@ -247,13 +247,22 @@ def d3_no_memos():
     ev = []
     try:
         root = Path(__file__).resolve().parent.parent
+        # ADR-REALM-v1 §7-5 后 memos 引用合法存在于抽象层（context_provider
+        # 检索抽象 / realm scope 构造 / idea_context 快照）——断言引用不扩散到
+        # 核心闭环模块（core/dispatch/gates/retry/merge_gate 等）。
+        allowed = {"ledger/context_provider.py", "ledger/realm.py",
+                   "ledger/idea_context.py", "scripts/idea_discussion_demo.py",
+                   "scripts/ledger_auth_cli.py"}
         refs = []
         for folder in ("ledger", "scripts"):
             for p in (root / folder).glob("*.py"):
-                if "memos" in p.read_text(encoding="utf-8").lower():
-                    refs.append(str(p.relative_to(root)))
-        assert not refs, f"memos 引用泄漏进产品代码: {refs}"
-        ev.append("ledger/ 与 scripts/ 零 memos 引用（memos 仅是 agent 侧上下文增强层）")
+                rel = str(p.relative_to(root))
+                if "memos" in p.read_text(encoding="utf-8").lower() \
+                        and rel not in allowed:
+                    refs.append(rel)
+        assert not refs, f"memos 引用泄漏进核心闭环代码: {refs}"
+        ev.append("memos 引用仅在允许的抽象层（context_provider/realm/idea_context），"
+                  "核心闭环零引用")
         status, att, has_mr, _ = run_core_loop()
         assert status == "awaiting_merge" and has_mr
         ev.append(f"闭环（task={status} attempt={att}）不依赖 memos")
@@ -311,14 +320,19 @@ def _start_mock(mode="responses"):
 def d4_no_unwalled():
     """D4 拔 unwalled（最高优先）：G2 异源评审可切任意 OpenAI 兼容端点。"""
     ev = []
-    old_url, old_key = plan_reviewer.GATEWAY_URL, os.environ.pop("FREELLMAPI_API_KEY", None)
+    # CP-PORT-01 后网关地址迁至 model_provider（UNWALLED_GATEWAY_URL env）
+    old_url = os.environ.get("UNWALLED_GATEWAY_URL")
+    old_key = os.environ.pop("FREELLMAPI_API_KEY", None)
     srv = None
     try:
         srv, url = _start_mock("responses")
-        plan_reviewer.GATEWAY_URL = url
+        os.environ["UNWALLED_GATEWAY_URL"] = url
         os.environ["FREELLMAPI_API_KEY"] = "mock-key"
         # 1) 真实 curl 链路打 OpenAI 兼容 /v1/responses 端点（非 unwalled 网关）
-        review = plan_reviewer.review_plan(PLAN, objective="probe", call_llm=None)
+        _reg = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "resource_registry_fixture.json")
+        review = plan_reviewer.review_plan(PLAN, objective="probe", call_llm=None,
+                                           registry_path=_reg)
         assert review["verdict"] == "pass" and review["recommendation"] == "proceed"
         ev.append(f"G2 评审经 OpenAI 兼容 /v1/responses 端点（{url}，非 unwalled）"
                   f"全链路 PASS：verdict={review['verdict']} recommendation={review['recommendation']}")
@@ -329,14 +343,18 @@ def d4_no_unwalled():
         try:
             rows = plan_reviewer.write_plan_validations(L.conn, PLAN, review)
             assert rows and all(r[2] in ("pass", "warning", "reject") for r in rows)
-            ev.append(f"plan_validations 落库 {len(rows)} 行（validator={plan_reviewer.VALIDATOR_ID}）")
+            ev.append(f"plan_validations 落库 {len(rows)} 行")
         finally:
             L.close()
             shutil.rmtree(tmp, ignore_errors=True)
         # 3) 降级正确性：评审端点挂掉 → 报错但核心闭环不受阻（shadow 模式）
-        plan_reviewer.GATEWAY_URL = "http://127.0.0.1:1"
+        # get_provider 有 model 级缓存——改 env 后须清缓存才会用新地址重建
+        from ledger import model_provider as _mp
+        os.environ["UNWALLED_GATEWAY_URL"] = "http://127.0.0.1:1"
+        _mp._PROVIDERS.clear()
         try:
-            plan_reviewer.review_plan(PLAN, objective="probe")
+            plan_reviewer.review_plan(PLAN, objective="probe",
+                                      registry_path=_reg)
             ev.append("端点不可达却未报错——异常")
             return False, ev, "评审端点不可达时应抛 PlanReviewError"
         except Exception as exc:
@@ -344,18 +362,24 @@ def d4_no_unwalled():
         status, att, has_mr, _ = run_core_loop()
         assert status == "awaiting_merge" and has_mr
         ev.append(f"评审挂掉时核心闭环不受影响：task={status}")
-        # 4) 如实记录遗留硬编码（丑话说出）
-        ev.append(f"【遗留】GATEWAY_MODEL 硬编码 {plan_reviewer.GATEWAY_MODEL!r}、"
-                  "默认 URL/key 路径为模块常量——换端点需代码级覆盖，建议配置化（不阻断本轮判定）")
+        # 4) 模型/URL 已配置化（CP-PORT-01 后走 model_provider env/路由配置）
+        from ledger.model_provider import DEFAULT_UNWALLED_MODEL
+        ev.append(f"评审模型可配置：UNWALLED_MODEL env 或路由 config"
+                  f"（默认 {DEFAULT_UNWALLED_MODEL!r}）")
         return True, ev, None
     except Exception as exc:
         return False, ev, f"{type(exc).__name__}: {exc}"
     finally:
-        plan_reviewer.GATEWAY_URL = old_url
+        if old_url is not None:
+            os.environ["UNWALLED_GATEWAY_URL"] = old_url
+        else:
+            os.environ.pop("UNWALLED_GATEWAY_URL", None)
         if old_key is not None:
             os.environ["FREELLMAPI_API_KEY"] = old_key
         else:
             os.environ.pop("FREELLMAPI_API_KEY", None)
+        from ledger import model_provider as _mp
+        _mp._PROVIDERS.clear()
         if srv:
             srv.shutdown()
 
@@ -481,7 +505,7 @@ def d8_cli_version_upgrade():
 
 CHECKS = [
     ("D1", "拔 OpenClaw（网关+env 文件）", d1_no_openclaw),
-    ("D2", "拔飞书（通知/入口层）", d2_no_feishu),
+    ("D2", "拔飞书（FEISHU-RETIRE 退役验证）", d2_no_feishu),
     ("D3", "拔 memos（记忆系统）", d3_no_memos),
     ("D4", "拔 unwalled（OpenAI 兼容端点跑 G2）★最高优先", d4_no_unwalled),
     ("D5", "拔 zcode（窗口/免费窗配置）", d5_no_zcode),
@@ -550,8 +574,9 @@ def write_matrix_report(results):
         "平面的 `_create_session(request)` 请求式幂等 API 与 `probe_session`，"
         "probe 返回 UNKNOWN 导致任务滞留 pending。属测试资产滞后于 session 控制"
         "平面（SESSION_CONTROL_PLANE.md），非产品闭环回归；本套件已按现代桥面重写 FakeBridge。",
-        "- D4 遗留硬编码：`plan_reviewer.GATEWAY_URL/GATEWAY_MODEL` 为模块常量，"
-        "换端点需代码级覆盖；key 已支持 env 优先。建议后续配置化。",
+        "- D4 网关已配置化（CP-PORT-01）：URL/key/model 走 model_provider"
+        " env（UNWALLED_GATEWAY_URL/FREELLMAPI_API_KEY/UNWALLED_MODEL）"
+        "或路由 config，换端点无需改代码。",
     ]
     REPORT_PATH.write_text("\n".join(lines), encoding="utf-8")
     print(f"报告已生成：{REPORT_PATH}")

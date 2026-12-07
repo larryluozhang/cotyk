@@ -7,13 +7,32 @@
 3. 重验限流：5 分钟内两次触发只干跑一次
 """
 import json
+import re
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+
+def _git_supports_merge_tree_write_tree() -> bool:
+    """merge-tree --write-tree 需 git ≥2.38（环境前置，非产品逻辑）。"""
+    try:
+        out = subprocess.run(["git", "--version"], capture_output=True,
+                             text=True).stdout
+        m = re.search(r"(\d+)\.(\d+)", out)
+        return bool(m) and (int(m.group(1)), int(m.group(2))) >= (2, 38)
+    except OSError:
+        return False
+
+
+pytestmark = pytest.mark.skipif(
+    not _git_supports_merge_tree_write_tree(),
+    reason="git <2.38 不支持 merge-tree --write-tree（环境前置，非产品 bug）")
 from ledger import Ledger  # noqa
 from ledger.merge_gate import MergeGate  # noqa
 
@@ -31,14 +50,6 @@ def git(repo, *args):
     if p.returncode != 0:
         raise RuntimeError(f"git {args}: {p.stderr}")
     return p.stdout.strip()
-
-
-class FakeBot:
-    def send(self, text):
-        return "msg"
-
-    def recent_messages(self, n=30):
-        return []
 
 
 def build_repo_conflict(tmp):
@@ -113,7 +124,7 @@ def make_gate(repo, now):
                            capture_output=True, text=True)
         return p.returncode, p.stdout + p.stderr
 
-    g = MergeGate(L, FakeBot(), notify=lambda t: notes.append(t), ssh=ssh,
+    g = MergeGate(L, notify=lambda t: notes.append(t), ssh=ssh,
                   bridges={}, now=now)
     return L, g, notes, calls
 

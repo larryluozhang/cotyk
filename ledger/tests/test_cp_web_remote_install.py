@@ -55,6 +55,8 @@ class RemoteInstallBase(unittest.TestCase):
         ssh_conf.write_text(SSH_CONFIG_SAMPLE)
         ba.SSH_CONFIG_PATH = ssh_conf
         ba.reset_remote_install_jobs()
+        self._old_public = os.environ.get("LEDGER_PUBLIC_URL")
+        os.environ["LEDGER_PUBLIC_URL"] = "http://100.111.255.71:9300"
         from ledger.api import create_app
         from fastapi.testclient import TestClient
         self.client = TestClient(create_app())
@@ -68,6 +70,10 @@ class RemoteInstallBase(unittest.TestCase):
             os.environ.pop("LEDGER_DB", None)
         else:
             os.environ["LEDGER_DB"] = self._old_env
+        if self._old_public is None:
+            os.environ.pop("LEDGER_PUBLIC_URL", None)
+        else:
+            os.environ["LEDGER_PUBLIC_URL"] = self._old_public
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _auth(self):
@@ -131,6 +137,9 @@ class TestRemoteInstallApi(RemoteInstallBase):
         # runner 收到的是数组化 argv（host 独立参数，非 shell 拼接）
         self.assertEqual(runner_calls[0][0], "mac")
         self.assertIn("--install-token", runner_calls[0][1])
+        # script_url 已绝对化（LEDGER_PUBLIC_URL 拼接）
+        self.assertIn("http://100.111.255.71:9300/static/install-bridge.sh",
+                      runner_calls[0][1])
 
         final = self._wait_job(self.client, self._auth(), data["job_id"])
         self.assertEqual(final["status"], "done")
@@ -264,6 +273,122 @@ class TestInstallCommandBuilder(unittest.TestCase):
         text = "prefix TOK-super-secret suffix"
         self.assertEqual(ba._scrub_token(text, "TOK-super-secret"),
                          "prefix <redacted> suffix")
+
+
+class TestSubprocessEncoding(unittest.TestCase):
+    """GBK 输出不炸：probe/runner 的 subprocess 必须显式 utf-8+replace。"""
+
+    def _capture_run(self):
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(kwargs)
+            return _FakeCompleted(0, "ok", "")
+
+        return calls, fake_run
+
+    def test_default_probe_passes_encoding_errors(self):
+        calls, fake_run = self._capture_run()
+        orig = subprocess.run
+        ba.subprocess.run = fake_run
+        try:
+            ok, reason = ba._default_probe("mac")
+        finally:
+            ba.subprocess.run = orig
+        self.assertTrue(ok)
+        self.assertEqual(calls[0].get("encoding"), "utf-8")
+        self.assertEqual(calls[0].get("errors"), "replace")
+        self.assertTrue(calls[0].get("text"))
+
+    def test_default_runner_passes_encoding_errors(self):
+        calls, fake_run = self._capture_run()
+        orig = subprocess.run
+        ba.subprocess.run = fake_run
+        try:
+            rc, out, err = ba._default_runner("mac", "echo hi", 5)
+        finally:
+            ba.subprocess.run = orig
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls[0].get("encoding"), "utf-8")
+        self.assertEqual(calls[0].get("errors"), "replace")
+        self.assertTrue(calls[0].get("text"))
+
+
+class TestInstallScriptUrlAbsolute(RemoteInstallBase):
+    """script_url 绝对化：有 env → 绝对 URL；无 env → 显式 missing。"""
+
+    def _post_install(self, runner_calls):
+        orig_probe, orig_runner = ba._default_probe, ba._default_runner
+        ba._default_probe = lambda host: (True, "")
+        ba._default_runner = lambda h, c, t: (runner_calls.append(c)
+                                              or (0, "", ""))
+        try:
+            return self.client.post("/api/v1/admin/bridge-install-remote",
+                                    json={"bridge_id": "mac:new1",
+                                          "ssh_host": "mac", "os": "linux",
+                                          "cli": "claude"},
+                                    headers=self._auth())
+        finally:
+            ba._default_probe, ba._default_runner = orig_probe, orig_runner
+
+    def test_script_url_absolute_with_public_url_env(self):
+        old = os.environ.get("LEDGER_PUBLIC_URL")
+        os.environ["LEDGER_PUBLIC_URL"] = "http://100.111.255.71:9300/"
+        runner_calls = []
+        try:
+            r = self._post_install(runner_calls)
+        finally:
+            if old is None:
+                os.environ.pop("LEDGER_PUBLIC_URL", None)
+            else:
+                os.environ["LEDGER_PUBLIC_URL"] = old
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn("http://100.111.255.71:9300/static/install-bridge.sh",
+                      runner_calls[0])
+        # 尾斜杠归一：不得出现双斜杠
+        self.assertNotIn("9300//static", runner_calls[0])
+
+    def test_missing_public_url_env_explicit_error(self):
+        old = os.environ.get("LEDGER_PUBLIC_URL")
+        os.environ.pop("LEDGER_PUBLIC_URL", None)
+        runner_calls = []
+        try:
+            r = self._post_install(runner_calls)
+        finally:
+            if old is not None:
+                os.environ["LEDGER_PUBLIC_URL"] = old
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.json()["detail"]["code"], "missing_public_url")
+        self.assertEqual(runner_calls, [], "未配 env 绝不得静默代跑")
+
+
+class TestInstallScriptStaticRoutes(unittest.TestCase):
+    """/static/install-bridge.{sh,ps1} 必须 200（真机实测曾 404）。"""
+
+    def setUp(self):
+        from ledger.api import create_app
+        from fastapi.testclient import TestClient
+        self.client = TestClient(create_app())
+
+    def tearDown(self):
+        self.client.close()
+
+    def test_install_bridge_sh_200(self):
+        r = self.client.get("/static/install-bridge.sh")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("#!/usr/bin/env bash", r.text)
+        self.assertIn("同步自 cotyk-bridge@", r.text)
+
+    def test_install_bridge_ps1_200(self):
+        r = self.client.get("/static/install-bridge.ps1")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("install-bridge.ps1", r.text)
+        self.assertIn("同步自 cotyk-bridge@", r.text)
+
+    def test_unknown_static_file_404(self):
+        self.assertEqual(self.client.get("/static/evil.sh").status_code, 404)
+        self.assertEqual(self.client.get("/static/../api.py").status_code,
+                         404)
 
 
 if __name__ == "__main__":

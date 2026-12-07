@@ -217,10 +217,11 @@ def _install_stamping_triggers(conn: sqlite3.Connection) -> None:
         columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
         if not columns or "realm_id" not in columns:
             continue
+        # IF NOT EXISTS 幂等：多连接并发初始化同一账本库时，DROP+CREATE
+        # 非原子会撞 "trigger already exists"（10 线程并发建 Ledger 实证
+        # flaky）。触发器定义稳定，无需先 DROP——存在即跳过。
         conn.execute(
-            f"DROP TRIGGER IF EXISTS trg_{table}_realm_stamp")
-        conn.execute(
-            f"CREATE TRIGGER trg_{table}_realm_stamp"
+            f"CREATE TRIGGER IF NOT EXISTS trg_{table}_realm_stamp"
             f" AFTER INSERT ON {table}"
             f" WHEN NEW.realm_id IS NULL"
             f"   OR NEW.realm_id = '{LEGACY_REALM_ID}'"

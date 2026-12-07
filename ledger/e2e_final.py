@@ -7,11 +7,6 @@ from pathlib import Path
 sys.path.insert(0, ".")
 from ledger import Ledger  # noqa
 from ledger.dispatch import Dispatcher, BridgeClient  # noqa
-from ledger.merge_gate import FeishuBot  # noqa
-
-CFG = json.loads(Path.home().joinpath(".openclaw/openclaw.json").read_text())
-ACC = CFG["channels"]["feishu"]["accounts"]["main"]
-GROUP = "oc_2687f017a18055686774726c3288f911"
 
 L = Ledger("data/task-ledger.db")
 token = open("data/bridge-mac.token").read().strip()
@@ -29,7 +24,7 @@ def ssh(host, cmd):
 
 d.retry.ssh = ssh
 d.gates.ssh = ssh
-d.attach_feishu(FeishuBot(ACC["appId"], ACC["appSecret"], GROUP), ssh=ssh)
+d.attach_merge_gate(ssh=ssh)
 
 # 1) dogfood：真实 cancel 协议取消旧 e2e 任务
 old = L.get_task("62a9cf691d844be88d97c8f6913b742b")

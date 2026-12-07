@@ -137,10 +137,14 @@ class RealmDatabaseRouter:
                 from ledger import change_risk as _cr_m
                 from ledger import manifest_disc as _md_m
                 from ledger import realm as _realm_m
+                from ledger import model_pool as _mp_m
+                from ledger import llm_credentials as _lc_m
                 _led = _L(str(target))
                 try:
                     _auth_m.migrate_up(_led.conn)
                     _realm_m.migrate_up(_led.conn)
+                    _mp_m.migrate_up(_led.conn)
+                    _lc_m.migrate_up(_led.conn)
                     _md_m.ensure_manifest_schema(_led.conn)
                     _cr_m.ensure_pipeline_schema(_led.conn)
                     # app 审批明文 token 列（api._ensure_approval_token_column

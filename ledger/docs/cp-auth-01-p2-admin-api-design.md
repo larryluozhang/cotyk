@@ -45,7 +45,7 @@
 - 危险动作（transition 到终态、heartbeat）需二次确认头
   `X-Admin-Confirm: <aggregate_id>`；
 - 频控：同一 target 60s 内至多一次写（SQLite 表做去重）；
-- 返回体永远带 `audit_event_id`，飞书通知 owner（复用 push outbox）。
+- 返回体永远带 `audit_event_id`，通知 owner（复用 push outbox / app）。
 
 ## 2. SQL 直连关闭迁移步骤（顺序不可反）
 

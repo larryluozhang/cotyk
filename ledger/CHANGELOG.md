@@ -2,8 +2,769 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.11.0] - 2026-12-07
+
+### Added
+- 车道并发闸（owner 2026-12-07 指令落地：mac:codex 并发对话上限 7）：
+  账本代码此前无任何按 host:backend 的并发配置（2026-11-26 排障会议
+  结论），mac:codex 并发实际被 provider 侧账号额度（zcode "user
+  concurrency limit exceeded" 429）卡住且无人数闸——超发即吃 429 烧
+  attempt。新闸：上限存 dispatcher_meta.route_concurrency_limits
+  （JSON，如 {"mac:codex": 7}，支持 "*" 通配默认），_dispatch 按
+  host:backend 计数其它任务在跑 attempt（launching/running/
+  suspected）达上限即缓派下 tick 重试；本任务自身在跑 attempt 不计
+  （续派/返工不得被自己的车位闸死）；未配置路由不限、meta 值损坏按
+  不限处理——纯增量读+前置 return，不碰 attempts/allocator 状态机。
+
+## [v0.10.14] - 2026-12-07
+
+### Fixed
+- REL-CHECK-CRASH 根治（3feb4e6a 事故，scheduler 15:47/16:18 两轮
+  crash-loop）：合同 gates 含 REL-release-assets/REL-endpoint-wiring
+  时 _run_gate runner 能跑完，但 record_validation 落库撞
+  validations.gate 的 CHECK（'G0','G1','G2','G-test'）→ IntegrityError
+  → gates.tick 崩 → systemd 拉起再崩。两手修复：① schema.sql CHECK
+  收录 REL 两门（其 runner 早已在代码 dispatch 里实装）；②
+  gates.migrate_up 判据从「DDL 含 G-test 即返回」改为「live CHECK
+  集合 == schema CHECK 集合，不等即重建」——G-test 时代判据遇到含
+  G-test 缺 REL 的存量表误判已迁移，炸弹残留半月；重建 INSERT 改
+  显式 15 公共列（老表已被 realm 迁移追加 realm 列，SELECT * 列数
+  不匹配必炸），realm 戳由 realm.migrate_up 按真源重盖，数据零改动。
+  ③ 真正无 runner 的未知 gate：_process 前置白名单（白名单=schema
+  CHECK 集合，自动跟随 schema），转 blocked 可解除（不执行、不崩、
+  hold 文案直指错名），不再走 ValueError→落库→CHECK 崩的老路。
+  ④ 顺带修复 REL 门禁 failure_class 永死的归责顺序 bug：通用
+  ENVIRONMENT 兜底先于 REL 专属判定执行且抢占 not failure_class，
+  导致 REL 失败全被误标 environment_infra_error——现已先于兜底判定，
+  REL 失败正确标 release_requirement_missing（CONTRACT 域，retry
+  预算豁免口径恢复设计本意）。G15（g15_* 表）管道零接触；看板 gate
+  过滤只增不减。
+
+## [v0.10.13] - 2026-12-07
+
+### Added
+- 模型池 catalog 加「适用范围」routable_scope 字段（2026-12-07
+  auto:kimi 事故产品层闭环第一环）：gateway=仅网关/SDK 路径可路由
+  （auto:kimi/auto:claude/auto:codex 等池别名——原生 CLI config.toml
+  只认真名，转发原生服务被拒 50202）；native=仅 CLI 原生可用真名；
+  both=皆可（默认，向后兼容）。model_catalog 迁移幂等：存量 auto:
+  前缀行置 gateway、其余保持 both，重复迁移不重置人工设置；桥能力
+  上报回流 catalog 的 auto: 行自动 gateway。GET /model-pool 的
+  models/model_keys 每项带 routable_scope；admin catalog POST/PATCH
+  支持读写该字段（非法值 400）。
+
+## [v0.10.12] - 2026-12-07
+
+### Fixed
+- FIX-PROXY-QUERY：bridge-proxy 转发丢失 query string（FastAPI
+  {path:path} 不含 query，未显式拼接）——/prompts?status=queued 变裸
+  /prompts，桥返回空 active，手机端（代理档案）对话页轮询永远看不到
+  外部启动的 turn：目录显示「运行中」但对话页无「工作中」标识、无
+  实时注入入口（owner 实证 session_75a4a89e）；/messages 分页参数
+  同样受害。现转发保留完整 query。
+
+## [v0.10.11] - 2026-12-06
+
+### Fixed
+- FD 泄漏根治（P0 事故：inbox 服务 2 小时耗尽 1024 fd 崩溃，
+  客户端报「账本服务不可达」）：v0.10.9 给 inbox 挂可选认证时编辑
+  失误引入重复 `conn = _connect_rw(_db_path())` 行——第一行连接被
+  立即覆盖、从未进入 try/finally，每个 inbox 请求泄漏 1 个 SQLite
+  连接。TestClient 进程内复现（5 请求 Δ=5）定位，修复后 Δ=0；
+  tests 43 绿。
+
+## [v0.10.10] - 2026-12-06
+
+### Fixed
+- REALM-INBOX-01 根因修复：配对 redeem 此前从不登记
+  realm_token_bindings，设备 grant 只落在 default 库——所有配对设备
+  （含 family 配对码）认证后都选中 default 库，inbox/ideas/plans 串
+  default realm 内容的真正来源。现非 default realm 兑换同事务登记
+  token→realm 绑定 + 复制 grant 进目标 realm 库（realm 戳=realm
+  名）；realm 未在路由注册表登记时维持 legacy 行为（单库旧部署/
+  测试兼容）。
+
+## [v0.10.9] - 2026-12-06
+
+### Fixed
+- REALM-INBOX-01：inbox/ideas/plans 三个读端点挂可选认证
+  （`_try_authenticate`）——带 Bearer 时按 token→realm 绑定选库，配对
+  设备（family realm）不再看到 default realm 的待处理/创意/计划；
+  不带 token 维持 default 库，兼容存量免 token 客户端。
+- 模型策略服务端真边界接线：`validate_model_request` 此前零调用方，
+  bridge-proxy 的 prompts 转发路径现按调用方 realm 库策略校验
+  （open=仅显式 deny；allowlist=白名单，model 空以桥注册
+  default_model 解析 CLI 默认），违规 403 MODEL_NOT_ALLOWED。
+
+## [v0.10.8] - 2026-12-06
+
+### Fixed
+- bridge-proxy 转发显式设 `Host: localhost`：本代理是控制面内部转发（已做
+  桥 token 认证 + realm 可见性 + 路径白名单），非外部客户端——各桥
+  host_origin 校验对 POST 的 Host 白名单（_DEFAULT_HOSTS 必含 localhost）
+  恒过，避免桥 extra_hosts 未配自身 tailscale/LAN IP 时 POST 被 403
+  （x1:kimi extra_hosts 缺 100.107.27.96，bridge-proxy POST 403 实证，
+  修复后 Host=localhost 200）。
+
+## [v0.10.7] - 2026-12-06
+
+### Fixed
+- 配对 ledger_url 派生拒绝 loopback Host：客户端经本地转发/隧道
+  （adb forward、ssh -L、tailscale 转发）连入时 Host 为 127.0.0.1/
+  localhost，此前 `_request_base` 直接派生给客户端，bridge-proxy 会
+  打向客户端本机即死（mi-9 配对 family realm 实证：bridge-proxy
+  Failed to connect /127.0.0.1:9300）。现 loopback Host 一律回落
+  LEDGER_PUBLIC_URL；manifest 端点补 `or _ledger_base_url()` 兜底
+  （与 redeem 一致）。新增 _request_base loopback 拒绝测试。
+
+## [v0.10.6] - 2026-12-05
+
+### Fixed
+- 运行期改派带 `repo` 时不再被"同路由幂等 no-op"吞掉：路由不变、仅纠正
+  仓库的改派此前直接返回，合同不重写。
+
+## [v0.10.5] - 2026-12-05
+
+### Fixed
+- 节点改派（`POST /plans/{prefix}/nodes/{node}/reassign[-runtime]`）新增可选
+  `repo`：显式给定时刻意覆盖目标主机注册表默认路径。此前改派一律把 repo
+  改写成注册表首个仓库，跨主机改派多仓库任务会被派到错误仓库（2026-12-05
+  三单 task-ledger / kimi-mobile-app/bridge 改派 mac 后被改成 kimi-mobile-app
+  实证）。校验：须为绝对路径、无空白、不以 `/` 结尾。
+
+### Added（补记 v0.10.3–v0.10.4 未入档变更，详见 git log）
+- v0.10.4：infra 故障 attempt 不计入 max_attempts 上限；凭证控制面 B 期
+  账本侧 v0.10.8（LLM 凭证 Fernet 加密存储 + 按桥授权 + 桥拉取下发 + probe）。
+
+## [v0.10.2] - 2026-11-30
+
+### Added
+- 管理台模型池四视图（ChatGPT 评审：目录/能力/授权三视图 + 策略模式；
+  单页无构建链风格不变，`ledger/admin_static/index.html` 新增「模型池」页）：
+  - **Policy 视图**：当前 realm 的 mode（open/allowlist）切换（切
+    ALLOWLIST 二次确认"零授权=全拒"）+ policy_version 展示；ALLOWLIST
+    且零授权时页面常驻全拒告警条。
+  - **Catalog 视图**：model_key/backend/model_id/display_name/source
+    （declared/discovered/manual/legacy-migrated）列表 + 自定义添加表单
+    （注明"填后端 CLI 认识的模型名，如 kimi-for-coding / gpt-5-codex /
+    claude-sonnet-4-5"，backend 下拉 kimi/claude/codex）；入池不自动授权。
+  - **Capabilities 视图**：各桥上报能力（bridge×backend×model、source、
+    status active/stale、last_seen）只读列表，读前惰性 reconcile；30s
+    自动刷新。
+  - **Grants 视图**：realm×model 决策矩阵三态 toggle（允许/拒绝/未设置），
+    显式 Deny 优先级文案；ALLOWLIST 下"一键允许全部 declared/discovered"
+    （Deny 行不覆盖）。
+  - 空态文案产品化（"桥接入后自动上报可用模型，或手动添加"）。
+- 管理端点补齐（全部 `global_admin_only`，realm_id 可选——指定时按
+  注册表选库，默认服务当前库）：
+  - `GET /api/v1/admin/model-policy`：policy mode+version 读；
+  - `GET /api/v1/admin/model-grants/matrix`：catalog 全量 × 三态决策
+    （allow/deny/null）+ policy，Grants 矩阵数据源；
+  - `GET /api/v1/admin/model-capabilities`：全部桥上报能力行（读前
+    reconcile，附 runner_id 推导 backend 段）；
+  - `DELETE /api/v1/admin/model-grant-decision/{realm}/{key}`：三态
+    toggle 的"未设置"档（幂等清除决策行；路径独立于 revoke 端点是因
+    `{model_key:path}` 通配会吞掉 `/decision` 后缀）；
+  - `GET /api/v1/admin/model-catalog` 增加 realm_id 参数。
+  - `model_pool.clear_grant`（决策行删除+MODEL_REVOKED 审计）与
+    `list_all_capabilities`（全量能力视图）两个核心函数。
+- 单测新增 10 用例（`AdminPoolViewsTest`）：policy 默认读/版本自增/
+  未注册 realm 404/跨 realm 库读写隔离、catalog realm 参数、capabilities
+  全量多桥+stale reconcile、grants 矩阵三态/清除幂等+审计事件/跨 realm
+  隔离、realm 绑定 token 访问四视图一律 403（M5 fence 抽查）。
+### Removed
+- FEISHU-RETIRE 代码残根清剿（owner 指令：飞书退役退干净，不留根；
+  运行侧退役已于 2026-11-30 完成，本段清代码残根）：
+  - 删除 `ledger/feishu_dispatch.py`（飞书群派工监听服务）及其专属测试
+    `tests/test_feishu_dispatch_lock.py`；删除 `docs/feishu-dispatch.service`。
+  - `ledger/merge_gate.py`：删除 `FeishuBot` 类、`_poll_approvals` /
+    `_poll_g15_approvals` 飞书轮询；`MergeGate` 构造去掉 `bot` 参数；
+    审批卡/二次批准卡不再发飞书，改为 stdout 通知 + app 待审核区操作指引；
+    `_notify_pending` 凭证判据从 `feishu_message_id IS NULL` 改为
+    `approval_token_hash IS NULL`。
+  - `ledger/runner.py`：移除 FeishuBot 构造/feishu 配置解析/
+    `attach_feishu` 调用，notify 仅落 stdout；`dispatch.py` 的
+    `attach_feishu` 改名 `attach_merge_gate`（去 bot 参数）。
+  - `ledger/plan_flow.py`：`_default_notify` 去 FeishuBot 发群改 stdout；
+    审批卡文案「回复：批计划…」改「请在 app 待审核区批准/拒绝/要求修改」。
+  - `ledger/batch_merge.py`：批组就绪通知「回复：批组…」改 app 引导。
+  - `scripts/registry_reconcile.py`：告警去 FeishuBot 改 stdout。
+  - `scripts/install-server.sh`：删除飞书凭证问答与 cotyk-feishu 单元安装；
+    `data/runner.json.example` 删除 feishu 段；`ledger/realm_scheduler.py`
+    runner.json 骨架不再写 feishu 段。
+  - `ledger/schema.sql` / `ledger/change_risk.py`：merge_requests 建表
+    剔除 `feishu_chat_id`/`feishu_message_id` 历史列（迁移时丢弃旧列）。
+  - `scripts/dispatch_nl.py`：内联原 feishu_dispatch 的 GLM 扩合同工具
+    （build_contract/call_gateway 等），不再 import 已删模块。
+  - 文案改 app 引导：dispatch_cli / plan_flow / batch_merge / api 等
+    面向用户的「回复 批/批计划/批组/批2」飞书指令全改 app 待审核区操作。
+
+### Changed
+- 审批唯一入口为 app（FEISHU-RETIRE 后）：MR 批准 `POST /api/v1/approve`
+  补写 `decision_record`（原飞书轮询路径在 merge_gate 写入，现 API 侧
+  同口径补写，供 `GET /decisions/{mr_prefix}` 查询）。
+
+## [v0.10.1] - 2026-11-30
+
+### Added
+- 能力可信度生命周期（ChatGPT 评审 P1-2 + 最终数据模型；能力只喂
+  Catalog/执行目标筛选，永不授权）：
+  - `runner_model_capabilities` 生命周期四列：`source`
+    （declared/probed/verified，verified 源保留给未来实测探针，本版
+    只留字段不实现探针）+ `status`（active/stale）+ `reported_at`
+    （首次上报时刻）+ `last_seen_at`（每次上报刷新）。存量表幂等
+    ALTER 补列，旧行以 `updated_at` 回填时间戳。
+  - **TTL stale 迁移**：`reconcile_capability_statuses` 惰性迁移——
+    超 TTL（默认 24h，`LEDGER_CAPABILITY_TTL_SECONDS` 可调；合同建议
+    3×上报间隔或 24h 取简单者，24h 是不依赖部署上报频率的保守上限）
+    未见上报 → status='stale'（选择器/执行目标筛选不显示为可用，
+    注释"桥下线不显示可用"）；恢复上报经 `record_runner_capabilities`
+    自动回 active。读路径（GET /model-pool、GET .../model-capabilities）
+    内联惰性 reconcile（纯 DB 快操作，无网络/慢 IO）。
+  - **桥健康检查失败 → stale**：`bridge_admin.bridge_snapshot` 探测
+    离线时 `mark_runner_offline` 把该桥全部 active 能力行置 stale
+    （best-effort，DB 不可达不阻断健康检查主流程）。
+  - **不变量**：上报任意模型后 grants 表零变化（能力发现 ≠ 权限授予）；
+    Deny 行存在时 catalog 可进但执行校验仍拒（
+    `test_invariant_report_never_touches_grants` /
+    `test_invariant_deny_row_blocks_despite_catalog_and_capability`）。
+  - **并发幂等**：PRIMARY KEY (runner_id, model_id) + UPSERT——多桥
+    同时报同模型不炸不重（`test_concurrent_upsert_idempotent`）。
+  - **catalog 回流来源标记**：declared 上报 INSERT OR IGNORE 进
+    model_catalog（model_key=backend:model_id，source='declared'），
+    只进目录永不写 grants。
+  - **model-routes/sync 标注**：端点 docstring 固化"仅网关部署适用"
+    ——非网关部署（直连 CLI）无路由表可拉会 502；发现项同样只进
+    catalog 标 discovered，永不写 grants。
+  - 能力查询端点：GET /api/v1/runners/{runner_id}/model-capabilities
+    返回含生命周期状态的能力列表（读前 reconcile）。
+  - `available_models(include_stale=False)`：有能力行但全部
+    stale/不可用 → 选择器滤掉；无能力行（未知）保留（宽松期
+    未知 ≠ 不可用）。执行校验 `bridge_capability_allows` 对 stale
+    不加严（stale 语义是展示层过滤，真边界由 Policy/Deny 承担）。
+  - 单测新增 15 用例（`CapabilityLifecycleTest` 14 + 桥离线集成 1）：
+    TTL stale 迁移/恢复、env TTL 覆盖、桥下线选择器过滤、未知能力
+    保留、健康检查失败 stale、上报→grants 零变化不变量、Deny 行
+    执行仍拒、并发 UPSERT 幂等、catalog 回流来源标记、verified 字段
+    保留、能力端点生命周期返回。
+### Fixed
+- LOCK-CRASH-WAVE3（任务书 v0.9.3 口径；2026-11-30 第三波 crash-loop
+  根治，17:23/17:29/17:35 NRestarts 3→6；v0.9.1+v0.9.2 后仍复发）：
+  - **根因**：调度器主连接在 SSH 慢操作（门禁 G0/G1/G-test 在 mac 上跑
+    gradle/pytest 数分钟，TICK-HB elapsed_s=216.75 实证）前 SELECT 建立
+    WAL 读快照；SSH 期间进程内另一连接（g15 线程经 per_thread_connection
+    写 g15_jobs 等）写推进 WAL 把快照顶过期；SSH 后第一笔写
+    （touch_lease/record_validation）立即 BUSY_SNAPSHOT（busy_timeout
+    不适用），v0.9.1 的单语句兜底重试不传 conn 无法 ROLLBACK 重置快照，
+    同连接重试永不成功 → 40s+ 写不进 → tick error → exit42。
+    feishu_dispatch 停摆对照实验（17:37 停止后崩溃继续）排除外部持锁者，
+    病灶在调度器进程内部。
+  - **修复**：
+    - `Ledger.touch_lease` 改走 `_tx` 统一入口（重试前先 ROLLBACK 重置
+      读快照）——崩溃签名点 core.py:695 单语句 UPDATE 根治；
+    - `Monitor._record_snapshot`（每 tick 每 busy attempt 高频写
+      artifacts）同改走 `_tx`；
+    - `Ledger.reset_stale_tx()`：慢操作前复位残留事务/读快照——
+      `GateRunner._run_gate`（ssh 跑测试前）与 `MergeGate._execute_approved`
+      （候选管道 ssh 前）调用，先算后写彻底化；
+    - runner exit42 前最后自救：`reset_stale_tx` 复位后仍中毒才退出。
+  - **观测补强**：
+    - `db.py` 进程级连接登记簿（创建即登记/关闭即注销）+
+      `dump_conn_states()`——锁错误时 dump 进程内全部连接的
+      in_transaction（lsof 看不见进程内事务态，三波'外部 FREE 但写不进'
+      悖论的答案在这里）；
+    - `exec_with_lock_retry` 每次重试打 `[lock-retry]` 行（waited_ms/
+      attempt/in_transaction/连接标识）；
+    - runner tick 各阶段耗时日志（`[tick-stage]`，>30s 打 SLOW 行）+
+      dispatcher.tick 内部分段计时（recover/dispatch/monitor/gates/
+      retry/merge_gate 等），216s 长 tick 时间花在哪直接可读；
+    - runner tick 末尾 `close_thread_connections()` 回收主线程
+      per-thread 连接，零跨 tick 残留；
+    - `Ledger.lock_diag()` 四件套（本连接事务态/进程内连接态/lsof/
+      外部写锁试探），runner 与 feishu_dispatch 共用。
+  - **回归测试** `tests/test_lock_crash_wave3.py`（7 用例）：持快照+
+    慢操作+并发高频写下 touch_lease 最终成功不 exit42、reset_stale_tx
+    复位/零成本 no-op、连接登记簿 dump、锁重试观测行、端到端
+    '连接 A 持快照+慢操作，连接 B 高频写'场景。有效性实证：旧代码路径
+    跑核心用例必现 `database is locked`。
+  - 兼容性：无 schema 变更；v0.9.1/v0.9.2 全部成果保留（feishu_dispatch
+    锁卫生/复位不变）；不改 feishu 发送语义。
+
+## [v0.9.2] - 2026-11-30
+
+### Fixed
+- LOCK-SNAP-HEAL v0.9.2（2026-11-30 午后 14:13/14:18/14:26 exit42
+  crash-loop 复发根治，v0.9.1 后第二波）：
+  - **feishu_dispatch 持锁审计与修复**（lsof 实证崩溃瞬间 default 库仅
+    调度器 + feishu_dispatch 两连接；重启本进程后崩溃停止）：
+    - `FeishuDispatch._reset_stale_tx()`：长驻 Ledger 连接在 init/tick/
+      派工（expand 慢 HTTP 前）检查 `in_transaction`，上一轮异常残留的
+      打开事务先 ROLLBACK 复位——残留写事务持 RESERVED 锁会把调度器
+      touch_lease 等写堵到 busy 超时（40s+ 写不进、外部试探 FREE 的
+      悖论形态之一：持锁者是本进程自己残留的事务）。
+    - `_dispatch_sentence` 注释固化"先算后写"：expand（GLM 网关 curl
+      -m 170 --retry 2，生产最长 ~170s×模型数）必须在任何 DB 写之前
+      完成，LLM 窗口内本进程不得持有任何事务/读快照。
+    - 锁错误路径接 `_lock_diag()`（与 runner.py LOCK-DIAG 同款三件套：
+      本连接事务态/lsof 同库进程/外部写锁试探），并复位连接后返回
+      错误回复，进程不自杀、下一轮自愈。
+  - **悖论求证结论**（交付报告详录）："外部试探 FREE 但写者 40s+ 不得"
+    非单一形态，实测复现三种——①持锁者高频抢放（计划提交+派发波
+    密集写，间隙 < busy_timeout 重试窗口，试探恰好落入间隙）；
+    ②WAL BUSY_SNAPSHOT（持旧读快照写入立即 BUSY，busy_timeout 不适用，
+    同连接不回滚重试永不成功——v0.9.1 已根治调度器侧，本版补
+    feishu_dispatch 侧）；③macOS 上 LOCKED 库单语句 C 层死等远超
+    busy_timeout（实测 30s 配置阻塞 180s+），放大①②的表观时长。
+  - 回归测试 `tests/test_feishu_dispatch_lock.py`（5 用例）：GLM 慢 HTTP
+    期间不持锁且调度器写不受阻、BUSY_SNAPSHOT 中毒经复位自愈（无需
+    重启进程）、残留事务 tick/派工前自动 ROLLBACK、锁错误触发
+    lock-diag 且锁释放后恢复。
+  - 兼容性：无 schema 变更；feishu 发送语义不变（notify/bot.send 本就在
+    事务外，仅固化顺序与观测）；v0.9.1 全部成果保留。
+## [v0.10.0] - 2026-11-30
+
+### Changed
+- 模型池产品化三层分离（owner+ChatGPT 评审 2026-11-30 设计定稿；Rev1
+  自动授权方案废弃——能力发现 ≠ 权限授予）：
+  - **三层分离**：Catalog（`model_catalog`，系统认识哪些模型，
+    model_key=backend+":"+model_id 为内部稳定身份不暴露客户端）/
+    Capability（`runner_model_capabilities`，哪台桥哪个后端能跑哪些）
+    / Policy（`realm_model_policies`+`realm_model_grants`，realm 允许
+    哪些）。`model_key` 组合只发生在服务端，backend 只信任务合同。
+  - **策略语义取代 Rev1 三态**：`realm_model_policies.mode` =
+    open（新装默认：不做白名单限制，Backend/桥能力/合同/显式 Deny
+    照常）/ allowlist（仅 enabled=1 且 decision='allow' 可执行；零
+    enabled=拒绝一切显式模型请求）。grants 改决策型
+    （decision=allow/deny）：Explicit Deny > Explicit Allow > Realm
+    Default；自动发现/上报永不覆盖 Explicit Deny，管理员再授权可
+    覆盖 Deny；granted_by 仅审计不承担状态机。
+  - **model=null（CLI Default）**：任何模式允许但 resolved_model 须
+    记录；ALLOWLIST 下 CLI 默认可解析且不在白名单 → 拒绝，解析不出
+    视为 UNKNOWN 不默认放行（评审 P1-3）。
+  - **服务端真边界**（评审 P1-1）：`model_pool.validate_model_request`
+    统一校验（Realm Policy → 合同 backend → 目标桥能力（未知=放行
+    宽松期保留）→ 显式 Deny）。调用点：dispatch 派单、plan 物化
+    （plan_compiler）、session_allocator 建会话、submit_turn 转发前
+    二次校验、recovery_controller 直发 prompt。能力上报只写能力表+
+    catalog（source='declared'），**永不写 grants**。
+  - **GET /model-pool 双格式信封保留**：旧 `models` 字段不动，新增
+    `policy_mode`/`policy_version`/`grants`（含 decision）/`model_keys`。
+  - **存量迁移**（显式映射不盲目字符串转换）：CATALOG_SEED/
+    FAMILY_SEED_MODELS 清空（新库零种子）；4 条 unwalled 路由显式
+    映射（auto:codex→codex:auto:codex、auto:claude→claude:auto:claude、
+    glm-5.3-flash→codex:glm-5.3-flash、kimi-for-coding→
+    kimi:kimi-for-coding，source='legacy-migrated'），grants 平移到新
+    model_key（family 两条同步）；无法确定语义的旧行标 source='legacy'
+    不自动转授权；迁移幂等可重跑；历史任务/attempts 不重写。
+  - **requested/resolved 记录**：attempts 新增 requested_model（用户
+    请求原样）+ resolved_model（实际执行目标）两列（幂等 ALTER），
+    防 CLI 默认漂移致追溯失真。
+  - 管理端点：POST /admin/model-policy 切 open/allowlist（version
+    自增）；grants 支持 decision=allow/deny；catalog CRUD 按
+    model_key。审计事件 MODEL_POLICY_MODE/MODEL_GRANTED/MODEL_REVOKED/
+    MODEL_ENABLED/MODEL_DISABLED/MODEL_CATALOG_UPSERT 全进 events。
+  - 单测 `tests/test_model_pool.py` 重写（23 用例：三层 schema/策略
+    三态/Deny 不复活/统一校验全参数/迁移幂等+legacy 标记/requested/
+    resolved 记录/双格式信封/管理端点/family 隔离）。
+
+## [v0.9.1] - 2026-11-30
+
+### Fixed
+- LOCK-SNAP-HEAL（146 调度器 exit42 crash-loop 根治，2026-11-30 晨实证）：
+  - **BUSY_SNAPSHOT 可恢复**：`db.exec_with_lock_retry` 新增 `conn` 参数，
+    SQLITE_BUSY 重试前先 `ROLLBACK` 重置连接读快照再退避重试（WAL 下持旧
+    读快照写入立即 BUSY、busy_timeout 不适用、同连接不回滚重试永不成功——
+    runner.py LOCK-HEAL v2 实证的'连接级中毒'源头）；`Ledger._tx` 与
+    `GuardedConnection` 单语句写重试全部传入 conn。lock-diag 观测与
+    exit42 兜底保留（真中毒仍可自杀，正常竞争不再走到）。
+  - **`immediate_transaction` 预算 ~2s → ~10s**：与 exec_with_lock_retry/
+    busy_timeout 30s 同量级（旧 2s 是全仓最薄引信，任何进程持写锁 >2s
+    即打崩调度器状态转换），重试前同样先 ROLLBACK 重置读快照。
+  - **慢 IO 移出写事务（先算后写）**：
+    - `plan_flow.submit_plan`：H2/H3 ssh 探测（每探最多 15s×host/stage 数）
+      移到 `BEGIN IMMEDIATE` 之前——新增 `plan_gate.precompute_host_probes`
+      预算探测结果，`evaluate_plan`/`gate_h2_repo`/`gate_h3_backend_host`
+      接受预算入参，事务体内只余 H7 查重 + INSERT（纯 DB）。
+    - `idea_context.start_discussion`：API 进程隐式事务从首个写语句持锁
+      跨 steering 轮询（最长 120s 桥 HTTP+sleep）与 context-pack 建会话
+      HTTP——改为分段提交：进桥交互前必 commit 放锁（病灶 1，与 crash-loop
+      时间窗吻合）。
+  - 审计确认无需改动：gates.GateRunner/merge_gate candidate 管道/dispatch
+    收卷与复活/session_allocator 桥调用的 ssh/HTTP 均已在事务外（既有多轮
+    hotfix 成果），tick 慢阶段不持有任何 DB 事务/读快照。
+  - 并发回归测试 `tests/test_lock_snapshot_recovery.py`（7 用例）：
+    BUSY_SNAPSHOT 复现+回滚恢复+旧行为对照、immediate_transaction 熬过
+    慢写者、并发写压下 create_task 最终成功（不抛 BUSY）、steering 轮询
+    期间外部写立即可成功、submit_plan 探测期间写锁试探 FREE。
+  - 兼容性：无 schema 变更、无 realm 结构改动，部署即重启生效；
+    FIX-LOCKSTORM 统一连接入口 / T14 租约守卫同事务语义 / exit42 兜底
+    全部保留。
+
+## [v0.9.0] - 2026-11-30
+
+### Added
+- 模型池安全口（设计定稿 owner+ChatGPT 评审 2026-11-30；模型选择权收归
+  task-ledger，桥 /models 不再作选择器数据源）：
+  - 三张表（每 realm 库一套，幂等迁移+种子）：`model_catalog`（网关路由
+    目录，active/deprecated/disabled）、`realm_model_grants`（根授予上限）、
+    `runner_model_capabilities`（P1 只写，能力未知=放行）。
+  - `ledger/model_pool.py`：可用集=catalog active ∩ grants enabled；
+    `enforce_model_allowed` 唯一校验入口（model 空→realm 默认；
+    MODEL_NOT_ALLOWED 明确错误码；last_model 仅偏好不授权，撤权后拒绝
+    不静默降级；retry/改派/发送前二次校验不豁免）。
+  - `ledger/model_pool_api.py`：GET /api/v1/model-pool（revision 供 app
+    缓存比对）；runner 能力上报；realm admin toggle（只能 toggle 已授予行，
+    不能新增行）；管理面（global_admin_only）catalog CRUD、grants 授予/
+    撤销、GET /admin/model-routes/discovered + POST /admin/model-routes/sync
+    （新路由标记 discovered 不自动入池）；MODEL_GRANTED/MODEL_REVOKED/
+    MODEL_ENABLED/MODEL_DISABLED/MODEL_GLOBALLY_DISABLED 全进 events 审计。
+  - 白名单接入：dispatch（contract model）、session_allocator（建会话 +
+    send_prompt 转发前）；realm_db 迁移栈同步三表。
+  - 种子：catalog 灌现有网关路由（auto:codex/auto:claude/glm-5.3-flash/
+    kimi-for-coding）；default 全部启用、family 仅低成本款；runner 按
+    runner.json default_model 写 declared。
+  - 单测 `tests/test_model_pool.py`（13 用例：三表/校验/端点/发现同步/审计）。
+
+## [v0.8.3] - 2026-11-30
+
+### Added
+- ADR-REALM 调度器自动化（第三个 realm 前落地，机制根治 family 手工补实例）：
+  - `ledger/runner.py` 支持 `--config <path>` 与 `LEDGER_RUNNER_CONFIG`/`LEDGER_RUNNER_CFG`
+    env 入口（默认 data/runner.json 不变）；feishu 段缺省降级为 stdout-only。
+  - `deploy/task-ledger-scheduler@.service` systemd 模板单元（%i=realm）+ deploy/README 安装文档。
+  - `ledger/realm_scheduler.py`：provision 后自动生成 realm runner.json 骨架
+    （桥子集=归属∪共享 grant）、systemd 检测拉起（不可用降级写手工指引）、
+    30s 租约 holder 健康验证 + realm.scheduler_provisioned 事件、幂等纳管
+    （识别 task-ledger-scheduler-<realm> 旧形态，绝不双开）。
+  - `scripts/migrate-realm-scheduler.sh`：family 旧实例→模板形态迁移（owner 择机执行）。
+  - 单测 `ledger/tests/test_realm_scheduler.py`（11 用例）。
+
+## [v0.8.2] - 2026-11-29
+
+### Fixed
+- verify_dispatcher_token 多行 grant 取首行缺陷：同一 token 持多行
+  capability_grants（dispatcher:app-main 的 task.* 与 admin.ops 两行）时
+  只返回首行能力——M5 撤销隐含全权后根 dispatcher 丢失 admin.ops 全线 403
+  （桌面端账本写操作全灭实证）。改为全部存活行 capabilities 并集。
+
+## [v0.8.1] - 2026-11-29
+
+### Fixes
+- G0 冒烟命令加固（2026-11-29 四起事故回归）：
+  - 生成模板硬约束：'cd 绝对路径 &&' 开头、明确可执行入口
+    （裸 pytest→python3 -m pytest、裸 gradlew→./gradlew）、
+    结尾追加 '&& echo G0_OK' 哨兵、中文字符禁止进入命令体；
+  - 落库前 lint（lint_g0_command）：哨兵缺失/CJK 区间字符/裸
+    pytest|gradlew 开头任一不过即回退保守默认命令
+    （pytest --co -k dummy 收集冒烟），合同标注 g0_lint_fallback=true；
+  - 非代码仓任务（repo 不在代码仓清单，发版/运维类）自动打标
+    delivery_kind=external，dispatch._commit_delivery 跳过分支提交
+    检测，改走人工验收卡（修 rel-1.1.21 空交付连击）；
+  - 回归 ledger/tests/test_g0_lint_incident_20261129.py（13 例，
+    覆盖中文命令/裸 pytest/缺哨兵/非代码仓四类事故样本）。
+
+## [v0.8.0] - 2026-11-29
+
+### Features
+- ADR-REALM-v1 D2 例外通道：bridge 跨 Realm 共享授权（bridge_realm_grants）：
+  - 新表 bridge_realm_grants(bridge_id, realm_id, created_at, created_by)，
+    共享授权与归属（bridge_registry.realm_id）正交，不改归属；
+  - bridges_for_realm / dispatchable_routes_for_realm 过滤口径改为
+    「本 realm 归属 OR 存在共享 grant」，available-hosts / manifest /
+    调度路由同口径（family 任务可路由到共享桥）；
+  - 派单闸 _registry_gate：realm 归属不符时 grant 放行（仅豁免归属
+    这一条，状态门禁照旧）；
+  - 管理端点 POST/DELETE /api/v1/admin/bridges/{route}/share
+    （global_admin_only 闸）；管理台桥列表附 shared_to 共享标记；
+  - 迁移 seed：mac:codex→family 初始共享（created_by=owner，桥存在
+    才落，INSERT OR IGNORE 可重放幂等）；
+  - 回归 ledger/tests/test_bridge_realm_share.py（14 例）。
+
+## [v0.7.0] - 2026-11-29
+
+### Security
+- ADR-REALM-v1 M5 正式收官（fence 启用 + legacy 全权映射撤销 +
+  写路径 realm 校验全覆盖）：
+  - **legacy_bridge 全权映射退役**（`ledger/auth.py
+    map_static_token_context`）：静态 token 不再坍缩为 legacy_bridge
+    隐含全权——principal_id 保留 grant 真实身份（审计归因不再坍缩），
+    capabilities 取 grant 显式授权，realm 归属取 grant 自身 realm_id；
+    `require_caps` 退役 token_kind=='dispatcher' 隐含全权旁路，
+    dispatcher 与短期 capability token 一视同仁按显式 capability
+    判定；根 dispatcher（owner 控制面凭证）grant 显式携带 owner
+    全量能力包（含 admin.ops）；
+  - **family realm Owner 能力包迁移补齐**（`ledger/realm_provision.py`
+    `_create_realm_grant` 幂等）：realm 管理员 grant=task.dispatch/
+    task.schedule/task.cancel/task.delegate/plan.submit/plan.approve/
+    task.read/write/approval.read/approval.decide/pairing.create
+    （scope=realm:family）——家人的记账派单/审批/建本 realm 配对码
+    无缝续跑；admin.ops 不进 realm 包（全局管理面对 realm token
+    关闭是终态语义）；新增 M5 capability：task.read/write/
+    approval.read/approval.decide/pairing.create（`auth.ALL_CAPABILITIES`）；
+  - **P0 denylist 补偿闸退役**（`ledger/api.py global_admin_only`）：
+    从「M5 前置补偿」转为 fence 终态组成——realm 绑定 token 访问
+    global-admin 端点一律 403 + authz.global_admin_denied 审计
+    （授权依据=显式 capability bundle 不含跨 realm 全局管理权）；
+    桥 config/restart 路由级闸统一为 global_admin_only（审计事件
+    不再被 capability 判定短路丢失）；
+  - **Fence 默认拒绝**（`ledger/api.py _realm_fence_dep`）：
+    effective_realm 一律从已验证 principal 推导（token→realm 绑定
+    服务端事实），客户端 X-Realm-Id 与绑定不符=403，不带 header
+    也不可能跨 realm（选库由绑定 contextvar 决定，D4：库选择绝不
+    来自客户端）；匿名请求带 X-Realm-Id 声明=403；旧 epoch=409（T6）；
+  - **后台/异步任务 realm 上下文**（ADR-REALM-003 异步消息条款）：
+    G15 二审 job 携带 origin_realm_id/origin_realm_epoch（入队盖库
+    realm_state 真源戳，`ledger/g15_jobs.py`），claim_job 执行时 +
+    revalidate_job 收结果时双重重验（verify_job_realm_origin）——
+    跨 realm/旧 epoch 异步消息拒执行；dispatch fenced_tasks 既有
+    消费端重验（T6）；
+  - **写路径 ⚠️ 项清零**（`ledger/admin_api.py`）：
+    PUT /devices/{device_id} 挂 global-admin 语义（跨 realm 全局桥
+    资源，realm token 403）；POST /grants 补 issuer 边界（realm
+    token 签发 capability 不得超出自身 bundle，防自签 admin.ops
+    提权）；DELETE /grants/{id} 补 issuer 边界（只能吊销本 realm
+    库内、capability ⊆ 自身 bundle 的 grant）；
+  - **T1-T6 反向测试自动化进门禁**
+    （`ledger/tests/test_realm_t1_t6.py` 6 例）：跨 realm 访问桥
+    Manifest/提交请求/调账本/查 Host 目录/检索记忆/旧 epoch 写——
+    ADR §6 验收线六项全绿进门禁；
+- 文档：docs/realm-writepath-checklist.md 逐项销号（M5 完成版）、
+  docs/adr-REALM-v1.md §8 实施状态（M4/M5 完成，family realm
+  合规化，「不得开通第三个 realm」gate 解除）；
+- 146 部署待办：family realm 既有管理员 token 的 grant 由
+  provision 幂等重开自动补齐 M5 能力包（或重跑
+  `python3 -m ledger.realm provision --name family --display 家人`）；
+  存量根 dispatcher token 若缺 admin.ops 需补签（见
+  `auth.ensure_dispatcher_token` docstring）。
+
+## [v0.6.0] - 2026-11-29
+
+### Added
+- ADR-REALM-v1 M4 账本侧（桥短期 capability token + realm 归属 +
+  manifest 收口 + 顺手安全项）：
+  - **桥短期 capability token 签发端点** `POST /api/v1/bridges/{route}/token:refresh`
+    （`ledger/bridge_tokens_api.py`）：桥用当前凭证（legacy 静态 token
+    或上一枚短 token）换短期 Ed25519 capability token——复用 CP-AUTH-01
+    签名身份（`ledger/auth.py issue_bridge_capability_token`），TTL 15min
+    （上限 900s）、jti 去重一次性轮换、账本签名；能力白名单硬闸仅
+    bridge.heartbeat/session.report/artifact.submit/worker.control
+    （task.dispatch/grant.manage/admin.ops 永不进桥 token，签发端+验端
+    双重闸）；audience 独立 `cotyk-bridge`（账本 token 不能冒充桥凭证）。
+    轮换协议：旧静态 token 与新短 token 并存窗口（签发新→桥切换→审计
+    旧 token 调用归零→吊销旧），bridge_registry.token_mode /
+    token_rotation_state 记轮换状态，支持逐桥灰度；
+  - **桥 realm 归属**：bridge_registry 加 realm_id/token_mode/
+    token_rotation_state 三列（幂等迁移）；`assign_bridge_realms` 按
+    host 前缀规则（x1:*→family，其余→default）+ dry_run 人工确认清单
+    回填；调度路由（dispatch._registry_gate 跨 realm 拒派）、
+    available-hosts（family token 只见 x1:*）、manifest（会话 realm
+    过滤）全部按 realm 过滤桥；
+  - **manifest 收口（爆炸半径根治）**：manifest 不再下发任何桥长期
+    token——client 角色只收 {route, name, proxy:true}；新增控制面代理
+    端点 `POST /api/v1/bridge-proxy/{route}/*`（client token 鉴权 +
+    realm/桥可见性校验 + 路径白名单 → 服务端持桥凭证转发），app 经此
+    访问桥，桥凭证不出服务端（ChatGPT 方案A）；
+  - **顺手安全项**（ChatGPT 增量）：
+    - runner.json/bridge_registry 的 base_url 写入校验
+      （`validate_bridge_base_url`）：仅允许 Tailscale CGNAT
+      100.64.0.0/10 节点 IP + 白名单端口（9000-9999/80/443，
+      LEDGER_BRIDGE_URL_PORTS/HOSTS 可覆盖），拒绝任意 URL/localhost/
+      私网/公网（SSRF 防线路由劫持送 token）；
+    - 配对码兑换原子化（TOCTOU 竞态修复）：BEGIN IMMEDIATE 单事务
+      UPDATE...WHERE use_count<max_uses AND redeemed_at IS NULL 判
+      affected rows，兑换与 client token 签发同事务（grant 内联插入
+      不提前 commit），并发双兑只成功一个；
+- 回归测试 `ledger/tests/test_bridge_m4_capability.py` 25 例钉死：
+  桥 token 签发/白名单/aud 隔离/jti 重放/过期、refresh 全轮换流、
+  realm 归属过滤、available-hosts realm 过滤、manifest 无 token、
+  bridge-proxy 可见性/路径白名单、base_url SSRF、配对并发双兑、
+  dispatch 跨 realm 拒派；
+- 文档：docs/adr-REALM-v1-M4-部署待办清单.md（146 部署执行序：
+  迁移→realm 归属 dry-run/确认→逐桥灰度切 capability→manifest 收口
+  验证→SSRF 防线→回退路径）。
+
+## [v0.5.1] - 2026-11-29
+
+### Security
+- ADR-REALM-v1 M5 前置补偿闸（2026-11-29 PoC 实证 family realm token
+  被当全量 admin）：
+  - 新增 `global_admin_only` denylist 依赖（`ledger/api.py`）：token 命中
+    realm_token_bindings（服务端事实，不看前缀/header）→ 拒绝
+    global-admin 端点，403 + `authz.global_admin_denied` 审计事件
+    （落 default 库，含 principal/endpoint/realm）。挂载面：
+    POST /admin/realms、/internal/config/reload、桥管理写端点
+    （config/restart/register-wizard/acceptance g3/bridge-install-token/
+    bridge-install-remote/生命周期 drain/retry/retire/force-isolate/
+    reactivate/token rotate+revoke）；
+  - GET /admin/realms 对 realm 绑定 token 只回显本 realm；
+    pairing/available-hosts 对 realm 绑定 token 只回显本 realm 可见桥
+    （历史配对 visible_hosts 并集，fail closed 空集）；
+  - pairing is_admin 修复（V1 事故点）：realm 绑定 token（含 realm
+    dispatcher）视同 realm-scoped，只能创建本 realm 配对码
+    （body.realm_id != 绑定 realm → 403）；仅未绑定根 dispatcher /
+    auth-disabled / admin.ops capability token 为全量 admin；
+- 文档：docs/adr-REALM-v1.md §5.1 M5 gate 违规登记（family 提前上线
+  事实+补偿控制指向）、docs/realm-writepath-checklist.md（全部写端点
+  逐一路标：已 realm 校验/denylist 兜底/未覆盖，M5 完成输入清单）、
+  docs/security-family-token-audit-20261129.md（family token 历史操作
+  只读审计：时间线+操作清单+owner 待确认事项）；
+- 回归测试 `ledger/tests/test_global_admin_denylist.py` 19 例钉死：
+  跨 realm 建码 403/本 realm 放行/global 端点 403+审计/realms 过滤/
+  available-hosts 过滤/根 dispatcher 不受影响/无 token 401 不变。
+
+## [v0.3.4] - 2026-11-29
+
+### Fixed
+- G1.5 LLM 评判器 curl 传输改 stdin（-d @-）：大 MR 的 diff 证据塞 argv 撞 E2BIG
+  （Argument list too long），curl 未发出即失败 → 复核 fail-closed 转人工、
+  预审为空（dbcdcb50 实证，900+ 行 diff）。150KB 载荷 200 实测通过。
+
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.5.0] - 2026-11-29
+
+### Added
+- BRIDGE-REG-P2 撤桥对称生命周期（Drain→Retire，禁止 Delete；
+  `ledger/bridge_registry.py` P2 段）：
+  - 状态机收口：active→draining（start_drain 唯一入口，发布+调度器
+    应用确认 fail closed）、draining→retired（finalize_retire 唯一入口，
+    六项 drain 完成判定全过才放行）、draining→disabled（可选暂停）、
+    disabled→retired（停用桥直退）；裸 transition_status 直达
+    draining/retired 一律拒绝；
+  - drain 完成判定六项（evaluate_drain）：无 running/launching 在途
+    attempt 引用、无未完成结果回传（dispatched 任务无在跑 attempt）、
+    无等待 worker/session 响应（wait_kind 分类）、无在途终止/恢复流程
+    （recovery_decisions 开放态）、桥上无孤儿 CLI 进程（经桥 API 查
+    活跃会话，不可达=fail closed）、调度器已确认应用 drain 代次
+    （outbox reload done，未确认不得显示撤桥成功/不得提前吊销 token）；
+  - fail closed 可恢复：draining 下可重试发布/应用
+    （retry_drain_publication）；人工强制隔离（force_isolate）必须
+    confirmed=true 二次确认并明确标注可能中断在途任务（审计落账）；
+  - retired 终态：记 retired_at+retirement_reason，记录永久保留审计；
+    bridge_id 永不复用（upsert/import_legacy_configs 对已 retired
+    记录拒绝/跳过）；重新装机走新 registration 或 reactivate_bridge
+    显式重新激活（retired→disabled，退役审计字段保留，需重新 G 链
+    验收）；
+  - token 版本化：tokens/<bridge_id>-v<N>.token 路径规范；
+    issue_token_version 签发 v<N+1> 并切换 Registry 引用（旧任务持旧
+    client 继续用旧版至 drain 完成）；revoke_token_version 吊销=远端
+    鉴权拒绝（桥侧 token 失效），只在 retired 后允许，远端不可用时
+    明示 manual_required——绝不只删本地文件冒充吊销；
+- BRIDGE-REG-P2 管理台端点（`ledger/admin_api.py`，全部 admin.ops +
+  realm 围栏）：GET /bridges-lifecycle（生命周期列表+drain 进度含
+  在途任务数）、GET /bridges/{route}/lifecycle、POST
+  /bridges/{route}/drain、/drain/retry、/retire（confirm_route 二次
+  确认+reason 必填）、/force-isolate（confirm+confirm_route 双重
+  确认）、/reactivate、/token/rotate、/token/revoke；
+- 管理台「桥生命周期（注册表）」面板（admin_static/index.html）：
+  状态徽章（可调度/验收中/撤桥中/已停用/已退役）、drain 进度六项
+  判定逐项展示（含在途任务数）、撤桥/重试/退役/强制隔离/重新激活
+  按钮；强制隔离与退役均需输入完整 bridge_id 二次确认；
+- 单测 `tests/test_bridge_retire_p2.py` 27 例：drain 阻断新派单（门禁+
+  派生视图双侧）/在途不受影响+drain 幂等/drain 完成判定六项逐项/
+  强制隔离二次确认/token 轮换旧任务可用旧版+吊销远端语义/retired
+  不消失/bridge_id 复用被拒（upsert+legacy import 双路）/reactivate
+  显式流程。
+
+## [0.4.0] - 2026-11-29
+
+### Added
+- BRIDGE-REG-P1 权威桥注册表（2026-11-29 设计定稿：幽灵桥/双源真相/注册
+  生效必重启三病灶根治）：
+  - 新模块 `ledger/bridge_registry.py`——SQLite 权威注册表
+    （bridge_registry：bridge_id PK/host/backend/base_url/token_file/
+    default_model/status 七态机 CHECK/capabilities JSON/retired_*；
+    UNIQUE(host,backend)）+ bridge_config_generations 代次表 +
+    config_outbox 事件表；注册变更与 generation 记录同一事务提交
+    （BEGIN IMMEDIATE…COMMIT），outbox 解耦发布；
+  - 派生视图发布协议（可恢复发布，不做文件回滚）：runner.json 与
+    resource_registry.json 改由 Registry 生成（文件头
+    {generation, generated_from:"bridge_registry"}），staging 生成双
+    文件→校验→原子替换（tempfile+fsync+rename，父目录 fsync）→
+    manifest 最后发布；失败标 publication_pending，调度器 tick 恢复
+    钩子发现未发布 generation 继续发；
+  - 迁移兼容：首启把现有 runner.json bridges + valid_pairs 一次性
+    幂等导入 bridge_registry（status=active，已存在跳过；导入不改写
+    旧文件，导入前两个旧文件保持可读）；
+  - config_reconcile 新增「派生文件 vs Registry」比对
+    （derived_runner_stale/derived_registry_stale/derived_not_managed），
+    原有检测全部保留；
+- BRIDGE-REG-P1 调度器热加载（`ledger/config_reload.py`，generation
+  切换，不做裸文件 watch）：内部端点 POST /internal/config/reload
+  {target_generation} 从权威存储重读全量、校验、应用，返回
+  {applied, generation, previous_generation}；GET /internal/config/status
+  返回 desired/applied generation + last_reload_at/error +
+  pending_publications/pending_reloads；应用语义=新旧 RuntimeConfig
+  并存（新任务用新配置；在跑任务持旧 RunnerClient 引用至完成，登记
+  retired 无引用才释放；attempt 入账 dispatch_config_generation +
+  dispatch_bridge_id）；主路径=向导调 reload API，辅助=启动读当前
+  generation，恢复=tick 低频钩子消费 outbox reload 事件；reload 前
+  重校验 realm_control_plane_lease 租约（围栏语义沿用）；
+- BRIDGE-REG-P1 向导闭环收尾 + 验收链 G0-G3
+  （`ledger/bridge_acceptance.py` + POST /api/v1/admin/bridges/
+  register-wizard）：G0 安装身份（healthz 返回 bridge_id/host/backend/
+  version；错误 token 必须 401/403；与向导声明身份比对防误连）→
+  写 Registry(registered) → 发布 generation（G1：Registry 有记录 +
+  双派生文件 generation 一致）→ 调 reload（G2：config/status
+  applied=目标 generation）→ G3 canary 真实派单（桥置 validating：
+  禁止普通派单、允许 canary 派单；canary 全链跑通→置 active；失败
+  停留并显示「已安装未通过调度验收」）；每 Gate 落
+  bridge_acceptance 表（passed/pending/failed），G3 通过且 Registry
+  active 才判定「可调度」；GET /api/v1/admin/bridges/{route}/
+  acceptance 查验收状态，POST …/acceptance/g3 做 canary 判定轮询；
+- 调度器 validating 门禁（dispatch._registry_gate）：validating 桥
+  拒普通派单（blocked_reason=bridge_validating:<route>）、放 canary
+  合同；registered/pending/disabled 等非 active 状态一律拒派；
+  Registry 无记录/表不存在放行（存量部署兼容）
+
+### Notes
+- 明确不做（合同划定）：撤桥生命周期（P2）；不删 runner.json/
+  resource_registry.json 文件本体（派生视图保留，消费方渐进迁移）
+
+## [0.3.3] - 2026-11-29
+
+### Added
+- CONFIG-DRIFT 配置对账例程（2026-11-29 双幽灵实证：family realm 手工建库
+  未登记 realms.json 索引、146:9101 codex 桥在跑但 runner.json 漏配，两起
+  均靠用户肉眼发现）：新模块 `ledger/config_reconcile.py` 三类漂移检测——
+  ①realm 幽灵（data/realms/*/task-ledger.db 存在但 router 索引未登记，
+  medium，指引含 realms.json 补登记 + provision_realm 幂等补全）；
+  ②registry↔runner 桥漂移（valid_pairs 经 bridge_admin.route_for 语义比对
+  runner.json bridges 键，有 pair 无条目 medium 含建议模板，反向 low）；
+  ③桥健康（全桥 healthz 探测 3s 超时，连续 3 次跨对账周期不可达 low）。
+  同一漂移项（kind+主体）未决卡去重不重复刷，漂移消失自动核销（resolved）。
+  runner 启动跑一次 + tick 内每日低频钩子（绝不每 20s 跑），API inbox 投影
+  config_drift 卡（kind=config_drift，detail/suggested_action 可照抄执行）。
+  只发现+指引，绝不自动登记/写配置文件。
+- provision_realm「realm 库文件已存在但未注册」报错文案追加修复指引
+  （既有合法 realm：realms.json 补登记后重跑 provision 幂等补全；残留先归档）
+
+## [0.3.2] - 2026-11-29
+
+### Fixed
+- 空交付护栏对 lost/stale attempt 失明（四夜实证主失效点）：`_seen_busy` 从
+  内存态改 dispatcher_meta 持久化 + 调度器重启后桥侧 busy 现查回填，重启后
+  busy→idle 翻转护栏不再全灭；lost/stale 后工人迟到的半提交交付（无 commit
+  但 worktree 脏）由恢复路径先走与护栏相同的补交 nudge（复用
+  RecoveryController 单一出口），不再直接收卷或无视
+- attempt_silent 误杀（sqlite-governance 实证）：判死前加第二信号——会话
+  rollout/转录 mtime（session_info.updated_at / worktree files mtime）近 10
+  分钟内活跃则豁免本轮 silent 判定（读多写少的大改造任务不再被误杀）
+- 半提交态检测：交付验证统一为「分支领先基线 ≥1 commit 且 worktree
+  git status --porcelain 为空」；stale 复活探测改双信号（_delivery_facts），
+  commit 了但新文件 untracked 的半提交态先 nudge 补交而非放行/误杀
+- 交付协议有效性：派单 prompt 统一注入点新增交付四件套硬约束片段
+  （DELIVERY_FOUR_DISCIPLINE_V1，add -A/commit/status 干净/交付报告），
+  措辞从「建议」升级为「未完成将被自动打回」；补交 nudge 文案同步指向
+  git status 干净交付标准
+
+### Fixed
+- 代跑桥安装 GBK 崩溃：`_default_probe`/`_default_runner` 的 subprocess 显式 `encoding="utf-8", errors="replace"`（Windows 目标机 ssh 输出不再炸 UnicodeDecodeError）
+- `GET /static/install-bridge.sh|.ps1` 404：安装脚本纳入托管（`ledger/admin_static/` 同步副本，真源 cotyk-bridge 仓 scripts/），`create_app()` 挂白名单下载路由
+- 代装命令 script_url 相对路径必败：绝对化为 `{LEDGER_PUBLIC_URL}/static/install-bridge.sh`；未配置 env 时显式 503 `missing_public_url`，不再静默传相对路径
 
 ## [0.3.1] - 2026-11-29
 

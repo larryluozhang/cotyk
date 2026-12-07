@@ -40,7 +40,7 @@ plane 三平面分离：**execution**（执行）/ **verification**（验收）/
 
 ```
 Owner（唯一授权机构）
-  ↓ 飞书/app 双通道
+  ↓ app 通道
 OpenClaw/呆虾（交互入口，不是授权机构）
   ↓
 Plan Compiler（独立服务，只出 ready_for_owner_approval）
@@ -114,7 +114,7 @@ KPI 八项：infra 故障误耗 attempt<2% / 重复派单<1%（区分 initial/re
 | **AUTO-2（3-4 周）** | Recovery 接管 provider_quota/transient 首批 + 幂等恢复 + 三 scope 熔断 + Retry Budget + resource_usage | 额度墙不再烧 attempt；演练剧本①②⑥通过 |
 | **AUTO-3（5-6 周）** | G1.5 + Candidate/Staging 管道（S0 先行）+ deployment manifest（deck 试点） | 合并走 sha 固定管道；不再裸 pull |
 | **AUTO-4（7-9 周）** | 自动合并 Shadow→low canary→standard 放量 + merge_decisions 表 + 合并后健康检查 | 连续 20+ 单零严重事件 |
-| **AUTO-5（10-12 周）** | Plan Compiler 产品化（API+三阶段+版本绑定审批） | 飞书"派工："→plan→批准→批量入账 |
+| **AUTO-5（10-12 周）** | Plan Compiler 产品化（API+三阶段+版本绑定审批） | app 派工→plan→批准→批量入账 |
 
 Chaos 演练（AUTO-2 出口）：shadow 账本+假桥+测试 repo 跑 7 剧本——杀桥/假额度墙/corrupt .git/G2 超时/并发冲闸/重复 tick 幂等/恢复风暴，全过 = Recovery Controller 的 G0。
 

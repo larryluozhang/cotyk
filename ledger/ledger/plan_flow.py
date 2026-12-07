@@ -2,18 +2,18 @@
 
 - submit_plan：INSERT plans(proposed) → plan_gate.evaluate_plan（rule 校验逐条写
   plan_validations）→ reject 即止；否则 plan_reviewer.review_plan（shadow，可注入
-  LLM）→ awaiting_approval + approval_token → 发飞书审批卡；
+  LLM）→ awaiting_approval + approval_token → 发审批卡通知（app 待审核区操作）；
 - approve_plan：token+status 校验 → plan_compiler.materialize（共享连接与单事务）
   → materialized；
 - reject_plan / revise_plan：终态 / 回 proposed（作废 token，等主控出新 revision）；
-- 审批主入口在 app 待处理区（inbox 计划卡，见 api.py），飞书三命令为副通道，
-  共享同一 approval_token。
+- 审批唯一入口在 app 待处理区（inbox 计划卡，见 api.py），共享同一
+  approval_token（FEISHU-RETIRE：飞书三命令通道已退役）。
 
 形状适配（不改 gate/compiler 本体）：gate 的 H0/H4/H5 把 depends_on 视为字符串
 列表，而 compiler/plan-v1 schema 用 {stage, condition} 对象——evaluate 前用
 _gate_view() 转成 gate 视图，落库与物化仍用 compiler 形状。
 
-events 走 events 表 aggregate_type='plan'。notify 默认经 FeishuBot 发群，
+events 走 events 表 aggregate_type='plan'。notify 默认仅落 stdout，
 可注入捕获（测试禁真发）。
 """
 from __future__ import annotations
@@ -80,15 +80,8 @@ def _gate_view(plan: dict) -> dict:
 
 
 def _default_notify(text: str) -> None:
-    """默认飞书群通知（惰性构建，失败只打日志不阻断流程）。"""
-    try:
-        cfg = json.loads((ROOT / "data" / "runner.json").read_text())
-        fcfg = cfg["feishu"]
-        chat_id = fcfg.get("dispatch_chat_id") or fcfg["chat_id"]
-        from ledger.merge_gate import FeishuBot
-        FeishuBot(fcfg["app_id"], fcfg["app_secret"], chat_id).send(text)
-    except Exception as e:
-        print(f"[plan_flow] notify failed: {type(e).__name__}: {e}", flush=True)
+    """默认通知：仅 stdout（FEISHU-RETIRE：飞书通道已退役，通知走 app/stdout）。"""
+    print(f"[plan_flow notify] {text}", flush=True)
 
 
 def _findings_counts(findings: list) -> dict:
@@ -101,7 +94,7 @@ def _findings_counts(findings: list) -> dict:
 
 def approval_card(plan: dict, gate_overall: str, reviewer_verdict: str,
                   findings: list, token: str) -> str:
-    """飞书审批卡（纯文本，紧凑一屏内）。"""
+    """计划审批卡（纯文本，紧凑一屏内；app 待审核区操作指引）。"""
     stages = plan.get("stages") or []
     deps_stages = [s for s in stages if s.get("depends_on")]
     max_par = ((plan.get("global_constraints") or {}).get("max_parallelism")
@@ -131,9 +124,7 @@ def approval_card(plan: dict, gate_overall: str, reviewer_verdict: str,
             s.get("key") or s.get("stage_id"), s.get("backend"),
             s.get("host"), ",".join(dep_names) or "无", route))
     lines.append(
-        "回复：批计划 %s %s ｜ 拒计划 %s %s 原因 ｜ 改计划 %s %s 修改要求" % (
-            plan.get("plan_id"), token, plan.get("plan_id"), token,
-            plan.get("plan_id"), token))
+        "请在 app 待审核区批准/拒绝/要求修改本计划（app 就地审批）")
     return "\n".join(lines)
 
 
@@ -202,6 +193,13 @@ def submit_plan(plan_json: dict | str, actor: str = "app",
     conn = _connect(db)
     try:
         now = _now()
+        # LOCK-SNAP-HEAL（2026-11-30）：H2/H3 的 ssh 探测移出写事务——先探
+        # 后锁。旧实现在 BEGIN IMMEDIATE 内逐 host/stage ssh（每探最多 15s），
+        # 写锁可被持有分钟级，调度器侧 busy/retry 预算全部耗尽 → tick error
+        # → exit42 crash-loop。事务体内只余 H7 查重 + INSERT（纯 DB）。
+        from ledger.plan_gate import precompute_host_probes
+        probed_hosts, reachability = precompute_host_probes(
+            plan, registry_path or DEFAULT_REGISTRY_PATH)
         conn.execute("BEGIN IMMEDIATE")
         try:
             # H7 查询与提交共用写锁，避免两个进程同时查空后双双过闸。
@@ -212,7 +210,9 @@ def submit_plan(plan_json: dict | str, actor: str = "app",
                                  # strict 模式自会对 dict 依赖验 stage/condition、
                                  # 字符串项一律 reject（旧格式 ["desktop"] 不再
                                  # 全过到物化期才炸）；H4/H5 内部已容忍 dict。
-                                 strict_depends_on=True)
+                                 strict_depends_on=True,
+                                 probed_hosts=probed_hosts,
+                                 reachability=reachability)
             conn.execute(
                 "INSERT INTO plans (plan_id, revision, schema_version,"
                 " objective, mode, risk, status, plan_json, plan_hash,"

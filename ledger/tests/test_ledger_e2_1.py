@@ -185,7 +185,8 @@ def test_dag():
         snap = json.loads(att["dependency_snapshot"])
         assert sorted(snap["deps"]) == sorted([a, b]) and snap["plan_revision"] == 2
         ok("C3 attempt 创建时冻结合同哈希+依赖快照")
-        # 新 attempt 替代链
+        # 新 attempt 替代链（core 活跃 attempt 唯一：先把 at 置 stale 再建替代）
+        L.transition_attempt(at, "stale", actor_type="dispatcher")
         at2 = L.create_attempt(c, supersedes_attempt_id=at, dispatch_id="disp-2")
         assert L.get_attempt(at2)["attempt_no"] == 2
         assert L.get_attempt(at2)["supersedes_attempt_id"] == at
@@ -202,6 +203,8 @@ def test_attempts():
         a1b = L.create_attempt(t, dispatch_id="d1")  # 幂等重放
         assert a1 == a1b
         assert L.get_attempt(a1)["attempt_no"] == 1
+        # core 活跃 attempt 唯一：a1 仍 active 时建 a2 会被拒——先置 stale
+        L.transition_attempt(a1, "stale", actor_type="dispatcher")
         a2 = L.create_attempt(t, dispatch_id="d2")
         assert L.get_attempt(a2)["attempt_no"] == 2
         ok("D1 dispatch_id 幂等 / attempt_no 递增")

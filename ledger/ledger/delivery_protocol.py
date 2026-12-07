@@ -59,6 +59,41 @@ def delivery_protocol_block(cli: str = "") -> str:
     )
 
 
+# FIX-DELIVERY-FOUR（2026-11-29）：交付四件套硬约束。
+# 背景（四夜实证）：协议报告字段齐全但工人照样不 commit——「建议」措辞
+# 被当可选。交付验证统一定义为：分支领先基线 ≥1 commit 且 worktree
+# git status --porcelain 为空。从「建议」升级为「未完成将被自动打回」的
+# 硬约束措辞，注入派单 prompt（幂等，固定 BEGIN/END 标记）。
+DELIVERY_FOUR_BEGIN = "=== DELIVERY_FOUR_DISCIPLINE_V1 ==="
+DELIVERY_FOUR_END = "=== END_DELIVERY_FOUR_DISCIPLINE ==="
+
+
+def delivery_four_block() -> str:
+    """交付四件套硬约束片段（幂等注入用，固定 BEGIN/END 标记）。"""
+    return (
+        "\n\n" + DELIVERY_FOUR_BEGIN + "\n"
+        "【交付四件套·硬约束】交付成立只有唯一标准，缺一不可：\n"
+        "1. git add -A（合同 allowed_paths 范围内）把所有改动纳入暂存；\n"
+        "2. git commit 提交到当前 worktree 分支（分支领先基线 ≥1 commit）；\n"
+        "3. git status --porcelain 输出为空（无未提交/未跟踪残留，含新文件）；\n"
+        "4. 输出 COTYK_DELIVERY_REPORT_V1 交付报告。\n"
+        "未完成以上四件套的交付将被调度器自动打回（空交付/半提交态一律返工"
+        "重派），不会进入门禁；只输出分析、计划或文字说明不算交付。\n"
+        + DELIVERY_FOUR_END + "\n"
+    )
+
+
+def is_delivery_four_injected(prompt: str) -> bool:
+    return DELIVERY_FOUR_BEGIN in prompt
+
+
+def inject_delivery_four(prompt: str) -> str:
+    """把交付四件套硬约束注入 prompt 尾部（幂等：已注入则原样返回）。"""
+    if not prompt or is_delivery_four_injected(prompt):
+        return prompt
+    return prompt + delivery_four_block()
+
+
 def is_injected(prompt: str) -> bool:
     return REPORT_BEGIN in prompt
 

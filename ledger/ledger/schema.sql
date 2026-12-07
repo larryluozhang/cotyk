@@ -110,7 +110,7 @@ CREATE TABLE IF NOT EXISTS validations (
   validation_run_id TEXT NOT NULL,
   attempt_id        TEXT NOT NULL REFERENCES attempts(attempt_id),
   workspace_id      TEXT,
-  gate              TEXT NOT NULL CHECK (gate IN ('G0','G1','G2','G-test')),
+  gate              TEXT NOT NULL CHECK (gate IN ('G0','G1','G2','G-test','REL-release-assets','REL-endpoint-wiring')),
   status            TEXT NOT NULL CHECK (status IN ('passed','failed','error','stale')),
   subject_sha       TEXT NOT NULL,
   evaluator_type    TEXT NOT NULL,           -- agent/human/script
@@ -182,8 +182,6 @@ CREATE TABLE IF NOT EXISTS merge_requests (
     ('open','approved','expired','revoked','merge_conflict','merged')),
   approval_token_hash TEXT,
   approval_expires_at TEXT,
-  feishu_chat_id     TEXT,
-  feishu_message_id  TEXT,
   approved_by        TEXT,
   approved_at        TEXT,
   required_approvals INTEGER NOT NULL DEFAULT 1,

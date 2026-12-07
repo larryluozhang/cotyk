@@ -224,18 +224,6 @@ def redeem(conn: sqlite3.Connection, code: str, *,
 
     device_token = "dvc_" + secrets.token_hex(32)
     now = _iso(_now())
-    # 原子占位：use_count 达上限即并发复用失败
-    cur = conn.execute(
-        "UPDATE pairing_sessions SET use_count=use_count+1, redeemed_at=?,"
-        " device_token_hash=? WHERE session_id=? AND use_count < max_uses"
-        " AND revoked_at IS NULL AND expires_at > ?",
-        (now, "sha256:" + hashlib.sha256(device_token.encode()).hexdigest(),
-         row["session_id"], now))
-    if cur.rowcount == 0:
-        conn.rollback()
-        raise PairingError(409, "配对码已使用（一次性，复用拒绝）")
-    conn.commit()
-
     realm_id = row["realm_id"]
     principal = f"device:{row['target_role']}:{row['session_id']}"
     # 设备 grant 的 realm 戳显式落 auth.DEFAULT_REALM_ID（M0 冻结常量）：
@@ -243,19 +231,74 @@ def redeem(conn: sqlite3.Connection, code: str, *,
     # 触发器改写，设备凭证认证走 default 库 legacy 路径稳定通过。
     from ledger import auth as _la
     grant_realm_id = _la.DEFAULT_REALM_ID
-    grant_id = None
-    if row["target_role"] == "client":
-        grant_id = _issue_client_credential(
-            conn, realm_id=grant_realm_id, principal=principal,
-            token=device_token, session_id=row["session_id"])
-    else:
-        grant_id = _issue_bridge_credential(
-            conn, realm_id=grant_realm_id, principal=principal,
-            token=device_token, session_id=row["session_id"])
-    conn.execute(
-        "UPDATE pairing_sessions SET device_principal=?, grant_id=?"
-        " WHERE session_id=?", (principal, grant_id, row["session_id"]))
-    conn.commit()
+
+    # TOCTOU 竞态修复（2026-11-29 ChatGPT 增量评审）：兑换占位与 client
+    # token 签发必须同一事务——旧实现"占位 UPDATE→commit→签发 grant→
+    # 再 commit"，两步之间崩溃/并发会留下"码已消耗但凭证未签发"的半
+    # 态，且并发双兑时第二个请求在第一个 commit 后才进入，仍可能读到
+    # use_count<max_uses 的旧快照。现改为：
+    # 1. BEGIN IMMEDIATE 拿写锁（并发兑换串行化）；
+    # 2. 单事务内 UPDATE...WHERE use_count < max_uses AND redeemed_at
+    #    IS NULL 判 affected rows（一次性码并发双兑只有一个 rowcount=1）；
+    # 3. grant 签发放同事务（_issue_*_credential 内部 create_grant 的
+    #    conn.commit 在本事务语境下是 no-op 语义由外层控制——这里显式
+    #    用同一连接，最后统一 COMMIT）；
+    # 4. 任一步失败整体 ROLLBACK——码不消耗、凭证不残留。
+    own_tx = not conn.in_transaction
+    try:
+        if own_tx:
+            conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute(
+            "UPDATE pairing_sessions SET use_count=use_count+1,"
+            " redeemed_at=?, device_token_hash=?"
+            " WHERE session_id=? AND use_count < max_uses"
+            " AND redeemed_at IS NULL AND revoked_at IS NULL"
+            " AND expires_at > ?",
+            (now, "sha256:" + hashlib.sha256(
+                device_token.encode()).hexdigest(),
+             row["session_id"], now))
+        if cur.rowcount == 0:
+            raise PairingError(409, "配对码已使用（一次性，复用拒绝）")
+        # grant 签发放同事务：直接 INSERT（auth.create_grant 自带 commit
+        # 会提前提交外层 BEGIN IMMEDIATE 事务，破坏原子性——这里内联
+        # 同构插入，由本函数统一 COMMIT/ROLLBACK）。
+        grant_id = _insert_device_grant(
+            conn, target_role=row["target_role"], realm_id=grant_realm_id,
+            principal=principal, token=device_token,
+            session_id=row["session_id"])
+        conn.execute(
+            "UPDATE pairing_sessions SET device_principal=?, grant_id=?"
+            " WHERE session_id=?", (principal, grant_id, row["session_id"]))
+        # REALM-INBOX-01（2026-12-06）：非 default realm 的配对码兑换必须
+        # 同时①在 default 库 realm_token_bindings 登记 token→realm 绑定
+        # （同事务，跨 realm 认证唯一真源）；②把设备 grant 复制进目标
+        # realm 库（realm 戳=realm 名，绑定路径 verify 在绑定 realm 库
+        # 按 expected_realm_id 校验）。此前两步都缺：设备 token 落
+        # default legacy 路径认证通过但选中 default 库——family 设备
+        # 看到 default realm 的 inbox/ideas/plans（ realm 串扰实证）。
+        # realm 未在路由注册表登记时（单库旧部署/测试把 realm_id 当标签）
+        # 维持 legacy 行为，不绑定不复制。
+        if realm_id not in ("default", grant_realm_id) \
+                and _realm_registered(realm_id):
+            _copy_grant_to_realm_db(
+                row["realm_id"], target_role=row["target_role"],
+                principal=principal, token=device_token,
+                session_id=row["session_id"], grant_id=grant_id)
+            from ledger import realm_provision as _rp
+            _rp.ensure_token_bindings(conn)
+            conn.execute(
+                "INSERT OR REPLACE INTO realm_token_bindings"
+                " (token_hash, realm_id, grant_id, principal_id,"
+                "  created_at) VALUES (?,?,?,?,?)",
+                ("sha256:" + hashlib.sha256(
+                    device_token.encode()).hexdigest(),
+                 row["realm_id"], grant_id, principal, now))
+        if own_tx:
+            conn.execute("COMMIT")
+    except BaseException:
+        if own_tx:
+            conn.execute("ROLLBACK")
+        raise
 
     result = {
         "ok": True,
@@ -274,6 +317,89 @@ def redeem(conn: sqlite3.Connection, code: str, *,
         result["bridge_registration"] = _bridge_registration_material(
             conn, realm_id, row["session_id"])
     return result
+
+
+def _insert_device_grant(conn: sqlite3.Connection, *, target_role: str,
+                         realm_id: str, principal: str, token: str,
+                         session_id: str) -> str:
+    """设备 grant 事务内插入（与 auth.create_grant 同构，但不 commit——
+    由 redeem 外层事务统一提交，TOCTOU 修复的关键）。"""
+    import uuid as _uuid
+    from ledger import auth as _la
+    capability = ["task.schedule"] if target_role == "client" \
+        else ["task.dispatch"]
+    principal_type = "service" if target_role == "client" else "bridge_host"
+    grant_id = f"grant-{_uuid.uuid4().hex[:12]}"
+    now = _iso(_now())
+    conn.execute(
+        "INSERT INTO capability_grants (grant_id, principal_id,"
+        " principal_type, issuer_principal_id, capability,"
+        " resource_scope_json, constraints_json, token_hash,"
+        " parent_grant_id, valid_from, expires_at, revoked_at, created_at,"
+        " realm_id, audience, authz_epoch)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (grant_id, principal, principal_type, "pairing",
+         json.dumps(capability),
+         json.dumps({"realm_id": realm_id, "pairing_session": session_id,
+                     "device_role": target_role}, ensure_ascii=False),
+         json.dumps({"device_enrollment": True}),
+         "sha256:" + hashlib.sha256(token.encode()).hexdigest(),
+         None, now, None, None, now, realm_id, _la.TOKEN_AUDIENCE,
+         _la.DEFAULT_REALM_EPOCH))
+    return grant_id
+
+
+def _realm_registered(realm_id: str) -> bool:
+    """realm 是否在路由注册表登记（REALM-INBOX-01 绑定路径开关）。
+    路由不可用（单库旧部署/测试环境）按未注册处理，维持 legacy。"""
+    try:
+        from ledger.realm_db import from_env as _router_from_env
+        return _router_from_env().is_registered(realm_id)
+    except Exception:
+        return False
+
+
+def _copy_grant_to_realm_db(realm_id: str, *, target_role: str,
+                            principal: str, token: str, session_id: str,
+                            grant_id: str) -> None:
+    """把设备 grant 复制进目标 realm 库（REALM-INBOX-01）。
+
+    绑定路径认证（_authenticate → find_realm_token 命中）在绑定 realm
+    库校验 grant 且 expected_realm_id=realm 名，因此目标库必须有
+    realm 戳=realm 名的同 grant_id 行。与 default 库行同事务不可能
+    （跨库），此处在主事务 COMMIT 前先行提交：若主事务随后回滚，留下
+    的孤儿行对应从未回显的 token，无安全面。realm 库未注册/不可写
+    直接抛错——主事务回滚，码不消耗。
+    """
+    from ledger import auth as _la
+    from ledger.realm_db import from_env as _router_from_env
+    db_path = _router_from_env().realm_db_path(realm_id)
+    capability = ["task.schedule"] if target_role == "client" \
+        else ["task.dispatch"]
+    principal_type = "service" if target_role == "client" else "bridge_host"
+    now = _iso(_now())
+    conn = sqlite3.connect(str(db_path))
+    try:
+        _la.migrate_up(conn)
+        conn.execute(
+            "INSERT OR REPLACE INTO capability_grants (grant_id,"
+            " principal_id, principal_type, issuer_principal_id,"
+            " capability, resource_scope_json, constraints_json,"
+            " token_hash, parent_grant_id, valid_from, expires_at,"
+            " revoked_at, created_at, realm_id, audience, authz_epoch)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (grant_id, principal, principal_type, "pairing",
+             json.dumps(capability),
+             json.dumps({"realm_id": realm_id,
+                         "pairing_session": session_id,
+                         "device_role": target_role}, ensure_ascii=False),
+             json.dumps({"device_enrollment": True}),
+             "sha256:" + hashlib.sha256(token.encode()).hexdigest(),
+             None, now, None, None, now, realm_id, _la.TOKEN_AUDIENCE,
+             _la.DEFAULT_REALM_EPOCH))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _issue_client_credential(conn: sqlite3.Connection, *, realm_id: str,
@@ -336,7 +462,8 @@ def _ledger_public_url() -> str:
 
 
 def manifest(conn: sqlite3.Connection, code: str, *,
-             device_token: str | None = None) -> dict:
+             device_token: str | None = None,
+             ledger_base_url: str = "") -> dict:
     """兑换后凭设备凭证拉取入网清单。
 
     安全：code 定位会话 + device_token 比对（sha256）双重校验——
@@ -364,7 +491,7 @@ def manifest(conn: sqlite3.Connection, code: str, *,
         # 账本公开地址：客户端 applyManifest 据此落 Prefs.inboxUrl——
         # 新装机默认 127.0.0.1 无用手填已移除（CP-SLIM），manifest 是唯一
         # 下发通道（2026-11-28 新装机配对后审批链断实证补齐）
-        "ledger_url": _ledger_public_url(),
+        "ledger_url": ledger_base_url or _ledger_public_url(),
         "features": {"pairing": 1, "device_enrollment": 1,
                      "qr_payload_v": 1},
     }
@@ -381,37 +508,56 @@ def _realm_display(realm_id: str) -> str:
 
 def _manifest_hosts(conn: sqlite3.Connection,
                     row: sqlite3.Row) -> list[dict]:
-    """visible_hosts → [{name,url,token?}]（既有 app 主机档案格式）。
+    """visible_hosts → manifest 主机档案（M4 收口：桥 token 不再下发）。
 
-    桥 token 只发给 client 角色：url/token 取 runner.json 桥档案
-    （base + token_file），且仅当该 route 在会话 visible_hosts 清单内；
-    bridge 角色只回 name/url，绝不下发桥 token。
+    ADR-REALM-v1 M4（爆炸半径根治）：manifest 不再下发任何桥长期 token——
+    client 角色只收 {route, name, proxy:true}，app 经账本控制面代理端点
+    （POST /api/v1/bridge-proxy/{route}/*）访问桥，桥凭证不出服务端
+    （ChatGPT 方案A）；url/token 字段整体移除。bridge 角色只回
+    {route, name}（注册引导材料在 redeem 响应里，同样无长期凭证）。
+    主机可见性再经 bridge_registry.realm_id 过滤（M4 realm 归属：
+    会话 realm 只见本 realm 桥，fail closed 不放行未知 route）。
     """
     wanted = json.loads(row["visible_hosts"] or "[]")
     if not wanted:
         return []
-    out: list[dict] = []
+    session_realm = row["realm_id"] or "default"
+    # realm 过滤数据源：bridge_registry.realm_id（服务端事实）；注册表
+    # 无记录的老桥按 default 归属（与迁移默认值一致，不放行跨 realm）。
+    realm_by_route: dict[str, str] = {}
     try:
-        from ledger import bridge_admin as _ba
-        cfg = _ba.load_config()
+        from ledger import bridge_registry as _br
+        _br.ensure_schema(conn)
+        for b in _br.list_bridges(conn):
+            realm_by_route[b["bridge_id"]] = b.get("realm_id") or "default"
     except Exception:
-        cfg = {"bridges": {}}
+        realm_by_route = {}
+    # BRIDGE-SHARE（ADR-REALM-v1 D2 例外通道）：bridge_realm_grants 显式共享
+    # 授权——归属他 realm 但已授权给会话 realm 的桥同样可见（2026-11-30 X1
+    # 配对 mac:codex 被过滤实证：此前只查 registry 归属，共享表被遗漏）。
+    shared_routes: set[str] = set()
+    try:
+        for g in conn.execute(
+                "SELECT bridge_id FROM bridge_realm_grants WHERE realm_id=?",
+                (session_realm,)).fetchall():
+            shared_routes.add(g["bridge_id"])
+    except Exception:
+        shared_routes = set()
+    out: list[dict] = []
     for route in wanted:
-        entry = None
-        for key, e in (cfg.get("bridges") or {}).items():
-            try:
-                if _ba.route_for(key) == route:
-                    entry = (key, e)
-                    break
-            except Exception:
-                continue
-        item: dict = {"name": route, "url": ""}
-        if entry:
-            key, e = entry
-            item["url"] = e.get("base") or ""
-            if row["target_role"] == "client":
-                # 桥 token 只发给 client 角色的可见主机连接信息
-                item["token"] = _ba._read_token(key, e) or None
+        route = str(route)
+        # realm 过滤：注册表有记录且归属他 realm → 跳过；无记录的老桥
+        # 只在会话 realm=default 时放行（与迁移默认值一致，fail closed
+        # 不向 family 等新 realm 泄露 default 桥）。
+        bridge_realm = realm_by_route.get(route)
+        if bridge_realm is None and session_realm != "default":
+            continue
+        if (bridge_realm is not None and bridge_realm != session_realm
+                and route not in shared_routes):
+            continue   # 归属他 realm 且无共享授权 → fail closed
+        item: dict = {"route": route, "name": route}
+        if row["target_role"] == "client":
+            item["proxy"] = True   # app 经 /api/v1/bridge-proxy/{route}/* 访问
         out.append(item)
     return out
 

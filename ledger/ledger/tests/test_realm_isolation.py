@@ -124,15 +124,16 @@ class RealmIsolationTest(unittest.TestCase):
         # 由业务端点保证）
         self.assertTrue(r.json()["ok"])
 
-    # ---------- 验收线 2：family token 带 X-Realm-Id → 401 ----------
+    # ---------- 验收线 2：family token 带 X-Realm-Id → 403（M5 fence） ----------
 
-    def test_family_token_with_wrong_x_realm_id_401(self):
-        """family token + X-Realm-Id: default → 401（跨 realm 凭证拒绝）。"""
+    def test_family_token_with_wrong_x_realm_id_403(self):
+        """family token + X-Realm-Id: default → 403（M5 fence 默认拒绝：
+        声明与已验证 principal 绑定 realm 不符）。"""
         default_realm_id = self._default_realm_uuid()
         headers = self._auth(self.family_token)
         headers["X-Realm-Id"] = default_realm_id
         r = self.client.get("/api/v1/whoami", headers=headers)
-        self.assertEqual(r.status_code, 401, r.text)
+        self.assertEqual(r.status_code, 403, r.text)
 
     def test_family_token_with_correct_x_realm_id_ok(self):
         """family token + X-Realm-Id: family → 放行（声明与绑定一致）。"""
@@ -142,12 +143,12 @@ class RealmIsolationTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()["realm_id"], self.family_realm_id)
 
-    def test_family_token_with_bogus_x_realm_id_401(self):
-        """family token + X-Realm-Id: 不存在 realm → 401。"""
+    def test_family_token_with_bogus_x_realm_id_403(self):
+        """family token + X-Realm-Id: 不存在 realm → 403（M5 fence）。"""
         headers = self._auth(self.family_token)
         headers["X-Realm-Id"] = "nonexistent-realm"
         r = self.client.get("/api/v1/whoami", headers=headers)
-        self.assertEqual(r.status_code, 401, r.text)
+        self.assertEqual(r.status_code, 403, r.text)
 
     def _default_realm_uuid(self):
         conn = sqlite3.connect(os.environ["LEDGER_DB"])
@@ -223,13 +224,13 @@ class RealmIsolationTest(unittest.TestCase):
         self.assertIn("T-owner-3", r.text)
         self.assertNotIn("T-family-2", r.text)
 
-    def test_owner_token_with_family_x_realm_id_409(self):
-        """owner token + X-Realm-Id: family → 409 fence（default 库 realm
-        不符，既有 _realm_fence_dep 行为，零回归）。"""
+    def test_owner_token_with_family_x_realm_id_403(self):
+        """owner token + X-Realm-Id: family → 403（M5 fence：owner 根
+        dispatcher 绑定 default realm，声明 family 与 principal 不符）。"""
         headers = self._auth(self.owner_token)
         headers["X-Realm-Id"] = self.family_realm_id
         r = self.client.get("/api/v1/whoami", headers=headers)
-        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(r.status_code, 403, r.text)
 
     def test_unauthenticated_read_still_open(self):
         """无 token 读端点（health）仍 200（存量行为零回归）。"""

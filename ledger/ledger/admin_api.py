@@ -27,7 +27,8 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, field_validator
 
-from ledger.api import (_bj, _connect_rw, _db_path, _realm_fence_dep,
+from ledger.api import (_authenticate, _bj, _connect_rw, _db_path,
+                        _realm_fence_dep, bound_realm_id, global_admin_only,
                         require_caps)
 from ledger import bridge_admin as _ba
 from ledger import devices_auth as _dev
@@ -89,7 +90,25 @@ class BridgeRestartBody(BaseModel):
 
 
 def _bridges_ep() -> dict:
-    return _bridge_call(_ba.list_bridges)
+    result = _bridge_call(_ba.list_bridges)
+    # ADR-REALM-v1 D2 例外通道：管理台桥列表共享标记（shared_to）。
+    try:
+        from ledger import bridge_registry as _br
+        conn = _connect_rw(_db_path())
+        try:
+            grants = {}
+            for g in conn.execute(
+                    "SELECT bridge_id, realm_id FROM bridge_realm_grants"):
+                grants.setdefault(g["bridge_id"], []).append(g["realm_id"])
+        finally:
+            conn.close()
+        for item in result.get("items") or []:
+            route = item.get("route") or item.get("bridge_id")
+            if route and grants.get(route):
+                item["shared_to"] = sorted(grants[route])
+    except Exception:
+        pass   # 标记是展示增强，失败不影响桥列表
+    return result
 
 
 def _federation_ep() -> dict:
@@ -101,7 +120,7 @@ def _federation_ep() -> dict:
 
 
 def _patch_bridge_ep(route: str, body: BridgeConfigBody,
-                     principal: dict = Depends(require_caps("admin.ops"))) -> dict:
+                     principal: dict = Depends(global_admin_only("admin.ops"))) -> dict:
     result = _bridge_call(_ba.update_default_model, route, body.default_model)
     if result["changed"]:
         conn = _connect_rw(_db_path())
@@ -116,7 +135,7 @@ def _patch_bridge_ep(route: str, body: BridgeConfigBody,
 
 
 def _restart_bridge_ep(route: str, body: BridgeRestartBody,
-                       principal: dict = Depends(require_caps("admin.ops"))) -> dict:
+                       principal: dict = Depends(global_admin_only("admin.ops"))) -> dict:
     db_path = _db_path()
     conn = _connect_rw(db_path)
     try:
@@ -126,6 +145,51 @@ def _restart_bridge_ep(route: str, body: BridgeRestartBody,
             actor=principal.get("principal_id") or "", db_path=db_path)
     finally:
         conn.close()
+
+
+class BridgeShareBody(BaseModel):
+    realm_id: str
+
+    @field_validator("realm_id")
+    @classmethod
+    def _realm_id_safe(cls, v: str) -> str:
+        v = v.strip()
+        if not v or len(v) > 64 or any(c in v for c in "\r\n\x00"):
+            raise ValueError("realm_id 须为 1–64 字符的非空单行字符串")
+        return v
+
+
+def _share_bridge_ep(route: str, body: BridgeShareBody,
+                     principal: dict = Depends(global_admin_only("admin.ops"))) -> dict:
+    """ADR-REALM-v1 D2 例外通道：把桥显式共享给目标 realm（归属不变）。
+
+    共享授权与归属（realm_id）正交；桥单 Realm 原则不变，共享是显式
+    grant 的例外通道（fence 默认拒绝/grant 放行口径）。幂等：重复
+    共享返回既有授权语义。"""
+    from ledger import bridge_registry as _br
+    conn = _connect_rw(_db_path())
+    try:
+        result = _br.grant_bridge_share(conn, route, body.realm_id,
+                                        actor=principal.get("principal_id")
+                                        or "owner")
+    except _br.BridgeRegistryError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    finally:
+        conn.close()
+    return {"ok": True, **result}
+
+
+def _unshare_bridge_ep(route: str, body: BridgeShareBody,
+                       principal: dict = Depends(global_admin_only("admin.ops"))) -> dict:
+    """撤销桥对目标 realm 的共享 grant（幂等；撤销即不可见）。"""
+    from ledger import bridge_registry as _br
+    conn = _connect_rw(_db_path())
+    try:
+        revoked = _br.revoke_bridge_share(conn, route, body.realm_id)
+    finally:
+        conn.close()
+    return {"ok": True, "bridge_id": route, "realm_id": body.realm_id,
+            "revoked": revoked}
 
 
 def _bridge_events_ep() -> dict:
@@ -150,10 +214,19 @@ def _register_bridge_endpoints(r: APIRouter) -> None:
     r.get("/bridges", dependencies=[Depends(require_caps("admin.ops"))])(_bridges_ep)
     r.get("/federation", dependencies=[Depends(require_caps("admin.ops"))])(_federation_ep)
     r.get("/bridge-events", dependencies=[Depends(require_caps("admin.ops"))])(_bridge_events_ep)
+    # ADR-REALM-v1 M5：桥配置/重启=全局资源写，路由级闸与函数内闸统一为
+    # global_admin_only——realm 绑定 token 在路由依赖即 403+审计（不再先被
+    # require_caps 的 capability 判定短路，丢失 authz.global_admin_denied
+    # 审计事件）。
     r.put("/bridges/{route}/config",
-          dependencies=[Depends(require_caps("admin.ops"))])(_patch_bridge_ep)
+          dependencies=[Depends(global_admin_only("admin.ops"))])(_patch_bridge_ep)
     r.post("/bridges/{route}/restart",
-           dependencies=[Depends(require_caps("admin.ops"))])(_restart_bridge_ep)
+           dependencies=[Depends(global_admin_only("admin.ops"))])(_restart_bridge_ep)
+    # ADR-REALM-v1 D2 例外通道：跨 realm 共享授权（global_admin_only 闸）。
+    r.post("/bridges/{route}/share",
+           dependencies=[Depends(global_admin_only("admin.ops"))])(_share_bridge_ep)
+    r.delete("/bridges/{route}/share",
+             dependencies=[Depends(global_admin_only("admin.ops"))])(_unshare_bridge_ep)
 
 
 _register_bridge_endpoints(router)
@@ -174,6 +247,17 @@ def _devices_ep() -> dict:
 
 def _device_update_ep(device_id: str, body: DeviceUpdateBody,
                       principal: dict = Depends(require_caps("admin.ops"))) -> dict:
+    """写回桥改 role/allowed_hosts（桥=全局资源，ADR-REALM-v1 M5 收窄）。
+
+    realm 绑定 token 触达的是跨 realm 共享的桥设备目录（写回桥侧
+    role/allowed_hosts 影响全 fleet），M5 起挂 global-admin 语义——
+    realm token 一律 403；仅根 dispatcher/admin.ops capability token
+    （default realm owner）可写。checklist ⚠️ 项清零。"""
+    if bound_realm_id() is not None:
+        raise HTTPException(
+            status_code=403,
+            detail="设备授权写回=全局桥资源，realm 绑定 token 关闭"
+                  f"（绑定 realm: {bound_realm_id()}；M5 写路径收窄）")
     conn = _connect_rw(_db_path())
     try:
         return _bridge_call(_dev.update_device, device_id, role=body.role,
@@ -251,19 +335,34 @@ class RealmProvisionBody(BaseModel):
 
 
 @router.get("/realms")
-def list_realms_ep(principal: dict = Depends(require_caps("admin.ops"))) -> dict:
+def list_realms_ep(principal: dict = Depends(_authenticate)) -> dict:
     """realm 列表（管理台总览数据源）：name/display/epoch/任务数/成员数/
-    创建时间/token 是否已签发。只读，不泄露任何 token 明文。"""
+    创建时间/token 是否已签发。只读，不泄露任何 token 明文。
+
+    ADR-REALM-v1 M5 终态：realm 绑定 token 只见本 realm（服务端事实
+    过滤，effective_realm 从已验证 principal 推导）；根 dispatcher/
+    admin.ops capability token 全量。realm token 持 pairing.create 等
+    本 realm 能力即可读本 realm 条目（无需 admin.ops——全局清单的
+    写面仍由 POST /realms 的 global_admin_only 把守）。"""
+    if principal.get("principal_id") != "auth-disabled" \
+            and bound_realm_id() is None \
+            and "admin.ops" not in (principal.get("capabilities") or []):
+        raise HTTPException(status_code=403,
+                            detail="token 缺少 capability: admin.ops")
     from ledger.realm_db import from_env as _router_from_env
     from ledger import realm_provision as _rp
     router = _router_from_env()
-    return {"realms": _rp.list_realms(router),
+    realms = _rp.list_realms(router)
+    caller_realm = bound_realm_id()
+    if caller_realm is not None:
+        realms = [r for r in realms if r["realm_id"] == caller_realm]
+    return {"realms": realms,
             "generated_at": _bj(datetime.now(timezone.utc).isoformat())}
 
 
 @router.post("/realms")
 def provision_realm_ep(body: RealmProvisionBody,
-                       principal: dict = Depends(require_caps("admin.ops"))) -> dict:
+                       principal: dict = Depends(global_admin_only("admin.ops"))) -> dict:
     """开通新 realm（admin.ops）：全量迁移建库 + realm_state 注册 +
     管理员 token 签发。token 明文仅此一次返回（同时写 0600 文件），
     管理员复制后分发给该 realm 的使用者；库中只存 sha256。"""
@@ -363,7 +462,7 @@ def registry_bridges(principal: dict = Depends(require_caps('admin.ops'))) -> di
 @router.post("/bridge-install-token")
 def bridge_install_token(
         body: BridgeInstallTokenBody,
-        principal: dict = Depends(require_caps('admin.ops'))) -> dict:
+        principal: dict = Depends(global_admin_only('admin.ops'))) -> dict:
     """DEPLOY-UX B 段：签发一次性桥安装 token（256-bit，只在响应回显一次）。
 
     不落库、不写审计正文、不进日志（铁律：token 类凭证不持久化）；仅作为
@@ -415,7 +514,12 @@ class GrantBody(BaseModel):
 def create_grant_ep(body: GrantBody,
                     principal: dict = Depends(require_caps('admin.ops'))) -> dict:
     """签发 grant（幂等）：同 principal+capability 的存活 grant 直接返回既有。
-    三角色快捷签发：body.role 优先于显式 capability 列表。"""
+    三角色快捷签发：body.role 优先于显式 capability 列表。
+
+    ADR-REALM-v1 M5 issuer 边界（checklist ⚠️ 项清零）：realm 绑定
+    token 签发的 capability 不得超出签发者自身 bundle（服务端 grant
+    真相），防 realm admin 自签 admin.ops 提权；根 dispatcher（default
+    realm owner 全量包）不受此限。"""
     from ledger import auth as ledger_auth
     caps = body.capability or []
     if body.role:
@@ -428,6 +532,16 @@ def create_grant_ep(body: GrantBody,
         raise HTTPException(status_code=400,
                             detail="capability 为空（viewer 角色为只读模板，"
                                    "签发请至少给一个 capability 或指定非 viewer role）")
+    bound = bound_realm_id()
+    if bound is not None:
+        issuer_caps = set(principal.get("capabilities") or [])
+        outside = [c for c in caps if c not in issuer_caps]
+        if outside:
+            raise HTTPException(
+                status_code=403,
+                detail="grant issuer 边界：realm 绑定 token 签发的 "
+                       f"capability 超出自身 bundle {outside}（realm: "
+                       f"{bound}；M5 issuer 上限=签发者 bundle）")
     conn = _connect_rw(_db_path())
     try:
         ledger_auth.migrate_up(conn)
@@ -440,7 +554,8 @@ def create_grant_ep(body: GrantBody,
             grant = ledger_auth.create_grant(
                 conn, principal_id=body.principal_id,
                 principal_type=body.principal_type, capability=caps,
-                ttl_days=body.ttl_days, token=body.token)
+                ttl_days=body.ttl_days, token=body.token,
+                realm_id=bound or ledger_auth.DEFAULT_REALM_ID)
         except ledger_auth.AuthError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         return {"ok": True, "created": True,
@@ -458,11 +573,36 @@ def create_grant_ep(body: GrantBody,
 @router.delete("/grants/{grant_id}")
 def revoke_grant_ep(grant_id: str,
                     principal: dict = Depends(require_caps('admin.ops'))) -> dict:
-    """吊销 grant（幂等：已吊销返回 ok）。"""
+    """吊销 grant（幂等：已吊销返回 ok）。
+
+    ADR-REALM-v1 M5 issuer 边界：realm 绑定 token 只能吊销本 realm 库
+    内、且 capability ⊆ 自身 bundle 的 grant（防越权吊销 owner 级
+    grant）；根 dispatcher 不受此限。"""
     from ledger import auth as ledger_auth
     conn = _connect_rw(_db_path())
     try:
         ledger_auth.migrate_up(conn)
+        bound = bound_realm_id()
+        if bound is not None:
+            row = conn.execute(
+                "SELECT capability, realm_id FROM capability_grants"
+                " WHERE grant_id=?", (grant_id,)).fetchone()
+            if row is not None:
+                grant_realm = row["realm_id"]
+                if grant_realm and grant_realm != bound:
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"grant issuer 边界：grant 属 realm "
+                               f"{grant_realm}，与签发者绑定 realm "
+                               f"{bound} 不符")
+                issuer_caps = set(principal.get("capabilities") or [])
+                outside = [c for c in json.loads(row["capability"])
+                           if c not in issuer_caps]
+                if outside:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="grant issuer 边界：目标 grant capability "
+                               f"超出签发者 bundle {outside}")
         revoked = ledger_auth.revoke_grant(conn, grant_id)
         if not revoked:
             row = conn.execute("SELECT 1 FROM capability_grants"
@@ -854,6 +994,10 @@ class BridgeInstallRemoteBody(BaseModel):
     cli: str = "claude"
     port: int = 9100
     endpoint: Optional[str] = None
+    # github 直连不可达目标机的镜像通道（内网 http.server 等），透传 ps1 -ReleaseBaseUrl
+    release_base_url: Optional[str] = None
+    # 显式版本（目标机访问不了 GitHub API 做版本解析时必传），透传 ps1 -Version
+    version: Optional[str] = None
     dry_run: bool = False
 
     @field_validator("bridge_id")
@@ -899,10 +1043,27 @@ def _install_defaults(body: BridgeInstallRemoteBody) -> tuple[str, str, str]:
     return registry, realm, endpoint
 
 
+def _install_script_url() -> str:
+    """代跑命令里的脚本 URL 必须绝对化：目标机 iwr/curl 拿不到相对路径。
+
+    真源是部署注入的 LEDGER_PUBLIC_URL（146 systemd drop-in 已配）；
+    未配置时显式报 missing，绝不静默把 /static/... 相对路径塞进远端命令。
+    """
+    base = os.environ.get("LEDGER_PUBLIC_URL", "").strip().rstrip("/")
+    if not base:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "missing_public_url",
+                    "message": "服务端未配置 LEDGER_PUBLIC_URL，无法生成"
+                               "目标机可下载的绝对脚本 URL；请在部署层配置"
+                               "（如 http://100.111.255.71:9300）后重试。"})
+    return base + "/static/install-bridge.sh"
+
+
 @router.post("/bridge-install-remote")
 def bridge_install_remote(
         body: BridgeInstallRemoteBody,
-        principal: dict = Depends(require_caps('admin.ops'))) -> dict:
+        principal: dict = Depends(global_admin_only('admin.ops'))) -> dict:
     """服务端代跑桥安装：dry_run=true 只探测 SSH 可达性（白名单+握手）。
 
     非 dry_run 时：签发一次性 install_token（不落库/不落审计正文），经
@@ -912,12 +1073,13 @@ def bridge_install_remote(
     if body.dry_run:
         return _bridge_call(_ba.remote_install_probe, body.ssh_host)
     registry, realm, endpoint = _install_defaults(body)
+    script_url = _install_script_url()
     install_token = secrets.token_urlsafe(32)
     result = _bridge_call(
         _ba.start_remote_install, body,
         actor=principal.get("principal_id") or "", db_path=_db_path(),
         install_token=install_token, registry=registry, realm=realm,
-        script_url="/static/install-bridge.sh", endpoint=endpoint)
+        script_url=script_url, endpoint=endpoint)
     # token 仅此一次随响应回显（供需要时人工核对）；服务端不保存明文。
     result["install_token"] = install_token
     result["token_hint"] = install_token[:6] + "…"
@@ -930,3 +1092,524 @@ def bridge_install_remote_status(
         principal: dict = Depends(require_caps('admin.ops'))) -> dict:
     """回报代装 job：{status, tail(≤2KB), bridge_online}；token 永不出现。"""
     return _bridge_call(_ba.get_remote_install, job_id)
+
+
+# ---------- BRIDGE-REG-P1：权威注册表 + 热加载 + 向导验收链 ----------
+
+
+class BridgeRegisterBody(BaseModel):
+    bridge_id: str
+    base_url: str
+    token: str = ""               # 仅用于 G0 健康检查，绝不落库/落审计
+    token_file: str = ""
+    default_model: str = ""
+    declared_host: Optional[str] = None
+    declared_backend: Optional[str] = None
+    repo: str = ""                # G3 canary 任务 worktree 基仓
+    run_g3: bool = True
+
+    @field_validator("bridge_id")
+    @classmethod
+    def _bridge_id_safe(cls, v: str) -> str:
+        return _validate_bridge_id(v)
+
+
+class ConfigReloadBody(BaseModel):
+    target_generation: Optional[int] = None
+
+
+def _dispatcher_for_reload():
+    """进程内调度器实例（同进程部署/测试注入）；跨进程形态返回 None——
+    reload 由 outbox 事件 + 调度器恢复钩子完成。"""
+    from ledger import config_reload as _cr
+    return getattr(_cr, "DISPATCHER", None)
+
+
+@router.post("/bridges/register-wizard")
+def bridge_register_wizard(
+        body: BridgeRegisterBody,
+        principal: dict = Depends(global_admin_only("admin.ops"))) -> dict:
+    """BRIDGE-REG-P1 向导闭环：G0 身份 → 写 Registry(registered) → 发布
+    generation → reload → G2 确认 →（可选）G3 canary 派单。
+
+    每 Gate 落状态（passed/pending/failed）；G3 通过才显示「可调度」。
+    token 只进 G0 健康检查请求头，绝不持久化。
+    """
+    from ledger import bridge_acceptance as _acc
+    from ledger.core import Ledger
+    db_path = _db_path()
+    ledger = Ledger(db_path)
+    try:
+        conn = ledger.conn
+        _acc.ensure_schema(conn)
+        result = _acc.wizard_close_loop(
+            conn, ledger, body.bridge_id, base_url=body.base_url,
+            token=body.token, token_file=body.token_file,
+            default_model=body.default_model,
+            declared_host=body.declared_host,
+            declared_backend=body.declared_backend, repo=body.repo,
+            dispatcher=_dispatcher_for_reload(),
+            run_g3=body.run_g3 and bool(body.repo),
+            actor=principal.get("principal_id") or "admin")
+        result["dispatchable"] = _acc.is_dispatchable(conn, body.bridge_id)
+        return result
+    except _ba.BridgeAdminError as exc:
+        raise HTTPException(status_code=exc.status_code,
+                            detail={"code": exc.code, "message": exc.message})
+    except Exception as exc:
+        from ledger.bridge_registry import BridgeRegistryError
+        if isinstance(exc, BridgeRegistryError):
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise
+    finally:
+        ledger.close()
+
+
+@router.get("/bridges/{route}/acceptance")
+def bridge_acceptance_status(
+        route: str,
+        principal: dict = Depends(require_caps("admin.ops"))) -> dict:
+    """向导验收状态：每 Gate passed/pending/failed + overall + 可调度判定。"""
+    from ledger import bridge_acceptance as _acc
+    from ledger.bridge_registry import get_bridge
+    conn = _connect_rw(_db_path())
+    try:
+        _acc.ensure_schema(conn)
+        acc = _acc.get_acceptance(conn, route)
+        bridge = get_bridge(conn, route)
+        return {"acceptance": acc, "bridge": bridge,
+                "dispatchable": _acc.is_dispatchable(conn, route),
+                "display": ("可调度" if _acc.is_dispatchable(conn, route)
+                            else "已安装未通过调度验收"
+                            if bridge and bridge["status"] == "validating"
+                            else "未完成验收")}
+    finally:
+        conn.close()
+
+
+@router.post("/bridges/{route}/acceptance/g3")
+def bridge_acceptance_g3(
+        route: str,
+        principal: dict = Depends(global_admin_only("admin.ops"))) -> dict:
+    """G3 判定轮询：canary 全链跑通 → 置 active；失败停留 validating。"""
+    from ledger import bridge_acceptance as _acc
+    from ledger.bridge_registry import BridgeRegistryError
+    from ledger.core import Ledger
+    ledger = Ledger(_db_path())
+    try:
+        result = _acc.check_g3_canary_result(
+            ledger.conn, ledger, route,
+            actor=principal.get("principal_id") or "admin")
+        result["dispatchable"] = _acc.is_dispatchable(ledger.conn, route)
+        return result
+    except BridgeRegistryError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    finally:
+        ledger.close()
+
+
+# ---------- 调度器内部端点：config reload / status（控制面写者专用） ----------
+
+internal_router = APIRouter(prefix="/internal",
+                            dependencies=[Depends(_realm_fence_dep)])
+
+
+@internal_router.post("/config/reload")
+def internal_config_reload(
+        body: ConfigReloadBody,
+        principal: dict = Depends(global_admin_only("admin.ops"))) -> dict:
+    """POST /internal/config/reload {target_generation}：从权威存储重读
+    全量、校验、应用，返回 {applied, generation, previous_generation}。
+
+    围栏语义沿用 realm_control_plane_lease：进程内调度器在册时由其身份
+    重校验租约；跨进程形态只登记 desired（outbox），调度器恢复钩子应用。
+    """
+    from ledger import bridge_registry as _br
+    from ledger import config_reload as _cr
+    conn = _connect_rw(_db_path())
+    try:
+        _br.ensure_schema(conn)
+        dispatcher = _dispatcher_for_reload()
+        if dispatcher is None:
+            # 跨进程：desired 已在 generation 表；确认目标存在即可，
+            # 调度器恢复钩子将应用（返回 applied=False 明示未即时生效）
+            gen = body.target_generation
+            if gen is None:
+                cur = _br.current_generation(conn)
+                gen = (cur or {}).get("generation")
+            if gen is None:
+                raise HTTPException(status_code=409,
+                                    detail="无任何 generation 可应用")
+            row = conn.execute(
+                "SELECT 1 FROM bridge_config_generations WHERE generation=?",
+                (gen,)).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404,
+                                    detail=f"generation 不存在: {gen}")
+            return {"applied": False, "generation": gen,
+                    "previous_generation":
+                        _cr.STATE.applied_generation,
+                    "deferred": True,
+                    "notice": "调度器不在本进程；已登记，恢复钩子将在下一"
+                              " tick 应用"}
+        holder = f"runner:{os.getpid()}"
+        try:
+            return _cr.reload_from_request(
+                conn, dispatcher, body.target_generation, holder=holder)
+        except _cr.ConfigReloadError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    finally:
+        conn.close()
+
+
+@internal_router.get("/config/status")
+def internal_config_status(
+        principal: dict = Depends(require_caps("admin.ops"))) -> dict:
+    """GET /internal/config/status：desired/applied generation +
+    last_reload_at/error。"""
+    from ledger import bridge_registry as _br
+    from ledger import config_reload as _cr
+    conn = _connect_rw(_db_path())
+    try:
+        _br.ensure_schema(conn)
+        snap = _cr.STATE.snapshot(conn)
+        if snap.get("applied_generation") is None:
+            # 跨进程部署：applied 状态在调度器进程内存，本进程读库兜底
+            # （apply_generation HOTFIX 2026-11-29 起落库 status='applied'）
+            try:
+                row = conn.execute(
+                    "SELECT generation, applied_at"
+                    " FROM bridge_config_generations"
+                    " WHERE applied_at IS NOT NULL"
+                    " ORDER BY generation DESC"
+                    " LIMIT 1").fetchone()
+            except Exception:
+                row = None
+            if row:
+                snap["applied_generation"] = row["generation"]
+                snap["last_reload_at"] = (snap.get("last_reload_at")
+                                          or row["applied_at"])
+                snap["applied_source"] = "db"
+        snap["pending_reloads"] = [
+            r["generation"] for r in _br.pending_reloads(conn)]
+        snap["pending_publications"] = _br.pending_publications(conn)
+        return snap
+    finally:
+        conn.close()
+
+
+
+# ---------- BRIDGE-REG-P2：撤桥对称生命周期（Drain→Retire，禁止 Delete） ----------
+#
+# 端点一览（全部 admin.ops + realm 围栏）：
+# - GET  /bridges-lifecycle：注册表全量 + 生命周期状态 + draining 进度
+#   （在途任务数/六项判定）；retired 记录永久保留展示（审计）。
+# - POST /bridges/{route}/drain：active→draining，立即阻断新派单（门禁+
+#   调度双侧），发布+应用确认 fail closed；幂等（已 draining 返回进度）。
+# - POST /bridges/{route}/drain/retry：draining 下重试发布/应用。
+# - POST /bridges/{route}/retire：drain 完成判定全过才退役（fail closed），
+#   记 retired_at+retirement_reason；disabled 可直退。
+# - POST /bridges/{route}/force-isolate：人工强制隔离（可能中断在途任务），
+#   必须 confirm=true 二次确认。
+# - POST /bridges/{route}/reactivate：retired→disabled 显式重新激活
+#   （bridge_id 不复用给新桥，原记录恢复，需重新 G 链验收）。
+# - POST /bridges/{route}/token/rotate：签发 v<N+1> token 并切换 Registry
+#   引用（旧任务继续用旧版至 drain 完成）。
+# - POST /bridges/{route}/token/revoke：吊销指定版本（=远端鉴权拒绝，
+#   只在 retired 后允许；绝不只删本地文件冒充吊销）。
+
+
+def _registry_conn():
+    conn = _connect_rw(_db_path())
+    from ledger import bridge_registry as _br
+    _br.ensure_schema(conn)
+    return conn
+
+
+def _registry_call(func, *args, **kwargs):
+    from ledger.bridge_registry import (BridgeRegistryError,
+                                        IllegalBridgeTransition)
+    try:
+        return func(*args, **kwargs)
+    except IllegalBridgeTransition as exc:
+        raise HTTPException(status_code=409,
+                            detail={"code": "illegal_transition",
+                                    "message": str(exc)}) from exc
+    except BridgeRegistryError as exc:
+        raise HTTPException(status_code=409,
+                            detail={"code": "registry_error",
+                                    "message": str(exc)}) from exc
+
+
+def _data_root():
+    from ledger.runner import ROOT
+    return ROOT / "data"
+
+
+class BridgeDrainBody(BaseModel):
+    reason: str = ""
+
+
+class BridgeRetireBody(BaseModel):
+    reason: str                       # retirement_reason 必填（审计）
+    confirm_route: str                # 二次确认：必须与 route 完全一致
+
+
+class BridgeForceIsolateBody(BaseModel):
+    confirm: bool = False             # 二次确认：可能中断在途任务
+    confirm_route: str = ""
+    reason: str = ""
+
+
+class BridgeReactivateBody(BaseModel):
+    reason: str                       # 重新激活原因必填（审计）
+
+
+class BridgeTokenRotateBody(BaseModel):
+    token: str                        # 新版 token 明文（仅落 0o600 文件）
+    make_current: bool = True
+
+    @field_validator("token")
+    @classmethod
+    def _token_safe(cls, v: str) -> str:
+        if not v or not v.strip() or len(v) > 512 \
+                or any(c in v for c in "\r\n\x00"):
+            raise ValueError("token 须为非空单行字符串（≤512 字符）")
+        return v.strip()
+
+
+class BridgeTokenRevokeBody(BaseModel):
+    version: int
+    attempt_remote: bool = True       # 尝试桥侧吊销端点；False=人工吊销登记
+
+    @field_validator("version")
+    @classmethod
+    def _version_positive(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError("version 必须 ≥1")
+        return v
+
+
+@router.get("/bridges-lifecycle")
+def bridges_lifecycle(
+        include_retired: bool = True,
+        principal: dict = Depends(require_caps("admin.ops"))) -> dict:
+    """桥列表 + 生命周期状态；draining 桥附 drain 进度（在途任务数等）。"""
+    from ledger import bridge_registry as _br
+    conn = _registry_conn()
+    try:
+        items = []
+        for b in _br.list_bridges(conn, include_retired=include_retired):
+            view = {"bridge_id": b["bridge_id"], "host": b["host"],
+                    "backend": b["backend"], "base_url": b["base_url"],
+                    "status": b["status"], "default_model": b["default_model"],
+                    "created_at": b["created_at"], "updated_at": b["updated_at"],
+                    "retired_at": b["retired_at"],
+                    "retirement_reason": b["retirement_reason"]}
+            if b["status"] == "draining":
+                try:
+                    drain = _br.evaluate_drain(conn, b["bridge_id"])
+                    view["drain"] = {
+                        "complete": drain["complete"],
+                        "blockers": drain["blockers"],
+                        "inflight_count": drain["inflight_count"],
+                        "checks": {k: {"ok": c["ok"],
+                                       "count": c.get("count"),
+                                       "detail": c.get("detail", "")}
+                                   for k, c in drain["checks"].items()}}
+                except Exception as exc:
+                    view["drain"] = {"complete": False,
+                                     "error": f"{type(exc).__name__}: {exc}"}
+            items.append(view)
+        return {"items": items, "count": len(items),
+                "generated_at": datetime.now(timezone.utc).isoformat()}
+    finally:
+        conn.close()
+
+
+@router.get("/bridges/{route}/lifecycle")
+def bridge_lifecycle_detail(
+        route: str,
+        principal: dict = Depends(require_caps("admin.ops"))) -> dict:
+    """单桥生命周期详情：状态 + drain 六项判定 + 可执行动作。"""
+    from ledger import bridge_registry as _br
+    conn = _registry_conn()
+    try:
+        return _registry_call(_br.lifecycle_view, conn, route)
+    finally:
+        conn.close()
+
+
+@router.post("/bridges/{route}/drain")
+def bridge_drain(route: str, body: BridgeDrainBody,
+                 principal: dict = Depends(global_admin_only("admin.ops"))) -> dict:
+    """active→draining：立即阻断新派单；发布+应用确认 fail closed。"""
+    from ledger import bridge_registry as _br
+    conn = _registry_conn()
+    try:
+        result = _registry_call(
+            _br.start_drain, conn, route, data_root=_data_root(),
+            dispatcher=_dispatcher_for_reload(),
+            actor=principal.get("principal_id") or "admin",
+            reason=body.reason)
+        result["ok"] = True
+        return result
+    finally:
+        conn.close()
+
+
+@router.post("/bridges/{route}/drain/retry")
+def bridge_drain_retry(
+        route: str,
+        principal: dict = Depends(global_admin_only("admin.ops"))) -> dict:
+    """draining 下重试发布/应用（fail closed 的可恢复半边）。"""
+    from ledger import bridge_registry as _br
+    conn = _registry_conn()
+    try:
+        result = _registry_call(
+            _br.retry_drain_publication, conn, route,
+            data_root=_data_root(), dispatcher=_dispatcher_for_reload())
+        result["ok"] = True
+        return result
+    finally:
+        conn.close()
+
+
+@router.post("/bridges/{route}/retire")
+def bridge_retire(route: str, body: BridgeRetireBody,
+                  principal: dict = Depends(global_admin_only("admin.ops"))) -> dict:
+    """正式退役：drain 完成判定全过才放行（fail closed）。
+
+    二次确认：confirm_route 必须与 route 完全一致（与重启端点同款纪律）。
+    """
+    from ledger import bridge_registry as _br
+    if body.confirm_route != route:
+        raise HTTPException(status_code=400, detail={
+            "code": "route_confirmation_required",
+            "message": "二次确认失败：confirm_route 必须与 route 完全一致"})
+    conn = _registry_conn()
+    try:
+        result = _registry_call(
+            _br.finalize_retire, conn, route, reason=body.reason,
+            actor=principal.get("principal_id") or "admin")
+        result["ok"] = True
+        return result
+    finally:
+        conn.close()
+
+
+@router.post("/bridges/{route}/force-isolate")
+def bridge_force_isolate(
+        route: str, body: BridgeForceIsolateBody,
+        principal: dict = Depends(global_admin_only("admin.ops"))) -> dict:
+    """人工强制隔离：可能中断在途任务；必须 confirm=true + confirm_route
+    二次确认，否则 400。"""
+    from ledger import bridge_registry as _br
+    if not body.confirm or body.confirm_route != route:
+        raise HTTPException(status_code=400, detail={
+            "code": "confirmation_required",
+            "message": "强制隔离需二次确认：confirm=true 且 confirm_route "
+                       "与 route 完全一致；该操作可能中断该桥全部在途任务"})
+    conn = _registry_conn()
+    try:
+        result = _registry_call(
+            _br.force_isolate, conn, route, confirmed=True,
+            data_root=_data_root(), dispatcher=_dispatcher_for_reload(),
+            actor=principal.get("principal_id") or "admin",
+            reason=body.reason)
+        result["ok"] = True
+        return result
+    finally:
+        conn.close()
+
+
+@router.post("/bridges/{route}/reactivate")
+def bridge_reactivate(
+        route: str, body: BridgeReactivateBody,
+        principal: dict = Depends(global_admin_only("admin.ops"))) -> dict:
+    """retired→disabled 显式重新激活（bridge_id 不复用；需重新 G 链验收）。"""
+    from ledger import bridge_registry as _br
+    conn = _registry_conn()
+    try:
+        result = _registry_call(
+            _br.reactivate_bridge, conn, route, reason=body.reason,
+            actor=principal.get("principal_id") or "admin")
+        result["ok"] = True
+        return result
+    finally:
+        conn.close()
+
+
+def _token_dir():
+    return _data_root() / "tokens"
+
+
+@router.post("/bridges/{route}/token/rotate")
+def bridge_token_rotate(
+        route: str, body: BridgeTokenRotateBody,
+        principal: dict = Depends(global_admin_only("admin.ops"))) -> dict:
+    """token 轮换：签发 tokens/<bridge_id>-v<N+1>.token 并切换 Registry
+    引用；旧任务继续用旧版至 drain 完成（在跑 attempt 持旧 client 实例）。
+    token 明文只落 0o600 版本化文件，绝不进审计正文/响应回显。"""
+    from ledger import bridge_registry as _br
+    conn = _registry_conn()
+    try:
+        result = _registry_call(
+            _br.issue_token_version, conn, route, token_dir=_token_dir(),
+            token=body.token, make_current=body.make_current,
+            actor=principal.get("principal_id") or "admin")
+        result["ok"] = True
+        result["token_hint"] = body.token[:4] + "…" if body.token else None
+        return result
+    finally:
+        conn.close()
+
+
+def _remote_token_revoker(bridge: dict, version: int, path) -> None:
+    """桥侧吊销通道：POST <base>/api/v1/admin/tokens/revoke {version}。
+
+    桥侧未提供该端点（404/405）或不可达时抛异常——吊销失败 fail closed，
+    绝不只删本地文件冒充吊销。
+    """
+    import urllib.request
+    token = ""
+    token_file = bridge.get("token_file") or ""
+    if token_file:
+        p = Path(token_file)
+        if not p.is_absolute():
+            p = _data_root().parent / p
+        try:
+            token = p.read_text().strip()
+        except OSError:
+            token = ""
+    req = urllib.request.Request(
+        bridge["base_url"].rstrip("/") + "/api/v1/admin/tokens/revoke",
+        method="POST", data=json.dumps({"version": int(version)}).encode(),
+        headers={"Authorization": f"Bearer {token}",
+                 "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        if resp.status not in (200, 204):
+            raise RuntimeError(f"桥侧吊销返回 {resp.status}")
+
+
+@router.post("/bridges/{route}/token/revoke")
+def bridge_token_revoke(
+        route: str, body: BridgeTokenRevokeBody,
+        principal: dict = Depends(global_admin_only("admin.ops"))) -> dict:
+    """吊销指定版本 token：吊销=远端鉴权拒绝（桥侧 token 失效）。
+
+    只在 retired（drain 完成）后允许；远端吊销不可用时返回
+    manual_required（管理台不得显示吊销成功），绝不只删本地文件。
+    """
+    from ledger import bridge_registry as _br
+    conn = _registry_conn()
+    try:
+        revoker = _remote_token_revoker if body.attempt_remote else None
+        result = _registry_call(
+            _br.revoke_token_version, conn, route, body.version,
+            token_dir=_token_dir(), remote_revoker=revoker,
+            actor=principal.get("principal_id") or "admin")
+        result["ok"] = result["remote_revoked"]
+        return result
+    finally:
+        conn.close()

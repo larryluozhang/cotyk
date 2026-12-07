@@ -19,22 +19,22 @@ curl -fsSL <中心仓>/scripts/install-server.sh | bash -s -- --role hub
 
 | 角色 | 装什么 | 说明 |
 |---|---|---|
-| `hub` | 账本克隆 + 裸仓镜像 + venv + SQLite + realm Ed25519 密钥 + systemd 三服务（runner/inbox/feishu）+ cotyk-registry + 防火墙提示 + 配对信息 | 独立 realm 中心 |
+| `hub` | 账本克隆 + 裸仓镜像 + venv + SQLite + realm Ed25519 密钥 + systemd 双服务（runner/inbox）+ cotyk-registry + 防火墙提示 + 配对信息 | 独立 realm 中心 |
 | `worker` | 不装服务端，打印 B 段装桥引导 | 从节点，桥由管理台向导生成命令安装 |
 
 ## hub 流程（步骤）
 
 0. **前置探测**：python3.11+ / git / 端口 9300+9400 可用（占用即停并报错，
    可按包管理器给 apt/pacman/brew/dnf 安装提示）；22(ssh) 仅提示。
-1. **最少提问**：角色、tailscale 主机名、中心仓/注册表仓确认、飞书凭证
-   （缺则跳过 feishu 服务）。非交互模式全用默认/参数。
+1. **最少提问**：角色、tailscale 主机名、中心仓/注册表仓确认。
+   非交互模式全用默认/参数。
 2. **克隆账本 + 裸仓镜像**（`~/git-repos/task-ledger.git`，供从节点引用）。
 3. **venv + 依赖**（fastapi/uvicorn/pydantic/cryptography）。
 4. **初始化 SQLite + realm 密钥对**（Ed25519 落 `data/realm_signing.key`，
    0600；realm_id 从 default 一次性迁为 UUID，幂等）。
 5. **admin token（0600）+ runner.json（0600，bridges 空表）**。
-6. **systemd user 三服务模板**（`Restart=always`）：cotyk-runner /
-   cotyk-inbox(:9300，API+管理台) / cotyk-feishu（有凭证才装）。
+6. **systemd user 双服务模板**（`Restart=always`）：cotyk-runner /
+   cotyk-inbox(:9300，API+管理台)。
 7. **cotyk-registry**：独立仓 + venv + 单服务（:9400）。
 8. **防火墙提示**（ufw/firewalld/iptables 按发行版）。
 9. **配对信息**：管理台地址 + realm 公钥指纹（sha256 截断）+ B 段装桥引导。

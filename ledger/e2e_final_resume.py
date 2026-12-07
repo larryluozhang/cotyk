@@ -7,12 +7,8 @@ from pathlib import Path
 sys.path.insert(0, ".")
 from ledger import Ledger  # noqa
 from ledger.dispatch import Dispatcher, BridgeClient  # noqa
-from ledger.merge_gate import FeishuBot  # noqa
 
 TID = "1eb260baf63140daa79743254ec622f3"
-CFG = json.loads(Path.home().joinpath(".openclaw/openclaw.json").read_text())
-ACC = CFG["channels"]["feishu"]["accounts"]["main"]
-GROUP = "oc_2687f017a18055686774726c3288f911"
 
 L = Ledger("data/task-ledger.db")
 token = open("data/bridge-mac.token").read().strip()
@@ -30,7 +26,7 @@ def ssh(host, cmd):
 
 d.retry.ssh = ssh
 d.gates.ssh = ssh
-d.attach_feishu(FeishuBot(ACC["appId"], ACC["appSecret"], GROUP), ssh=ssh)
+d.attach_merge_gate(ssh=ssh)
 
 for i in range(90):
     try:

@@ -61,7 +61,7 @@ def test_combined_exit_code():
 
 
 def test_dry_run_sends_no_alert(monkeypatch, capsys):
-    # --dry-run 不得触碰飞书通道
+    # --dry-run 不得触发告警
     called = []
     monkeypatch.setattr(rr, "send_alert", lambda text, runner: called.append(text) or True)
     monkeypatch.setattr(rr, "fetch_registry_bridges",
@@ -87,7 +87,7 @@ def test_local_bridge_ids_app_bridges(tmp_path, monkeypatch):
     monkeypatch.setattr(rr, "ROOT", tmp_path)
     (tmp_path / "data").mkdir(exist_ok=True)
     (tmp_path / "data/runner.json").write_text(
-        '{"bridges":{"mac":{},"146":{}},"feishu":{}}')
+        '{"bridges":{"mac":{},"146":{}}}')
     # app-bridges.json 不存在 → 跳过并记日志
     runner = rr.load_json(tmp_path / "data/runner.json")
     ids, notes = rr.local_bridge_ids(runner, None)

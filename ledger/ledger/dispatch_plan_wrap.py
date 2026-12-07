@@ -50,7 +50,7 @@ def plan_id_for(title: str, contract: dict) -> str:
 
 
 def route_summary(plan: dict) -> str:
-    """单行阶段路由摘要（stdout/飞书回复共用）。"""
+    """单行阶段路由摘要（stdout/通知共用）。"""
     lines = []
     for s in plan.get("stages") or []:
         lines.append("%s %s@%s repo=%s allowed_paths=%s" % (

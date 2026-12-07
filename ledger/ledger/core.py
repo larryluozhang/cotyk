@@ -104,7 +104,8 @@ class Ledger:
         # synchronous=NORMAL + 跨线程守卫（替代裸 check_same_thread=False：
         # 旧写法把"跨线程共享连接"从显式崩溃变成静默中毒，4490c3d 病灶）。
         from ledger import db as _db
-        self.conn = _db.connect(self.db_path, isolation_level=None)
+        self.conn = _db.connect(self.db_path, isolation_level=None,
+                                component="ledger")
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
         self.conn.execute("PRAGMA wal_autocheckpoint=1000")
@@ -132,6 +133,28 @@ class Ledger:
         _pairing_migrate(self.conn)
         from ledger.recovery_decisions import migrate_up as _rc04_migrate
         _rc04_migrate(self.conn)
+        # BRIDGE-REG-P1：权威桥注册表 + 派生视图发布 + 向导验收链（幂等建表）
+        from ledger.bridge_registry import migrate_up as _bridge_reg_migrate
+        _bridge_reg_migrate(self.conn)
+        from ledger.bridge_acceptance import migrate_up as _bridge_acc_migrate
+        _bridge_acc_migrate(self.conn)
+        # 模型池三层分离（2026-11-30 产品化定稿）：catalog/policies/grants/
+        # runner 能力，幂等迁移+存量平移；每 realm 库一套（一 Realm 一库）
+        from ledger.model_pool import migrate_up as _model_pool_migrate
+        _model_pool_migrate(self.conn)
+        # 凭证控制面 B 期（2026-12-04）：LLM 凭证服务端存储+下发，
+        # llm_credentials/llm_cred_grants 幂等建表；每 realm 库一套
+        from ledger.llm_credentials import migrate_up as _llm_cred_migrate
+        _llm_cred_migrate(self.conn)
+        # 模型池三层分离（2026-11-30）：attempts 记录用户请求模型与
+        # 实际执行目标（requested_model 原样保留，resolved_model 防 CLI
+        # 默认漂移致追溯失真）；幂等 ALTER，历史行不重写
+        for _col in ("requested_model", "resolved_model"):
+            try:
+                self.conn.execute(
+                    f"ALTER TABLE attempts ADD COLUMN {_col} TEXT")
+            except sqlite3.OperationalError:
+                pass  # 列已存在（重复迁移幂等）
         # dispatcher_meta：调度器运行期键值存储（stale 扫描增量游标等），
         # 幂等建表，重复跑不炸
         self.conn.execute(
@@ -153,9 +176,10 @@ class Ledger:
     def _tx(self, fn):
         """FIX-LOCKSTORM：单步写事务统一入口——SQLITE_BUSY/LOCKED 指数退避
         重试（ledger.db.exec_with_lock_retry，3 次 ≤10s），仍失败才上抛。
-        fn 必须自带 BEGIN/COMMIT/ROLLBACK（失败后已回滚干净，可整体重入）。"""
+        fn 必须自带 BEGIN/COMMIT/ROLLBACK（失败后已回滚干净，可整体重入）。
+        BUSY-SNAPSHOT-HEAL：传 conn，重试前先 ROLLBACK 重置读快照。"""
         from ledger import db as _db
-        return _db.exec_with_lock_retry(fn)
+        return _db.exec_with_lock_retry(fn, conn=self.conn)
 
     def _kill_point(self, name: str) -> None:
         """故障注入（测试组 B）：事务内 SIGKILL，验证原子性。"""
@@ -493,6 +517,8 @@ class Ledger:
     def create_attempt(self, task_id: str, *, backend: str | None = None,
                        dispatch_id: str | None = None,
                        supersedes_attempt_id: str | None = None,
+                       requested_model: str | None = None,
+                       resolved_model: str | None = None,
                        actor: str = "dispatcher") -> str:
         """创建执行尝试：冻结合同/依赖快照；dispatch_id 幂等（重放返回旧 attempt）。"""
         now = _now()
@@ -534,9 +560,11 @@ class Ledger:
                     "INSERT INTO attempts (attempt_id, task_id, attempt_no,"
                     " supersedes_attempt_id, backend, contract_hash,"
                     " dependency_snapshot, dispatch_id, version, created_at,"
-                    " updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    " updated_at, requested_model, resolved_model)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (aid, task_id, no, supersedes_attempt_id, backend,
-                     t["contract_hash"], snap, dispatch_id, 1, now, now))
+                     t["contract_hash"], snap, dispatch_id, 1, now, now,
+                     requested_model, resolved_model))
                 # R2.5：版本走统一 writer（heads upsert RETURNING）
                 from ledger import event_writer as _event_writer
                 _event_writer.insert_event(
@@ -667,11 +695,23 @@ class Ledger:
                                 ATTEMPT_TRANSITIONS, to, **kw)
 
     def touch_lease(self, attempt_id: str, ttl_seconds: int = 120) -> None:
+        # LOCK-CRASH-WAVE3（2026-11-30 第三波 crash-loop 病灶点）：
+        # 本语句曾直挂 self.conn.execute——isolation_level=None 下它是
+        # 自治单语句写，但 GuardedConnection 的单语句锁重试（db.py
+        # execute 兜底）不传 conn，无法 ROLLBACK 重置旧读快照：WAL 下
+        # 连接持过期快照写入立即 BUSY_SNAPSHOT（busy_timeout 不适用），
+        # 同连接重试永不成功 → 40s+ 写不进 → tick error → exit42。
+        # 改走 _tx 统一入口：重试前先 ROLLBACK 重置读快照，一次退避即恢复。
         until = datetime.fromtimestamp(time.time() + ttl_seconds,
                                        timezone.utc).isoformat()
-        self.conn.execute(
-            "UPDATE attempts SET lease_until=?, updated_at=? WHERE attempt_id=?",
-            (until, _now(), attempt_id))
+
+        def _do():
+            self.conn.execute(
+                "UPDATE attempts SET lease_until=?, updated_at=?"
+                " WHERE attempt_id=?",
+                (until, _now(), attempt_id))
+
+        self._tx(_do)
 
     # ---------- validations ----------
     def record_validation(self, *, attempt_id: str, gate: str, status: str,
@@ -764,3 +804,62 @@ class Ledger:
 
     def close(self) -> None:
         self.conn.close()
+
+    # ---------- 锁卫生（LOCK-CRASH-WAVE3 2026-11-30） ----------
+    def reset_stale_tx(self, where: str = "") -> None:
+        """长驻连接卫生：慢操作前/每阶段边界复位残留事务与读快照。
+
+        WAL 下连接持打开事务 = 持写锁（BEGIN IMMEDIATE 后）或持旧读
+        快照（deferred SELECT 后写入触发 BUSY_SNAPSHOT，busy_timeout
+        不适用，同连接不回滚重试永不成功）。调度器 tick 内 SSH 跑测试
+        数分钟（216s 实证），期间本进程其它连接（g15 线程等）写推进
+        WAL 即把主连接快照顶过期——SSH 后第一笔写必炸。慢操作前复位
+        快照即免疫；无残留时零成本 no-op。
+        """
+        try:
+            if self.conn.in_transaction:
+                print(f"[lock-hygiene] {where}: 发现残留事务/读快照，"
+                      "ROLLBACK 复位", flush=True)
+                self.conn.execute("ROLLBACK")
+        except sqlite3.Error as e:
+            print(f"[lock-hygiene] {where}: 复位失败: {e}", flush=True)
+
+    def lock_diag(self, err: BaseException, where: str = "") -> None:
+        """锁错误观测三件套+进程内连接态（只读诊断，永不抛出）。
+
+        ①本连接事务态 ②进程内全部已登记连接的 in_transaction
+        （db.dump_conn_states——lsof 看不见进程内事务态，三波
+        crash-loop 的'外部 FREE 但写不进'悖论答案常在这里）
+        ③同库其他进程 ④立即写锁试探。
+        """
+        try:
+            from ledger import db as _db
+            print(f"[lock-diag] where={where} err={type(err).__name__}: {err}",
+                  flush=True)
+            print(f"[lock-diag] 本连接 in_transaction="
+                  f"{self.conn.in_transaction}", flush=True)
+            print("[lock-diag] 进程内连接态:\n" + _db.dump_conn_states(),
+                  flush=True)
+        except Exception as e:
+            print(f"[lock-diag] 连接态 dump 失败: {e}", flush=True)
+        try:
+            import subprocess as _sp
+            _o = _sp.run(["lsof", "--", str(self.db_path)],
+                         capture_output=True, text=True, timeout=5)
+            print("[lock-diag] lsof:\n" + _o.stdout[-600:], flush=True)
+        except Exception as e:
+            print(f"[lock-diag] lsof 失败: {e}", flush=True)
+        try:
+            import sqlite3 as _sq
+            _c = _sq.connect(str(self.db_path), timeout=1,
+                             isolation_level=None)
+            try:
+                _c.execute("BEGIN IMMEDIATE")
+                _c.execute("ROLLBACK")
+                print("[lock-diag] 外部写锁试探: FREE", flush=True)
+            except Exception as e2:
+                print(f"[lock-diag] 外部写锁试探: LOCKED ({e2})", flush=True)
+            finally:
+                _c.close()
+        except Exception as e:
+            print(f"[lock-diag] 写锁试探失败: {e}", flush=True)

@@ -1,6 +1,6 @@
 """E2E-APPR-1：app 待处理页就地批准 → 自动合并 全链路验证。
 
-不依赖真实主机/飞书/生产库：
+不依赖真实主机/生产库：
 - 临时 sqlite 库（/tmp 下，跑完即弃）
 - 本地 bare origin + 本地克隆模拟中心仓
 - 假 ssh = 本地 subprocess（同一台机器，命令语义与远端一致）
@@ -162,7 +162,7 @@ log("APPROVED_STATE", f"MR status={row['status']} approved_by={row['approved_by'
 api.terminate()
 
 # ---------- merge_gate tick：G1.5 → candidate → S0 → merged ----------
-gate = MergeGate(L, bot=None, notify=lambda t: log("GATE", t),
+gate = MergeGate(L, notify=lambda t: log("GATE", t),
                  ssh=fake_ssh, bridges={"local": FakeBridge()})
 gate.tick()
 

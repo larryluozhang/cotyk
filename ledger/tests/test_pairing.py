@@ -270,6 +270,33 @@ class PairingApiTest(unittest.TestCase):
                 os.environ[k] = v
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_request_base_rejects_loopback(self):
+        """_request_base 拒绝 loopback Host（2026-12-06 mi-9 配对实证）：
+        客户端经本地转发/隧道连入时 Host=127.0.0.1/localhost，派生给客户端
+        会让 bridge-proxy 打向客户端本机即死——必须回落（返回 "" 走 env）。"""
+        from ledger.pairing_api import _request_base
+
+        class _Url:
+            scheme = "http"
+
+        class _Req:
+            def __init__(self, host):
+                self.url = _Url()
+                self.headers = {"host": host} if host else {}
+
+        # loopback 一律拒绝 → ""（回落 LEDGER_PUBLIC_URL）
+        for h in ("127.0.0.1:9300", "127.0.0.1", "localhost:9300",
+                  "localhost", "::1:9300", "0.0.0.0:9300"):
+            self.assertEqual(_request_base(_Req(h)), "", f"loopback {h} 应拒绝")
+        # 正常 Host 按 Host 派生
+        self.assertEqual(_request_base(_Req("100.111.255.71:9300")),
+                         "http://100.111.255.71:9300")
+        self.assertEqual(_request_base(_Req("192.168.2.146:9300")),
+                         "http://192.168.2.146:9300")
+        # 无 Host → ""
+        self.assertEqual(_request_base(_Req("")), "")
+        self.assertEqual(_request_base(None), "")
+
     def test_full_lifecycle_over_http(self):
         # 1. 管理台生成 family realm 的 client 码
         r = self.client.post("/api/v1/pairing/sessions", json={

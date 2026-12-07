@@ -26,10 +26,30 @@ def run_script(*args: str, env_extra: dict | None = None,
                stdin: str = "") -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env.update(env_extra or {})
+    # 门禁/CI 环境鲁棒性（2026-12-02 G0 返工）：脚本输出含中文（步骤名/
+    # 提示），text=True 默认按 locale.getpreferredencoding() 解码——在
+    # LANG/LC_ALL 未设的验证机上退化为 ASCII → UnicodeDecodeError
+    # （test_dry_run_worker_skips_hub_steps / test_worker_role_needs_no_ports
+    # 历史红因）。显式 utf-8 解码 + 子进程 LC_ALL=C.UTF-8，与机器 locale
+    # 解耦。dry-run 用例本质非交互，补 --non-interactive 消除 tty 差异。
+    env.setdefault("LC_ALL", "C.UTF-8")
     return subprocess.run(
-        ["bash", str(SCRIPT), *args],
-        input=stdin, capture_output=True, text=True, env=env, timeout=120,
+        ["bash", str(SCRIPT), "--non-interactive", *args],
+        input=stdin, capture_output=True, text=True, encoding="utf-8",
+        env=env, timeout=120,
     )
+
+
+def free_ports(n: int = 2) -> list:
+    """预占再释放拿 n 个空闲端口（避免与其他进程/并行测试撞固定端口）。"""
+    socks = [socket.socket() for _ in range(n)]
+    try:
+        for s in socks:
+            s.bind(("127.0.0.1", 0))
+        return [s.getsockname()[1] for s in socks]
+    finally:
+        for s in socks:
+            s.close()
 
 
 def test_help_prints_usage():
@@ -49,8 +69,9 @@ def test_dry_run_hub_prints_all_steps():
     """--dry-run 只打印不执行：hub 全流程步骤齐全，且不写任何文件。"""
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)
-        env = {"HOME": str(home), "LEDGER_PORT": "19322",
-               "REGISTRY_PORT": "19422"}
+        lp, rp = free_ports()
+        env = {"HOME": str(home), "LEDGER_PORT": str(lp),
+               "REGISTRY_PORT": str(rp)}
         p = run_script("--dry-run", "--role", "hub", "--host", "testhub",
                        "--no-registry", env_extra=env)
         assert p.returncode == 0, p.stderr
@@ -67,9 +88,10 @@ def test_dry_run_hub_prints_all_steps():
 
 
 def test_dry_run_worker_skips_hub_steps():
+    lp, rp = free_ports()
     p = run_script("--dry-run", "--role", "worker", "--host", "n1",
-                   env_extra={"LEDGER_PORT": "19323",
-                              "REGISTRY_PORT": "19423"})
+                   env_extra={"LEDGER_PORT": str(lp),
+                              "REGISTRY_PORT": str(rp)})
     assert p.returncode == 0, p.stderr
     assert "只装桥" in p.stdout
     assert "克隆账本" not in p.stdout
@@ -84,7 +106,7 @@ def test_occupied_port_fails_precheck():
     try:
         p = run_script("--dry-run", "--role", "hub",
                        env_extra={"LEDGER_PORT": str(port),
-                                  "REGISTRY_PORT": "19424"})
+                                  "REGISTRY_PORT": str(free_ports(1)[0])})
         assert p.returncode != 0
         assert "已被占用" in p.stderr
     finally:
@@ -95,8 +117,9 @@ def test_systemd_unit_command_generation():
     """systemd_unit 生成的单元：ExecStart/Environment/Restart=always 正确。"""
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)
-        env = {"HOME": str(home), "LEDGER_PORT": "19325",
-               "REGISTRY_PORT": "19425"}
+        lp, rp = free_ports()
+        env = {"HOME": str(home), "LEDGER_PORT": str(lp),
+               "REGISTRY_PORT": str(rp)}
         p = run_script("--dry-run", "--role", "hub", "--host", "h",
                        "--no-registry", env_extra=env)
         assert p.returncode == 0, p.stderr
@@ -106,7 +129,7 @@ def test_systemd_unit_command_generation():
         assert "cotyk-inbox.service" in out
         assert "cotyk-registry.service" in out
         # 端口注入正确
-        assert "19325" in out and "19425" in out
+        assert str(lp) in out and str(rp) in out
 
 
 def test_idempotent_skip_messages():
@@ -118,8 +141,9 @@ def test_idempotent_skip_messages():
         (home / "git-repos" / "task-ledger.git").mkdir(parents=True)
         (tl / "data").mkdir()
         (tl / "data" / "runner.json").write_text("{}")
-        env = {"HOME": str(home), "LEDGER_PORT": "19326",
-               "REGISTRY_PORT": "19426"}
+        lp, rp = free_ports()
+        env = {"HOME": str(home), "LEDGER_PORT": str(lp),
+               "REGISTRY_PORT": str(rp)}
         p = run_script("--dry-run", "--role", "hub", "--host", "h",
                        "--no-registry", env_extra=env)
         assert p.returncode == 0, p.stderr
@@ -132,8 +156,9 @@ def test_admin_token_not_created_in_dry_run():
     """dry-run 不生成 admin token（敏感文件守卫）。"""
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)
-        env = {"HOME": str(home), "LEDGER_PORT": "19327",
-               "REGISTRY_PORT": "19427"}
+        lp, rp = free_ports()
+        env = {"HOME": str(home), "LEDGER_PORT": str(lp),
+               "REGISTRY_PORT": str(rp)}
         run_script("--dry-run", "--role", "hub", "--host", "h",
                    "--no-registry", env_extra=env)
         assert not (home / "task-ledger" / "data" / "admin.token").exists()

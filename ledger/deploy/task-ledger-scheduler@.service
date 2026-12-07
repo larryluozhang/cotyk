@@ -1,0 +1,20 @@
+# task-ledger realm 调度器模板单元（ADR-REALM §7-6）
+# %i = realm 名（data/realms/<realm>/），default realm 沿用既有独立单元不动。
+# 安装（见 deploy/README.md「realm 调度器」一节）：
+#   cp deploy/task-ledger-scheduler@.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now task-ledger-scheduler@family
+[Unit]
+Description=task-ledger scheduler (%i realm)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/task-ledger
+Environment=LEDGER_DATA_DIR=%h/task-ledger/data
+ExecStart=%h/task-ledger/.venv/bin/python -m ledger.runner --config %h/task-ledger/data/realms/%i/runner.json
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

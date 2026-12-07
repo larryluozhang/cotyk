@@ -239,7 +239,7 @@ class G15LlmReviewE2E(unittest.TestCase):
         return t, aid, mr_id
 
     def _gate(self):
-        gate = MergeGate(self.L, bot=None, notify=self._notices.append,
+        gate = MergeGate(self.L, notify=self._notices.append,
                          ssh=_Local(self.wt).ssh, bridges={})
         gate._wt_path = lambda att: self.diff_cwd   # 采集目录兜底
         # candidate 管道 merge --no-ff 取的是工人分支（bridge/*）——

@@ -7,6 +7,7 @@
 纯 stdlib unittest，pytest 亦可收集。
 """
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -18,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from ledger import auth as ledger_auth
 from ledger.core import Ledger
 
-NAV_AREAS = ("总览", "主机目录", "授权管理", "验收器", "设置")
+NAV_AREAS = ("总览", "主机目录", "授权管理", "验收器", "模型提供方", "设置")
 
 
 class CpWebAdminTest(unittest.TestCase):
@@ -27,6 +28,9 @@ class CpWebAdminTest(unittest.TestCase):
         self.db = Path(self.tmp) / "ledger.db"
         self._old_env = os.environ.get("LEDGER_DB")
         os.environ["LEDGER_DB"] = str(self.db)
+        # 凭证加密密钥落临时目录，避免 data/cred.key 污染仓库
+        self._old_data_dir = os.environ.get("LEDGER_DATA_DIR")
+        os.environ["LEDGER_DATA_DIR"] = self.tmp
         self.led = Ledger(self.db)
         ledger_auth.migrate_up(self.led.conn)
         # 签发长期 dispatcher token（owner 走 P0 过渡凭证）
@@ -46,6 +50,10 @@ class CpWebAdminTest(unittest.TestCase):
             os.environ.pop("LEDGER_DB", None)
         else:
             os.environ["LEDGER_DB"] = self._old_env
+        if self._old_data_dir is None:
+            os.environ.pop("LEDGER_DATA_DIR", None)
+        else:
+            os.environ["LEDGER_DATA_DIR"] = self._old_data_dir
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _auth(self):
@@ -142,6 +150,107 @@ class CpWebAdminTest(unittest.TestCase):
                                       "role": "superuser"},
                                 headers=self._auth())
         self.assertEqual(resp.status_code, 400)
+
+    # ---------- 模型提供方（凭证控制面 B 期 · 管理台 UI） ----------
+
+    CRED_VIEW_IDS = ("view-providers", "cred-new", "cred-reload", "cred-list",
+                     "cred-form", "cred-form-title", "cred-form-error",
+                     "cred-name", "cred-backend", "cred-base-url",
+                     "cred-token", "cred-models", "cred-provider-key",
+                     "cred-save", "cred-cancel", "cred-grants-card",
+                     "cred-grants-list", "cred-grants-count")
+
+    def test_cred_view_elements_present(self):
+        html = self.client.get("/admin").text
+        self.assertIn('<button data-view="providers" data-cap="admin.ops">',
+                      html)
+        self.assertIn('<section id="view-providers" class="hidden">', html)
+        for elem_id in self.CRED_VIEW_IDS:
+            self.assertIn('id="%s"' % elem_id, html)
+        # 后端下拉三选一
+        for backend in ("kimi", "codex", "claude"):
+            self.assertIn('<option value="%s">%s</option>' % (backend, backend),
+                          html)
+        # token 输入永不回显真值：password 类型 + 留空不改占位符
+        token_input = re.search(r"<input id=\"cred-token\"[^>]*>", html).group(0)
+        self.assertIn('type="password"', token_input)
+        self.assertIn("已配置，留空不改", html)
+
+    def test_cred_view_productization_affordances(self):
+        """不懂配置文件的客户可自助配完：刷新入口、授权计数、格式示例。"""
+        html = self.client.get("/admin").text
+        # 列表刷新按钮（改完配置不必手动刷浏览器）
+        self.assertIn('id="cred-reload"', html)
+        # 授权面板即时计数（勾一个不用靠 toast 猜有没有生效）
+        self.assertIn('id="cred-grants-count"', html)
+        # 模型格式示例：kimi 要 kimi-code/k3；codex 可 auto:codex
+        self.assertIn("kimi-code/k3", html)
+        self.assertIn("auto:codex", html)
+        # provider_key 选填提示
+        self.assertIn("留空自动生成", html)
+        # 模型输入框是 textarea，且必须吃到与 input 同一套深色样式
+        self.assertIn('<textarea id="cred-models"', html)
+        self.assertRegex(html, r"input,select,textarea\{background:#121417")
+        # 授权复选框沿用既有 .host-checks 布局（不裸排 label）
+        self.assertIn('class="host-checks"', html)
+
+    def test_cred_view_handles_endpoints(self):
+        html = self.client.get("/admin").text
+        self.assertIn("/api/v1/admin/llm-credentials", html)
+        self.assertIn("/api/v1/admin/registry/bridges", html)
+        # 授权键必须取 route（桥拉取按 route 比对授权）；桥清单缓存须有声明
+        self.assertIn("let credBridges = [];", html)
+        self.assertIn("b.route || b.bridge_id", html)
+        for act in ("probe", "grants", "edit", "del"):
+            self.assertIn('data-act="%s"' % act, html)
+
+    def test_llm_credentials_api_roundtrip(self):
+        secret = "sk-ui-roundtrip-secret-0001"
+        created = self.client.post("/api/v1/admin/llm-credentials", json={
+            "name": "UI 测试", "backend": "kimi",
+            "base_url": "https://api.example.com/v1", "auth_token": secret,
+            "models": ["kimi-code/k3"]}, headers=self._auth())
+        self.assertEqual(created.status_code, 200, created.text)
+        cred_id = created.json()["cred_id"]
+        self.assertNotIn(secret, created.text)
+        self.assertTrue(created.json()["auth_token_configured"])
+        self.assertEqual(created.json()["auth_token_tail"], "0001")
+
+        listed = self.client.get("/api/v1/admin/llm-credentials",
+                                 headers=self._auth())
+        self.assertEqual(listed.json()["count"], 1)
+        self.assertNotIn(secret, listed.text)
+        self.assertNotIn("auth_token_enc", listed.text)
+
+        # token 留空 = 不改
+        updated = self.client.put("/api/v1/admin/llm-credentials/%s" % cred_id,
+                                  json={"name": "改名", "auth_token": ""},
+                                  headers=self._auth())
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["name"], "改名")
+        self.assertEqual(updated.json()["auth_token_tail"], "0001")
+
+        # 授权即时保存
+        granted = self.client.post(
+            "/api/v1/admin/llm-credentials/%s/grants" % cred_id,
+            json={"bridge_id": "bridge-a", "decision": "allow"},
+            headers=self._auth())
+        self.assertEqual(granted.status_code, 200, granted.text)
+        grants = self.client.get(
+            "/api/v1/admin/llm-credentials/%s/grants" % cred_id,
+            headers=self._auth()).json()["grants"]
+        self.assertEqual([g["bridge_id"] for g in grants if g["decision"] == "allow"],
+                         ["bridge-a"])
+
+        # 校验错误原样可展示
+        bad = self.client.post("/api/v1/admin/llm-credentials", json={
+            "name": "x", "backend": "kimi", "base_url": "not-a-url",
+            "auth_token": "12345678", "models": ["a"]}, headers=self._auth())
+        self.assertEqual(bad.status_code, 400)
+        self.assertIn("http(s)://", bad.json()["detail"])
+
+        # 未认证拒绝
+        self.assertEqual(self.client.get("/api/v1/admin/llm-credentials").status_code, 401)
 
 
 if __name__ == "__main__":

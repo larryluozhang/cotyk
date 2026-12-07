@@ -42,9 +42,16 @@ CREATE TABLE IF NOT EXISTS realm_token_bindings (
 )"""
 
 DEFAULT_REALM_DISPLAY = "默认"
-ADMIN_CAPABILITIES = ("admin.ops", "task.dispatch", "task.schedule",
-                      "task.cancel", "task.delegate", "plan.submit",
-                      "plan.approve")
+# ADR-REALM-v1 M5 收官：realm Owner 能力包 = 显式 capability_grants
+# （task.dispatch/task.read/write/approval.*/pairing.create，scope=realm:<id>）。
+# admin.ops 不再进 realm 管理员包——全局管理面（realm 清单/桥管理/
+# config reload）对 realm token 关闭是 fence 终态语义，非补偿闸；
+# family realm 的记账派单/审批/建本 realm 配对码全部由本包显式覆盖，
+# 无缝续跑。default realm 存量根 dispatcher grant（owner 全量包）不动。
+ADMIN_CAPABILITIES = ("task.dispatch", "task.schedule", "task.cancel",
+                      "task.delegate", "plan.submit", "plan.approve",
+                      "task.read", "write",
+                      "approval.read", "approval.decide", "pairing.create")
 
 
 class RealmProvisionError(RuntimeError):
@@ -146,12 +153,16 @@ def provision_realm(router: RealmDatabaseRouter, name: str, *,
         if admin_token:
             result.update(ensure_realm_admin_token(router, realm_id))
         _register_realm_state(router, realm_id, display)
+        _attach_scheduler_report(router, realm_id, result)
         return result
 
     db_path = router.realm_db_path(realm_id)
     if db_path.exists():
         raise RealmProvisionError(
-            f"realm 库文件已存在但未注册: {db_path}（先排查残留）")
+            f"realm 库文件已存在但未注册: {db_path}。"
+            f"修复指引——若为既有合法 realm：realms.json 补 "
+            f'{{"{realm_id}":{{"realm_epoch":1}}}} 后重跑 provision 走幂等补全；'
+            f"若确为残留请先归档（mv {db_path.parent} data/backups/）")
 
     # 1. 全量迁移初始化新 realm 库（schema + realm 戳触发器 + plan/session…）
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -200,7 +211,22 @@ def provision_realm(router: RealmDatabaseRouter, name: str, *,
               "realm_display": display}
     if admin_token:
         result.update(ensure_realm_admin_token(router, realm_id))
+    _attach_scheduler_report(router, realm_id, result)
     return result
+
+
+def _attach_scheduler_report(router: RealmDatabaseRouter, realm_id: str,
+                             result: dict) -> None:
+    """provision 收尾：调度器实例保障（runner.json 骨架 + systemd 拉起/
+    纳管 + 健康验证）。任何失败不阻断 provision——细节进 result["scheduler"]
+    报告（ADR-REALM §7-6 自动化段；family 手工实例由纳管逻辑识别）。"""
+    try:
+        from ledger.realm_scheduler import ensure_realm_scheduler
+        result["scheduler"] = ensure_realm_scheduler(router, realm_id)
+    except Exception as exc:  # 双保险：本函数自身也不该炸 provision
+        result["scheduler"] = {"realm_id": realm_id, "action": "error",
+                               "error": f"{type(exc).__name__}: {exc}",
+                               "warnings": []}
 
 
 def _register_realm_state(router: RealmDatabaseRouter, realm_id: str,
@@ -274,11 +300,33 @@ def _create_realm_grant(conn: sqlite3.Connection, realm_id: str,
                         token: str) -> dict:
     """realm 管理员 grant：token 存 sha256，realm_id 落库（跨 realm 拒绝的
     判定源）。直接写表而非走 auth.create_grant——后者的 DEFAULT realm
-    常量会把 grant 钉在 default realm。"""
+    常量会把 grant 钉在 default realm。
+
+    M5 幂等补齐：既有 grant 的 capability 缺 M5 新增能力（task.read/
+    write/approval.*/pairing.create）时原位补齐——family realm 的
+    Owner 能力包迁移由本函数承担（provision 幂等重开即触发），
+    家人的记账派单/审批/建本 realm 配对码无缝续跑。"""
     from ledger import auth as _la
     grant_id = f"grant-{secrets.token_hex(6)}"
     principal_id = f"dispatcher:{realm_id}-admin"
     now = _now()
+    existing = conn.execute(
+        "SELECT grant_id, capability FROM capability_grants"
+        " WHERE principal_id=? AND revoked_at IS NULL"
+        " ORDER BY created_at DESC LIMIT 1", (principal_id,)).fetchone()
+    if existing:
+        caps = set(json.loads(existing["capability"]))
+        missing = [c for c in ADMIN_CAPABILITIES if c not in caps]
+        if missing:
+            conn.execute(
+                "UPDATE capability_grants SET capability=?"
+                " WHERE grant_id=?",
+                (json.dumps(sorted(caps | set(ADMIN_CAPABILITIES))),
+                 existing["grant_id"]))
+            conn.commit()
+        return {"grant_id": existing["grant_id"],
+                "principal_id": principal_id,
+                "backfilled": missing or None}
     conn.execute(
         "INSERT INTO capability_grants (grant_id, principal_id,"
         " principal_type, issuer_principal_id, capability,"

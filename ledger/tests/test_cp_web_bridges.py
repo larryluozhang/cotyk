@@ -154,7 +154,7 @@ class CpWebBridgeTest(unittest.TestCase):
                 patch.object(bridge_admin, "_health_recheck") as recheck, \
                 patch.object(bridge_admin.threading, "Thread") as thread:
             thread.return_value.start.side_effect = lambda: recheck(
-                str(self.db), "146:claude", "legacy_bridge:dispatcher", 1)
+                str(self.db), "146:claude", "dispatcher:app-main", 1)
             response = self.client.post("/admin/bridges/146:claude/restart", headers=self.auth(),
                                         json={"confirm_route": "146:claude", "confirm": True})
         self.assertEqual(response.status_code, 200, response.text)
@@ -166,7 +166,9 @@ class CpWebBridgeTest(unittest.TestCase):
         self.assertEqual(event["aggregate_id"], "146:claude")
         self.assertEqual(payload["result"], "restarted")
         self.assertEqual(payload["pre_attempt_ids"], [attempt_id])
-        self.assertEqual(payload["actor"], "legacy_bridge")
+        # ADR-REALM-v1 M5：legacy_bridge 全权映射退役——审计 actor 归因为
+        # grant 真实 principal（dispatcher:app-main），不再坍缩。
+        self.assertEqual(payload["actor"], "dispatcher:app-main")
         self.assertEqual(response.json()["audit_event_id"], event["event_id"])
 
     def test_dispatched_task_is_also_guarded(self):
@@ -288,6 +290,34 @@ class CpWebBridgeTest(unittest.TestCase):
         with patch.object(bridge_admin.subprocess, "run", return_value=completed) as run:
             bridge_admin._run_restart(["systemctl", "--user", "restart", "claude-bridge"])
         self.assertFalse(run.call_args.kwargs["shell"])
+
+    def test_offline_bridge_marks_capability_stale(self):
+        # 桥健康检查失败 → runner_model_capabilities status=stale
+        # （桥下线不显示可用，评审 P1-2）；恢复上报自动回 active。
+        from ledger import model_pool as mp
+        mp.record_runner_capabilities(
+            self.ledger.conn, "mac:claude",
+            [{"model_id": "sonnet", "available": True, "source": "declared"}])
+        self.ledger.conn.commit()
+        # 模拟桥离线：snapshot 返回 offline（ping 失败）
+        with patch.object(bridge_admin, "make_client",
+                          return_value=FakeBridge(online=False)):
+            snapshot = bridge_admin.bridge_snapshot(
+                "mac", {"base": "http://mac:9100", "token_file": "bridge.token"})
+        self.assertFalse(snapshot["online"])
+        row = self.ledger.conn.execute(
+            "SELECT status FROM runner_model_capabilities"
+            " WHERE runner_id='mac:claude' AND model_id='sonnet'").fetchone()
+        self.assertEqual(row["status"], "stale")
+        # 恢复上报 → 自动回 active
+        mp.record_runner_capabilities(
+            self.ledger.conn, "mac:claude",
+            [{"model_id": "sonnet", "available": True, "source": "declared"}])
+        self.ledger.conn.commit()
+        row = self.ledger.conn.execute(
+            "SELECT status FROM runner_model_capabilities"
+            " WHERE runner_id='mac:claude' AND model_id='sonnet'").fetchone()
+        self.assertEqual(row["status"], "active")
 
     def test_health_recheck_writes_online_event(self):
         with patch.object(bridge_admin, "bridge_snapshot", return_value={"online": True}):

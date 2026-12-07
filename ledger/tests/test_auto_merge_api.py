@@ -33,9 +33,25 @@ class AutoMergeApiTest(unittest.TestCase):
             capability=["admin.ops"])
         self.admin_token = ledger_auth.issue_capability_token(
             ledger.conn, grant["grant_id"])
-        dispatcher = ledger_auth.ensure_dispatcher_token(
-            Path(self.tmp.name), ledger.conn)
-        self.dispatcher_token = dispatcher["token"]
+        # ADR-REALM-v1 M5：dispatcher token 不再隐含全权——grant 须显式
+        # 携带能力。本套件钉两条线：(a) 无 admin.ops 的凭证 force 403；
+        # (b) 持 admin.ops 的 dispatcher 非 force 走业务闸（409）。
+        # 故 dispatcher grant 显式带 admin.ops（过 require_caps 闸），
+        # force 403 线由 test_force_requires_admin_capability_even_for_dispatcher
+        # 用显式无 admin.ops 的 capability token 钉（见该测试）。
+        disp_grant = ledger_auth.create_grant(
+            ledger.conn, principal_id="dispatcher:test",
+            principal_type="dispatcher",
+            capability=["admin.ops", "task.dispatch", "task.schedule"],
+            token="dtk_test_dispatcher")
+        self.dispatcher_token = "dtk_test_dispatcher"
+        # 无 admin.ops 的受限凭证（force 403 线专用）
+        limited_grant = ledger_auth.create_grant(
+            ledger.conn, principal_id="dispatcher:limited",
+            principal_type="dispatcher",
+            capability=["task.dispatch", "task.schedule"])
+        self.limited_token = ledger_auth.issue_capability_token(
+            ledger.conn, limited_grant["grant_id"])
         ensure_auto_merge_schema(ledger.conn)
         ledger.close()
         self.old_db = os.environ.get("LEDGER_DB")
@@ -105,11 +121,13 @@ class AutoMergeApiTest(unittest.TestCase):
                          ["canary_enable_rejected"])
 
     def test_force_requires_admin_capability_even_for_dispatcher(self):
+        # M5：force 需显式 admin.ops——无 admin.ops 的凭证（即使
+        # dispatcher 类型）一律 403，不再有过渡旁路。
         response = self._post({"enabled": True, "force": True},
-                              self.dispatcher_token)
+                              self.limited_token)
         self.assertEqual(response.status_code, 403, response.text)
         response = self._post({"enabled": False, "force": True},
-                              self.dispatcher_token)
+                              self.limited_token)
         self.assertEqual(response.status_code, 403, response.text)
         self.assertEqual(self._audits(), [])
 
@@ -169,10 +187,11 @@ class AutoMergeApiTest(unittest.TestCase):
         self.assertEqual(response.json()["canary_tiers"], ["low", "standard"])
 
     def test_canary_tiers_requires_admin_capability(self):
-        # 与 force 同级闸：dispatcher 过渡凭证不放行 tier 变更
+        # 与 force 同级闸：无 admin.ops 的凭证不放行 tier 变更（M5：
+        # dispatcher 过渡旁路退役，显式能力判定）。
         response = self._post({"enabled": False, "force": False,
                                "canary_tiers": "low,standard"},
-                              self.dispatcher_token)
+                              self.limited_token)
         self.assertEqual(response.status_code, 403, response.text)
         self.assertEqual(self._audits(), [])
 

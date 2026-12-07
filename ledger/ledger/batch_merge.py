@@ -156,7 +156,7 @@ def evaluate_batches(L, notify=None) -> None:
             _event(c, pid, "plan_batch_ready",
                    {"revision": rev, "mr_count": len(snap)})
             notify("[Plan %s 批量合并待审批] %d 个 MR 全过门禁，"
-                   "回复：批组 %s %s" % (pid, len(snap), pid, new_token))
+                   "请在 app 待审核区整批批准（app 就地审批）" % (pid, len(snap)))
 
 
 def approve_batch(prefix: str, token: str, actor: str = "app",

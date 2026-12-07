@@ -127,9 +127,29 @@ setInterval = (fn, ms) => {
 };
 """
         script = admin_script()
-        proc = subprocess.run(
-            [self.node, "-e", prefix + "\n" + initial + "\n" + script + "\n" + body],
-            capture_output=True, text=True, timeout=60)
+        # 脚本经临时文件传给 node：`node -e <超长脚本>` 会撞内核单参数
+
+        # 上限（E2BIG / Argument list too long，2026-12-06 146 实证）。
+
+        import tempfile as _tf, os as _os
+
+        with _tf.NamedTemporaryFile('w', suffix='.js', delete=False, encoding='utf-8') as _f:
+
+            _f.write(prefix + "\n" + initial + "\n" + script + "\n" + body)
+
+            _js_path = _f.name
+
+        try:
+
+            proc = subprocess.run(
+
+                [self.node, _js_path],
+
+                capture_output=True, text=True, timeout=60)
+
+        finally:
+
+            _os.unlink(_js_path)
         if proc.returncode != 0:
             self.fail("node 执行失败:\n" + proc.stderr[-4000:])
 

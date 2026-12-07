@@ -111,6 +111,35 @@ def _event(c: sqlite3.Connection, plan_id: str, event_type: str,
         occurred_at=now, recorded_at=now, payload=payload)
 
 
+def _contract_target(contract: dict) -> str:
+    """合同目标桥 route（host:backend），与 dispatch 路径同源。"""
+    host = (contract.get("host") or "").strip()
+    backend = (contract.get("backend") or "").strip()
+    return f"{host}:{backend}" if host and backend else host
+
+
+def _bridge_default_model(conn: sqlite3.Connection, contract: dict) -> str:
+    """从 bridge_registry 解析合同目标桥的 default_model。
+
+    ALLOWLIST 模式下 model=null 的 stage 必须解析 CLI 默认模型过白名单
+    （validate_model_request 入参 cli_default_model）；dispatch 路径由
+    dispatcher 内存 bridges 提供（dispatch._bridge_default_model），物化
+    路径无 dispatcher 上下文，改查 bridge_registry 表。2026-12-07 前未传
+    该参，allowlist 收紧（2026-12-06 owner-tighten）后所有无显式 model
+    的计划批准恒 ModelNotAllowed→500。
+    """
+    target = _contract_target(contract)
+    if not target or ":" not in target:
+        return ""
+    try:
+        row = conn.execute(
+            "SELECT default_model FROM bridge_registry WHERE bridge_id = ?",
+            (target,)).fetchone()
+    except Exception:
+        return ""
+    return (row[0] if row else "") or ""
+
+
 def materialize(plan: dict, db_path: str | Path | None = None, *,
                 conn: sqlite3.Connection | None = None) -> dict:
     """物化 plans + tasks + dependencies + snapshot + events。
@@ -133,6 +162,32 @@ def materialize(plan: dict, db_path: str | Path | None = None, *,
     contracts: dict[str, dict] = {}
     for s in stages:
         contracts[s["key"]] = compile_task_contract(plan, s)
+    # 模型池三层分离（2026-11-30）：plan 物化入口统一校验——stage 显式
+    # model 按合同 backend 过 Realm Policy（backend 只信合同不信客户端）。
+    # 校验连接：调用方 conn 或物化目标库；db_path 为空（内存库独立调用）
+    # 时跳过——物化主链路本就用同一 conn，校验不缺失。
+    _model_check_conn = conn
+    _own_check = False
+    if _model_check_conn is None and db_path and Path(str(db_path)).exists():
+        # 库文件不存在（首次物化即建库）时跳过预校验——新库必为 OPEN
+        # 默认策略，校验无对象；建库后派发入口仍逐一校验。
+        from ledger import db as _db_mod
+        _model_check_conn = _db_mod.connect(str(db_path), read_only=True)
+        _own_check = True
+    if _model_check_conn is not None:
+        try:
+            from ledger import model_pool as _model_pool
+            for key, contract in contracts.items():
+                _model_pool.validate_model_request(
+                    _model_check_conn,
+                    task_contract=contract,
+                    requested_model=contract.get("model") or "",
+                    execution_target=_contract_target(contract),
+                    cli_default_model=_bridge_default_model(
+                        _model_check_conn, contract))
+        finally:
+            if _own_check:
+                _model_check_conn.close()
     edges: list[tuple[str, dict]] = []  # (successor_key, dep)
     for s in stages:
         for dep in s.get("depends_on") or []:

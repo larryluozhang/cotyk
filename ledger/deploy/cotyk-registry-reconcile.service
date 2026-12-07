@@ -1,6 +1,6 @@
 # task-ledger 注册表 reconciliation 巡逻服务（FED-P0c ③，deck systemd user service）
 #
-# 仿 docs/feishu-dispatch.service / cotyk-registry.service 写法。
+# 仿 cotyk-registry.service 写法。
 # 只交付文件，不启用——启用是主控动作（灰度 D2：先 --dry-run 观察一轮无误报）。
 #
 # 安装（deck）：

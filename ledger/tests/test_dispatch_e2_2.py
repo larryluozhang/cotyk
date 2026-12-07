@@ -227,6 +227,14 @@ def test_dir_drift():
         d.tick()
         fb.finish("s1")
         d.tick()
+        # 空交付护栏（2026-11-18 FED-0）：busy→idle 首次不立即收卷，先 nudge
+        # 催交（上限 2 次），工人仍无提交才判 empty_delivery/DIRFT。模拟工人
+        # 被催后依然空停：每个 busy→idle 周期补一轮 finish+tick。
+        for _ in range(3):
+            if L.latest_attempt(t)["status"] != "running":
+                break
+            fb.finish("s1")
+            d.tick()
         att = L.latest_attempt(t)
         assert att["status"] == "failed", att["status"]
         kind = L.conn.execute(

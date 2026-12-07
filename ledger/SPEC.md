@@ -161,7 +161,7 @@ task 聚合事件（dependency_* / task_released）由 dag.record_event 写入�
 
 ## 计划审批流（T6a）
 
-Plan 从提交到批准到物化的闭环：**审批主入口在 app 待处理区（inbox 计划卡），飞书三命令为副通道，共享同一 approval_token**。
+Plan 从提交到批准到物化的闭环：**审批唯一入口在 app 待处理区（inbox 计划卡），共享同一 approval_token**（FEISHU-RETIRE：飞书三命令通道已退役）。
 
 ### 流程（文字版）
 ```
@@ -174,7 +174,7 @@ submit_plan(plan_json)
   └─ 否则 plan_reviewer.review_plan（shadow，可注入 LLM）
        → plan_validations(validator_type='llm_reviewer', gate='P1'，verdict=聚合)
   → status='awaiting_approval' + approval_token(32hex) 落行
-  → 发飞书审批卡 + events: plan_proposed / plan_reviewed / plan_awaiting_approval
+  → 发审批卡通知（app 待审核区操作）+ events: plan_proposed / plan_reviewed / plan_awaiting_approval
 
 approve_plan(prefix, token)   reject_plan(prefix, token, reason)   revise_plan(prefix, token, instruction)
   → token+status 校验           → status='rejected' + event + notify    → 作废 token、status 回 'proposed'
@@ -183,14 +183,14 @@ approve_plan(prefix, token)   reject_plan(prefix, token, reason)   revise_plan(p
   → status='materialized' + notify                                        等主控对话修订）
 ```
 
-### 飞书三命令（feishu_dispatch，与「派工：」同轮询/去重机制）
-- `批计划 P-XXXX {token}` → 物化入账，回复「✅ 计划已批准并物化：N 个任务入账」
-- `拒计划 P-XXXX {token} 原因` → status=rejected
-- `改计划 P-XXXX {token} 修改要求` → 回 proposed，作废 token
+### 审批命令（FEISHU-RETIRE：飞书三命令已退役，统一走 app）
+- 批准 → app 待审核区 `POST /api/v1/plans/{prefix}/action {action:approve}` → 物化入账
+- 拒绝 → app 待审核区 `POST /api/v1/plans/{prefix}/action {action:reject, reason}` → status=rejected
+- 要求修改 → app 待审核区 `POST /api/v1/plans/{prefix}/action {action:revise, reason}` → 回 proposed，作废 token
 
 ### app API（ledger/api.py）
 - `GET /api/v1/inbox`：新增 `kind='plan_approval'` 条目（plans status='awaiting_approval'：plan_prefix / objective / mode / risk / stage_count / gate_overall / reviewer_verdict / findings 计数 / approval_token）。
-- `POST /api/v1/plans/{prefix}/action`：body `{action: approve|reject|revise, token, reason?}`，与飞书同一 plan_flow 函数。不改现有 `/approve`（MR 级）语义。
+- `POST /api/v1/plans/{prefix}/action`：body `{action: approve|reject|revise, token, reason?}`，审批走 plan_flow 同一函数。不改现有 `/approve`（MR 级）语义。
 
 ### CLI
 - `python3 scripts/plan_submit.py --plan plan.json [--db PATH]`：提交计划并打印审批卡；0 成功 / 1 失败。
@@ -201,7 +201,7 @@ approve_plan(prefix, token)   reject_plan(prefix, token, reason)   revise_plan(p
 ### 实现注记
 - gate 与 compiler 的 depends_on 形状差异（str vs {stage,condition}）由 plan_flow._gate_view 在评估前转换，落库/物化用 compiler 形状。
 - approve_plan 在 `BEGIN IMMEDIATE` 后校验 token/status，审批记录与物化共享连接和事务；compiler 用 SAVEPOINT 原地更新占位行，任何失败整体回滚，原 token 可重批。提交期 events 永不删除，plan_proposed/plan_materialized 均按聚合 MAX+1 追加；重复批准幂等返回已有映射。
-- notify 可注入（测试禁真飞书）；reviewer LLM 可注入（禁真网关）；ssh 探测在测试中 mock。
+- notify 可注入（测试禁真发）；reviewer LLM 可注入（禁真网关）；ssh 探测在测试中 mock。
 
 ### v1 明确不做
 token 过期、批量 merge 审批（=T6b）、计划级自动执行（批准后仅物化，派单仍走既有调度）。

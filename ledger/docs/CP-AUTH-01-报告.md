@@ -46,7 +46,7 @@ LEDGER_DB=~/task-ledger/data/task-ledger.db \
 
 ## 5. 遗留事项（不在本单）
 
-1. `dispatch_nl`（飞书自然语言派工）通道接同一 token 闸；
+1. `dispatch_nl`（自然语言派工）通道接同一 token 闸；
 2. mac/146 现场 worker 私钥盘点（清单 §2.2/2.4）；
 3. AGENTS.md 派工 SOP 补鉴权说明（全局文件，主控改）；
 4. app 双端接入 Bearer（长期 token 或短期 token 换发）；

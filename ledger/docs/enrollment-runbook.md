@@ -134,7 +134,7 @@ python3 scripts/registry_reconcile.py --dry-run   # 未注册集合应为空
 ## 三、灰度衔接
 
 - D2：启用 reconcile timer（`deploy/cotyk-registry-reconcile.{service,timer}`，
-  15min 一轮；启用是主控动作，先 `--dry-run` 观察一轮无误报再开飞书告警）。
+  15min 一轮；启用是主控动作，先 `--dry-run` 观察一轮无误报再开告警）。
 - D7：注册表心跳全绿、无幽灵注册后，把"注册在表"接入 `ledger/contract_preflight.py`。
 - 二期：① app 首连自动注册（签名注册链路）替代本 runbook 的人工步骤；
   届时本文件保留为 ad-hoc 桥应急登记手册。

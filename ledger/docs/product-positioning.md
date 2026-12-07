@@ -36,7 +36,7 @@ high-risk——我们消灭的是"逐步确认"劣形态，强化的是"例外�
 ## 架构分层（修正 GPT 的"四件平级"划分）
 
 ```
-体验层    App（Android/macOS/Windows）+ OpenClaw/飞书/API（可替换入口）
+体验层    App（Android/macOS/Windows）+ OpenClaw/API（可替换入口）
 控制层    Task Ledger（Plan/合同/Capability 授权/调度/预算/门禁/恢复/事件）★内核
 执行层    COTYK Bridge（身份/会话/Worktree/Sandbox/Harness Adapter/用量证据）★内核
 语境层    Memos/项目文档/ADR（ContextProvider——知识增强，不拥有任务状态真相）
@@ -62,7 +62,7 @@ high-risk——我们消灭的是"逐步确认"劣形态，强化的是"例外�
 
 ## 权限与经济模型要点（CP-AUTH-01 落地中）
 
-- 发现≠授权≠执行：--help/SOP/飞书入口只做能力发现，授权唯一裁判=账本。
+- 发现≠授权≠执行：--help/SOP/app 入口只做能力发现，授权唯一裁判=账本。
 - 五类 Principal（owner/dispatcher/worker/bridge_host/service）；Dispatcher 可提
   plan.draft/submit，task.dispatch 永远归 Scheduler。
 - 分期铁律：token 堵口（P0）→ capability_grants（P1）→ **admin 应急 API 必须先于关
@@ -71,7 +71,7 @@ high-risk——我们消灭的是"逐步确认"劣形态，强化的是"例外�
 
 ## 产品化准入（CP-IND-01 执行中）
 
-Dependency Independence D1-D8 拔插矩阵；最高标准：无 OpenClaw/Memos/Unwalled/飞书/
+Dependency Independence D1-D8 拔插矩阵；最高标准：无 OpenClaw/Memos/Unwalled/
 zcode 的全新用户，最小组合（App+Ledger+Bridge+1 CLI+1 模型+1 Git）走通
 Plan→Dispatch→Execute→Verify→Delivery。过不了不算产品化。
 

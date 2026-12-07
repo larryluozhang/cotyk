@@ -130,7 +130,9 @@ EXIT_REASON_MAP = {
 # stderr 关键词 → failure_class（小写匹配）
 KEYWORD_MAP = (
     (("quota", "rate limit", "429", "insufficient_credit", "usage_limit",
-      "额度"), "quota_exhausted", "integration", 0.8),
+      "额度", "no active model quota", "models exhausted", "rate-limited",
+      "insufficient_quota", "shim error", "no candidate model"),
+     "quota_exhausted", "integration", 0.8),
     (("websocket", "bridge", "disconnect", "abort", "connection refused"),
      "bridge_unavailable", "integration", 0.7),
     (("空交付", "no commits", "no changes", "未执行合同", "empty delivery"),
@@ -359,7 +361,7 @@ class ShadowRecoveryController:
             actual = self._actual_decision(fr["task_id"], fr["failure_id"])
             shadow = SHADOW_DECISIONS[fr["failure_class"]]
             # unobserved 也标记 diff_reported：任务此后无决策可对比是终态事实，
-            # 不需要每 tick 重复计入（2026-11-18 飞书每 20s 刷 unobserved=101 噪音根因）
+            # 不需要每 tick 重复计入（2026-11-18 通知每 20s 刷 unobserved=101 噪音根因）
             self.L.conn.execute(
                 "UPDATE failure_records SET diff_reported=1 WHERE failure_id=?",
                 (fr["failure_id"],))

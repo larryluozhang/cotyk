@@ -165,7 +165,7 @@ def test_plain_reuse_meta_cwd():
         rc, out = g.ssh("local", g._diff_cmd(str(wt), names_only=True))
         assert rc == 0 and "feature.txt" in out
         # merge_gate 侧解析 + 分支兜底
-        mg = MergeGate(L, None, notify=lambda t: notes.append(t),
+        mg = MergeGate(L, notify=lambda t: notes.append(t),
                        ssh=make_local_ssh(), bridges={"h": bridge})
         att = L.get_attempt(aid)
         assert mg._wt_path(att) == str(wt)

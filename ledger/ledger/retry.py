@@ -79,6 +79,11 @@ class RetryManager:
         # 保持现场等 hold_until 到期由调度器复活
         if self.recovery is not None and self.recovery.hold_active(task_id):
             return
+        # 上游已解决（2026-12-05 cancel-cascade-cleanup）：owner 直修直合 main
+        # 后标记任务，自动返工循环立即停止——修复已入库，再派 attempt 只会
+        # 产出过时 MR 无限循环（c0a5729f/f257edb4/8afdbefb 实证）。
+        if self.upstream_resolved(task_id):
+            return
         # Persist the concrete rejection before budget/cap gates.  Stopping the
         # retry loop must not leave a stale empty_delivery prompt as guidance.
         # Retry Budget 闸：重试份额耗尽 → 停止自动返工，保留现场转人工
@@ -116,9 +121,15 @@ class RetryManager:
         # FIX-20261121-10：stale（人工召回/清障杀掉的尸体 attempt）不计入上限——
         # 否则昨夜churn产生的stale会把 n_attempts 顶穿 max_attempts，任务永久
         # 卡死无法重派（P0-2 9次attempt绝大多数stale实证）。
-        n_attempts = self.L.conn.execute(
-            "SELECT COUNT(*) c FROM attempts WHERE task_id=? AND status != 'stale'",
-            (task_id,)).fetchone()["c"]
+        # 2026-12-04：基础设施故障（额度耗尽/网关限流/桥不可达）的 attempt
+        # 同样不计入上限——否则网关 429 一轮就能把 3 次预算烧光，任务永远
+        # blocked，而"修额度分类"的任务本身也烧在其中（死锁实证）。
+        from .recovery import infra_attempt_ids
+        _infra = infra_attempt_ids(self.L.conn)
+        _rows = self.L.conn.execute(
+            "SELECT attempt_id FROM attempts WHERE task_id=? AND status != 'stale'",
+            (task_id,)).fetchall()
+        n_attempts = sum(1 for r in _rows if r["attempt_id"] not in _infra)
         max_attempts = int(contract.get("max_attempts", 3))
         if n_attempts >= max_attempts:
             self.session_allocator.transition_task_guarded(task_id, "blocked", actor_type="dispatcher",
@@ -251,11 +262,115 @@ class RetryManager:
             if self.L.get_task(task_id)["status"] == "cancel_requested":
                 self.session_allocator.transition_task_guarded(task_id, "cancelled", actor_type=actor,
                                        payload={"cancel_reason": reason})
+            self._cascade_cleanup(task_id, reason=reason, actor=actor)
             return self.L.get_task(task_id)["status"]
         # 未派出/阻塞/失败/待返工：直接取消
         self.session_allocator.transition_task_guarded(task_id, "cancelled", actor_type=actor,
                                payload={"cancel_reason": reason})
+        self._cascade_cleanup(task_id, reason=reason, actor=actor)
         return "cancelled"
+
+    # ---------- 取消级联清理（2026-12-05 backlog/cancel-cascade-cleanup） ----------
+    def cancel_cascade(self, task_id: str, *, reason: str = "user_request",
+                       actor: str = "human") -> None:
+        """级联清理公开入口：无桥实例（app 进程直连库）也能执行 MR revoke /
+        rework_feedback 清理 / 审计；桥侧停会话仅在有 bridge 时生效。"""
+        self._cascade_cleanup(task_id, reason=reason, actor=actor)
+
+    def _cascade_cleanup(self, task_id: str, *, reason: str, actor: str) -> None:
+        """cancel 后级联：停会话（桥侧 :delete）→ revoke open/approved MR
+        → 清 rework_feedback → 幂等审计事件。逐项 try/except 隔离：
+        单项失败不阻断其余清理与任务取消本身；全部动作写 events 留痕。
+        inbox 卡无显式清理——投影随任务终态（TERMINAL_TASK_STATES 过滤）
+        自然消失。"""
+        from .observability import write_event
+        stopped = self._stop_attempt_sessions(task_id)
+        revoked = self._revoke_task_mrs(task_id)
+        cur = self.L.conn.execute(
+            "DELETE FROM artifacts WHERE task_id=? AND kind='rework_feedback'",
+            (task_id,))
+        cleared = max(cur.rowcount or 0, 0)
+        write_event(
+            self.L.conn, event_type="task.cancel_cascade",
+            aggregate_type="task", aggregate_id=task_id,
+            actor_type="dispatcher", actor_id=f"retry_manager:{actor}",
+            idempotency_key=f"cancel_cascade:{task_id}",
+            payload={"reason": reason, "sessions_stopped": stopped,
+                     "mrs_revoked": revoked, "rework_feedback_cleared": cleared})
+        if stopped or revoked or cleared:
+            self.notify(f"🧹 任务 {task_id[:8]} 取消级联清理：停会话 {stopped}，"
+                        f"revoke MR {revoked}，清返工反馈 {cleared} 条")
+
+    def _stop_attempt_sessions(self, task_id: str) -> int:
+        """在途 attempt 的桥侧会话 :delete（cancel 协议 abort 之外兜底，
+        防僵尸会话占活跃位）。幂等：会话已不存在时桥返回错误仅忽略。"""
+        stopped = 0
+        for a in self.L.conn.execute(
+                "SELECT attempt_id, session_key, host_id FROM attempts"
+                " WHERE task_id=? AND session_key != ''", (task_id,)).fetchall():
+            bridge = self.bridges.get(a["host_id"] or "")
+            if bridge is None:
+                continue
+            try:
+                bridge.delete_session(a["session_key"])
+                stopped += 1
+            except Exception as e:
+                write_event(
+                    self.L.conn, event_type="task.cancel_session_stop_failed",
+                    aggregate_type="task", aggregate_id=task_id,
+                    actor_type="dispatcher", actor_id="retry_manager",
+                    idempotency_key=f"cancel_sess_fail:{a['attempt_id']}",
+                    payload={"attempt_id": a["attempt_id"],
+                             "session_key": a["session_key"],
+                             "error": str(e)[:300]})
+        return stopped
+
+    def _revoke_task_mrs(self, task_id: str) -> int:
+        """该任务 open/approved 状态的 MR 全部 revoke（含合并管道在途的
+        approved——取消后合并执行必须停止）。"""
+        revoked = 0
+        from .observability import write_event
+        rows = self.L.conn.execute(
+            "SELECT merge_request_id FROM merge_requests"
+            " WHERE task_id=? AND status IN ('open','approved')",
+            (task_id,)).fetchall()
+        for r in rows:
+            self.L.conn.execute(
+                "UPDATE merge_requests SET status='revoked', updated_at=?"
+                " WHERE merge_request_id=? AND status IN ('open','approved')",
+                (_iso(), r["merge_request_id"]))
+            write_event(
+                self.L.conn, event_type="mr.cancel_cascade_revoked",
+                aggregate_type="task", aggregate_id=task_id,
+                actor_type="dispatcher", actor_id="retry_manager",
+                idempotency_key=f"cancel_mr_revoke:{r['merge_request_id']}",
+                payload={"merge_request_id": r["merge_request_id"]})
+            revoked += 1
+        return revoked
+
+    def mark_upstream_resolved(self, task_id: str, *, reason: str = "",
+                               actor: str = "human") -> bool:
+        """标记任务「上游已解决」：owner 直修直合 main 后调用，自动返工
+        循环立即停止（_maybe_rework 顶部短路）。幂等：重复标记只写一次。
+        返回 True=本次首次标记；False=此前已标记过。"""
+        from .observability import write_event
+        event_id = write_event(
+            self.L.conn, event_type="task.upstream_resolved",
+            aggregate_type="task", aggregate_id=task_id,
+            actor_type="human", actor_id=actor,
+            idempotency_key=f"upstream_resolved:{task_id}",
+            payload={"reason": reason})
+        if event_id:
+            self.notify(f"✅ 任务 {task_id[:8]} 已标记上游已解决，"
+                        f"停止自动返工（reason: {reason or 'unspecified'}）")
+        return event_id is not None
+
+    def upstream_resolved(self, task_id: str) -> bool:
+        row = self.L.conn.execute(
+            "SELECT 1 FROM events WHERE aggregate_type='task'"
+            " AND aggregate_id=? AND event_type='task.upstream_resolved'"
+            " LIMIT 1", (task_id,)).fetchone()
+        return row is not None
 
     def cancel_attempt(self, attempt_id: str, *, reason: str = "user_request",
                        actor: str = "human",

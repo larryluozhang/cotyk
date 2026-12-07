@@ -32,19 +32,6 @@ def ok(name):
     print(f"  ✓ {name}")
 
 
-class FakeBot:
-    def __init__(self):
-        self.sent = []
-        self.inbox = []
-
-    def send(self, text):
-        self.sent.append(text)
-        return f"msg-{len(self.sent)}"
-
-    def recent_messages(self, n=30):
-        return self.inbox
-
-
 def fresh_gate():
     tmp = Path(tempfile.mkdtemp(prefix="hb-test-"))
     L = Ledger(tmp / "ledger.db")
@@ -64,7 +51,7 @@ def fresh_gate():
         " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
         (mr, t, aid, "shaHEAD", "main", "shaBASE", "sha256:x",
          "approved", "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00"))
-    g = MergeGate(L, FakeBot(), notify=lambda x: None, ssh=lambda h, c: (0, ""),
+    g = MergeGate(L, notify=lambda x: None, ssh=lambda h, c: (0, ""),
                   bridges={}, now=lambda: time.time())
     # 本测试在子线程驱动 _execute_approved 验证 watchdog 阻塞观测，
     # 属"确知串行复用同一连接"的合法场景，显式关闭跨线程守卫。

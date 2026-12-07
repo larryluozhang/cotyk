@@ -386,6 +386,23 @@ class RecoveryController:
         bridge = self._bridge_of(att)
         if bridge is None:
             raise RuntimeError(f"no bridge for host {att.get('host_id')}")
+        # 模型池三层分离（2026-11-30）：recovery 直发 prompt 统一校验——
+        # 在途 attempt 的 requested/resolved model 过 Realm Policy+桥能力，
+        # 能力表变化不得悄悄改在途任务（resolved 锁定，撤权即拒发）。
+        from ledger import model_pool as _model_pool
+        contract = {}
+        try:
+            contract = json.loads(
+                self.L.get_task(att["task_id"])["contract"])
+        except Exception:
+            pass
+        _model_pool.validate_model_request(
+            self.L.conn,
+            task_contract=contract,
+            requested_model=(att.get("requested_model")
+                             or contract.get("model") or ""),
+            execution_target=att.get("host_id") or "",
+            cli_default_model=getattr(bridge, "default_model", "") or "")
         bridge.send_prompt(att["session_key"], prompt)
 
     def _budget_used(self, attempt_id: str, trigger_kind: str) -> int:

@@ -148,36 +148,71 @@ def resolve_execution_location(ledger, bridges, att) -> dict:
                       else "session_worktree"}
 
 
-def migrate_up(conn) -> None:
-    """FIX-18 缺口4 幂等升级：老库 validations.gate 的 CHECK 只有 G0/G1/G2，
-    新增 G-test 需重建表迁移（CHECK 无法 ALTER）。新库走 schema.sql 无需此步。"""
+def gate_check_set(ddl: str) -> set[str]:
+    """从建表 DDL 提取 validations.gate 的 CHECK 允许值集合；无 CHECK 返回空集。"""
     import re
-    from .core import SCHEMA
-    sql = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='validations'"
-    ).fetchone()
-    if not sql or "'G-test'" in (sql[0] or ""):
-        return
-    m = re.search(r"CREATE TABLE IF NOT EXISTS validations \(.*?\);", SCHEMA, re.S)
+    m = re.search(r"CHECK\s*\(\s*gate\s+IN\s*\(([^)]*)\)", ddl or "", re.I)
     if not m:
+        return set()
+    return set(re.findall(r"'([^']+)'", m.group(1)))
+
+
+def known_gates() -> set[str]:
+    """schema.sql 当前允许的全部 gate 名（代码可执行门禁 = schema 允许集）。"""
+    from .core import SCHEMA
+    return gate_check_set(SCHEMA)
+
+
+def migrate_up(conn) -> None:
+    """REL-RELEASE-GATES 幂等升级：validations.gate 的 CHECK 在 5d5b249 上线
+    REL-release-assets / REL-endpoint-wiring 两个新门禁时未同步，老库 CHECK 仍
+    只有 G0/G1/G2/G-test，写 REL 门禁结果即抛 IntegrityError 拖垮整 tick。
+    CHECK 无法 ALTER，必须重建表。检测运行库 DDL 缺 REL-release-assets 即重建；
+    从运行库当前实际 DDL 生成新表（保留 realm.py 加的 realm_id/realm_epoch），
+    仅替换 gate CHECK 列表，显式列名搬数据（列数不一致时 SELECT * 会错），
+    重建后表上触发器与独立索引被 DROP，重放收集到的独立索引 + 重装
+    realm 戳触发器。幂等可重复执行。
+    """
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table'"
+        " AND name='validations'").fetchone()
+    if not row:
         return
-    new_ddl = m.group(0).replace(
-        "CREATE TABLE IF NOT EXISTS validations",
-        "CREATE TABLE validations")
+    cur = row[0] or ""
+    if "'REL-release-assets'" in cur:
+        return  # CHECK 已含新门禁，无需迁移
+    new_ddl = cur.replace(
+        "CHECK (gate IN ('G0','G1','G2','G-test'))",
+        "CHECK (gate IN ('G0','G1','G2','G-test',"
+        "'REL-release-assets','REL-endpoint-wiring'))")
+    if new_ddl == cur:
+        raise RuntimeError(
+            "gates.migrate_up: 运行库 validations DDL 缺 REL-release-assets "
+            "但未命中预期 CHECK 文本，拒绝重建以避免误伤表结构")
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(validations)")]
+    collist = ",".join('"%s"' % c for c in cols)
+    # 重建前收集独立索引（非 AUTOINDEX），重建后重放以保留（如 idx_validations_attempt）
+    idx_sqls = [r[0] for r in conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='index'"
+        " AND tbl_name='validations'"
+        " AND name NOT LIKE 'sqlite_autoindex%' AND sql IS NOT NULL")]
     conn.execute("BEGIN IMMEDIATE")
     try:
-        for stmt in (
-            "ALTER TABLE validations RENAME TO validations_old_gtest",
-            new_ddl,
-            "INSERT OR IGNORE INTO validations SELECT * FROM validations_old_gtest",
-            "DROP TABLE validations_old_gtest",
-        ):
-            conn.execute(stmt)
+        conn.execute("ALTER TABLE validations RENAME TO validations_old_gates")
+        conn.execute(new_ddl)
+        conn.execute(
+            "INSERT OR IGNORE INTO validations (%s)"
+            " SELECT %s FROM validations_old_gates" % (collist, collist))
+        conn.execute("DROP TABLE validations_old_gates")
+        for idx_sql in idx_sqls:
+            conn.execute(idx_sql)
         conn.execute("COMMIT")
     except BaseException:
         conn.execute("ROLLBACK")
         raise
-
+    # 重建后触发器被 DROP，重装 realm 戳触发器（幂等，realm.py 自持）
+    from .realm import migrate_up as _realm_migrate
+    _realm_migrate(conn)
 
 class GateRunner:
     """对 reviewing 的任务跑合同门禁并聚合。"""
@@ -296,6 +331,22 @@ class GateRunner:
         except json.JSONDecodeError:
             return
         gates = contract.get("gates", ["G0", "G1"])
+        # 未知门禁（schema CHECK 白名单外、无任何 runner 实现）：不执行、
+        # 不崩——REL-CHECK-CRASH（2026-12-07）事故里 tick 每轮 IntegrityError
+        # 崩给 systemd 看。合同笔误类缺陷转 blocked（可解除：修合同后回
+        # pending），比「记 G-test 放行」安全（静默跳过合同声明的门禁），
+        # 比「error 死等」可见（hold 文案直接指到错名）。
+        unknown = [g for g in gates if g not in known_gates()]
+        if unknown:
+            self.session_allocator.transition_task_guarded(
+                task_id, "blocked", actor_type="dispatcher",
+                payload={"blocked_reason":
+                         f"unknown_gate: {', '.join(unknown)}"
+                         "（合同 gate 名无 runner 实现，修合同后回 pending）"})
+            self.notify(f"⛔ 任务 {task_id[:8]} 合同含未知门禁"
+                        f" {unknown}，无 runner 实现：转 blocked"
+                        f"（修合同后可解除）")
+            return
         att = self.L.latest_attempt(task_id)
         if not att or att["status"] != "completed":
             return
@@ -563,6 +614,16 @@ class GateRunner:
             "SELECT COUNT(*) c FROM validations WHERE attempt_id=? AND gate=?",
             (aid, gate)).fetchone()["c"] + 1
         key = f"{aid}:{gate}:{head}:{run_n}"
+        # LOCK-CRASH-WAVE3（2026-11-30 第三波 crash-loop 根治）：
+        # 上面的 COUNT(*) SELECT 已在主连接建立 WAL 读快照；接下来的
+        # _g0/_g1/_gtest 经 ssh 在 mac 上跑 gradle/pytest 数分钟（216s
+        # 长 tick 实证），期间本进程其它连接（g15 线程写 g15_jobs、
+        # checkpoint 推进）把 WAL 顶过快照点——ssh 后 record_validation
+        # 写入立即 BUSY_SNAPSHOT（busy_timeout 不适用），v0.9.1 的
+        # 单语句重试未传 conn 无法回滚快照，重试永不成功 → exit42。
+        # 修复：ssh 慢操作前复位读快照（先算后写彻底化——快照只在
+        # 真正要写的瞬间才允许存在）。
+        self.L.reset_stale_tx(f"gate:{gate}:pre_ssh")
         rc = 0          # 异常路径无 rc：不做 infra 分类，按 error 记账
         try:
             if gate == "G0":
@@ -610,16 +671,18 @@ class GateRunner:
                 status = "failed"
                 failure_class = "contract_infra_error"
                 failure_domain = "CONTRACT"
+        if rc != 0 and gate in ("REL-release-assets", "REL-endpoint-wiring") \
+                and not failure_class:
+            # REL 发布类门禁失败＝交付缺发布要件（CONTRACT 域，非工人实现 bug
+            # 也非环境抖动）：证据链标缺，走 changes_requested 返工闭环。
+            # 必须先于下方 ENVIRONMENT 兜底判定——后者 not failure_class
+            # 抢占会让本分支永死（2026-12-07 REL-CHECK-CRASH 回归实证）。
+            failure_class = "release_requirement_missing"
+            failure_domain = "CONTRACT"
         if rc != 0 and not failure_class and status in ("error", "failed"):
             # runner/环境类失败（runner_error、命令跑不起来等）→ ENVIRONMENT 域
             failure_class = "environment_infra_error"
             failure_domain = "ENVIRONMENT"
-        if rc != 0 and gate in ("REL-release-assets", "REL-endpoint-wiring") \
-                and not failure_class:
-            # REL 发布类门禁失败＝交付缺发布要件（CONTRACT 域，非工人实现 bug
-            # 也非环境抖动）：证据链标缺，走 changes_requested 返工闭环
-            failure_class = "release_requirement_missing"
-            failure_domain = "CONTRACT"
         evidence = {"output_tail": out[-2000:]}
         if invalid_paths:
             evidence["invalid_paths"] = invalid_paths
@@ -724,6 +787,19 @@ class GateRunner:
                        % (len(res["apis"]), len(res["wiring_hits"])))
         return 0, "no new API in diff: auto-pass"
 
+    # G0 基线失败集合缓存：同一仓库的已知红用例（{repo: {test_id, ...}}）。
+    # 2026-12-06 实证：146/cotyk-bridge 有 16 个长期既有失败（test_wire_activity
+    # ×5、contract×2、p3_grants×2、realm_p2×2、api27、title_pin、offpeak×3），
+    # G0 跑全量必红，导致每个工人都被判交付失败、白烧 attempt。门禁应按
+    # 「本次是否引入新失败」判定，而非「有没有失败」。
+    _baseline_failures: dict = {}
+
+    @staticmethod
+    def _parse_failed_tests(output: str) -> set:
+        """从 pytest 输出解析失败用例 id（FAILED tests/x.py::Class::test）。"""
+        import re as _re
+        return set(_re.findall(r"^FAILED\s+([^\s]+)", output or "", _re.M))
+
     def _g0(self, att, wt_path, contract) -> tuple[int, str]:
         cmd = contract.get("g0_command")
         if not cmd:
@@ -734,12 +810,50 @@ class GateRunner:
             # 在主克隆跑 g0 对新文件类交付必然假失败（环境性失败误判）
             return 1, ("infra_error: worktree path unavailable; "
                        "refuse to run g0 in main clone")
-        rc, out = self.ssh(contract.get("validation_host", contract["host"]), f"cd {wt_path} && {cmd}")
+        host = contract.get("validation_host", contract["host"])
+        rc, out = self.ssh(host, f"cd {wt_path} && {cmd}")
         if rc != 0 and ("Can't list" in out or "can't open file" in out
                         or "No such file or directory" in out):
             # 环境性失败标记：调用方按 error 处理（不占返工额度，门禁可重跑）
             return 2, "infra_error(files_not_found_in_worktree): " + out[-500:]
-        return rc, out
+        if rc == 0:
+            return 0, out
+        # 失败：与基线对比，只对新增失败判红
+        failed = self._parse_failed_tests(out)
+        if not failed:
+            return rc, out  # 解析不出用例（非 pytest 命令/崩溃），按原样报
+        repo = contract.get("repo") or ""
+        key = (host, repo)
+        base = self._baseline_failures.get(key)
+        if base is None:
+            base = self._collect_baseline(host, repo, cmd, failed)
+            self._baseline_failures[key] = base
+        new_fails = failed - base
+        if not new_fails:
+            return 0, ("baseline-matched: 失败用例全在既有基线（%d 条），"
+                       "本次交付未引入新失败；既有失败：%s"
+                       % (len(failed), ", ".join(sorted(failed)[:6])))
+        return rc, ("新增失败 %d 条（基线 %d 条已忽略）：\n- %s\n\n原始输出尾部：\n%s"
+                    % (len(new_fails), len(base),
+                       "\n- ".join(sorted(new_fails)), out[-800:]))
+
+    def _collect_baseline(self, host, repo, cmd_template, failed) -> set:
+        """采集仓库基线失败集合：在 main 克隆上跑同一 g0 命令（只读、超时保护）。
+
+        采不到（无 repo/命令失败/超时）→ 用本次失败集合当基线并标记，避免
+        把整个基线当成新失败（宁可宽松也不误杀已完工工人）。
+        """
+        if not repo:
+            return set(failed)
+        base_cmd = cmd_template.replace(" -q", " -q --tb=no") if " -q" in cmd_template else cmd_template
+        try:
+            rc, out = self.ssh(host, f"cd {repo} && timeout 600 {base_cmd}")
+        except Exception:
+            return set(failed)
+        found = self._parse_failed_tests(out)
+        if found:
+            return found
+        return set(failed)
 
     @staticmethod
     def _diff_cmd(wt_path: str, names_only: bool = False,

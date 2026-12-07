@@ -137,6 +137,18 @@ def ensure_g15_jobs_schema(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE g15_jobs ADD COLUMN {col} TEXT")
         except sqlite3.OperationalError:
             pass
+    # ADR-REALM-v1 M5（ADR-REALM-003 异步消息条款）：job 携带 origin_realm_id
+    # ——入队时从当前 Realm Context（库 realm_state 真源）盖戳，worker 执行
+    # 时重验（旧 epoch/跨 realm 消息拒执行）。NULL=存量 job（迁移前），按
+    # 当前 realm 放行（渐进，不推翻历史）。
+    try:
+        conn.execute("ALTER TABLE g15_jobs ADD COLUMN origin_realm_id TEXT")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        conn.execute("ALTER TABLE g15_jobs ADD COLUMN origin_realm_epoch INTEGER")
+    except sqlite3.OperationalError:
+        pass
     # NEEDS_EVIDENCE 闭环证据包（追加式；hash 绑定 job 七元组）
     conn.execute("""
         CREATE TABLE IF NOT EXISTS g15_evidence_packs (
@@ -202,6 +214,14 @@ def enqueue(conn: sqlite3.Connection, mr_id: str, task_id: str, *,
         owner_epoch = _owner_epoch(conn)
     except Exception:
         owner_epoch = 0
+    # ADR-REALM-003 异步消息条款：job 携带 origin_realm_id/epoch（入队时
+    # 从库 realm_state 真源盖戳，绝不来自消息正文/客户端自报）。
+    origin_realm_id, origin_realm_epoch = None, None
+    try:
+        from ledger import realm as _realm
+        origin_realm_id, origin_realm_epoch = _realm.get_realm_state(conn)
+    except Exception:
+        pass  # 老库无 realm_state：留 NULL，执行端按存量放行
     try:
         conn.execute(
             "INSERT INTO g15_jobs (g15_job_id, merge_request_id, task_id,"
@@ -209,8 +229,9 @@ def enqueue(conn: sqlite3.Connection, mr_id: str, task_id: str, *,
             " risk_scan_hash, policy_version, delegation_epoch,"
             " idempotency_key, enqueued_at, deadline_at, soft_timeout_s,"
             " hard_deadline_s, prompt_json, files_json, file_list_json,"
-            " binary_list_json, result_json, created_at, updated_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " binary_list_json, result_json, origin_realm_id,"
+            " origin_realm_epoch, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (job_id, mr_id, task_id, tier, JOB_PENDING, norm_sha(head_sha),
              diff_hash, _sha(objective or ""), risk_scan_hash, policy_version,
              delegation_epoch(conn), idem, _iso(now),
@@ -220,6 +241,7 @@ def enqueue(conn: sqlite3.Connection, mr_id: str, task_id: str, *,
              json.dumps(file_list or [], ensure_ascii=False),
              json.dumps(binary_list or [], ensure_ascii=False),
              json.dumps({"owner_revoke_epoch": owner_epoch}),
+             origin_realm_id, origin_realm_epoch,
              _iso(now), _iso(now)))
     except sqlite3.IntegrityError:
         return None                       # 并发入队同幂等键：先到先得
@@ -255,7 +277,36 @@ def claim_job(conn: sqlite3.Connection, worker_id: str,
          row["g15_job_id"], JOB_PENDING))
     if cur.rowcount != 1:
         return None
-    return dict(row)
+    job = dict(row)
+    # ADR-REALM-003 异步消息条款（M5）：消费端重验 origin_realm——job 携带
+    # 的 origin_realm_id/epoch 与当前 Realm Context 不符（跨 realm 消息/
+    # 旧 epoch 残留）即拒执行，标记 REJECTED 终态不烧租约。
+    if not verify_job_realm_origin(conn, job):
+        _mark_terminal(conn, job, JOB_REJECTED,
+                       {"note": "realm fence: origin_realm 与当前 Realm "
+                                "Context 不符（跨 realm/旧 epoch 异步消息"
+                                "拒执行）", "fenced": True})
+        return None
+    return job
+
+
+def verify_job_realm_origin(conn: sqlite3.Connection, job: dict) -> bool:
+    """异步 job realm 重验（T6 消费端）：origin_realm_id/epoch 与库
+    realm_state 真源比对。NULL（存量 job）放行；不符即拒。"""
+    origin_realm = job.get("origin_realm_id")
+    if not origin_realm:
+        return True  # 存量 job（M5 前入队）：渐进放行，不推翻历史
+    try:
+        from ledger import realm as _realm
+        realm_id, epoch = _realm.get_realm_state(conn)
+    except Exception:
+        return True  # 无 realm_state 的老库：无法判定，放行（不放大故障）
+    if origin_realm != realm_id:
+        return False
+    origin_epoch = job.get("origin_realm_epoch")
+    if origin_epoch is not None and int(origin_epoch) != int(epoch):
+        return False
+    return True
 
 
 def record_review(conn: sqlite3.Connection, job_id: str, *,
@@ -335,6 +386,13 @@ def revalidate_job(conn: sqlite3.Connection, job: dict,
         checks.append({"check": name, "passed": bool(passed),
                        "detail": detail})
         ok = ok and bool(passed)
+
+    # 0) ADR-REALM-003 异步消息条款（M5）：origin_realm 重验——job 入队
+    # 时盖戳的 realm/epoch 与当前 Realm Context 不符即 stale（T6 旧
+    # epoch 实例/跨 realm 消息拒收）。
+    check("origin_realm", verify_job_realm_origin(conn, job),
+          f"origin={job.get('origin_realm_id') or 'legacy'}"
+          f"@{job.get('origin_realm_epoch')}")
 
     mr = conn.execute(
         "SELECT * FROM merge_requests WHERE merge_request_id=?",

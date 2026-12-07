@@ -1,7 +1,7 @@
 """Tests for ledger.batch_merge (T6b 批组整批，stdlib unittest，裸跑可过)。
 
 临时库 + 直接建 materialized 计划/任务/MR（禁开 repo 内 data/task-ledger.db，
-禁真 ssh/真飞书）。覆盖：就绪事件+token 快照、inbox 批量卡、批组批准、
+禁真 ssh/真通知）。覆盖：就绪事件+token 快照、inbox 批量卡、批组批准、
 head_sha 漂移拒绝、token 错/前缀歧义拒绝、readiness 破坏作废、per_mr 不受影响。
 """
 
@@ -41,7 +41,8 @@ def _mk_plan_task_mr(L, plan_id="P-BM01", revision=1, stage="s1", n=1,
              json.dumps({"plan_id": plan_id, "stages": []}),
              "sha256:test", "test", NOW))
     t = L.create_task(f"任务 {stage}", json.dumps({"repo": "/r", "prompt": "p",
-                                                  "host": "h"}))
+                                                  "host": "h"}),
+                     force_dup=True)
     L.transition_task(t, "pending", actor_type="planner")
     aid = L.create_attempt(t, dispatch_id=f"{t}:a1")
     L.transition_task(t, "dispatched", actor_type="d")
@@ -107,13 +108,15 @@ class BatchMergeTest(unittest.TestCase):
             self.assertIn("mr_id", s)
             self.assertEqual(s["head_sha"], "shaHEAD")
         self.assertEqual(self._events("plan_batch_ready"), ["plan_batch_ready"])
-        self.assertTrue(any("批组 P-BM01" in t for t in self.notified))
+        self.assertTrue(any("批量合并待审批" in t and "P-BM01" in t
+                            for t in self.notified))
         # 幂等：再 tick 不重复生成/不重发
         before = row["batch_token"]
         batch_merge.evaluate_batches(self.L, notify=self.notify)
         self.assertEqual(self._plan_row()["batch_token"], before)
         self.assertEqual(self._events("plan_batch_ready"), ["plan_batch_ready"])
-        self.assertEqual(len([t for t in self.notified if "批组" in t]), 1)
+        self.assertEqual(len([t for t in self.notified
+                              if "批量合并待审批" in t]), 1)
 
     # ---------- inbox 批量卡 ----------
     def test_inbox_batch_card(self):
@@ -222,7 +225,14 @@ class BatchMergeTest(unittest.TestCase):
         tid = self.conn.execute(
             "SELECT task_id FROM tasks WHERE plan_id='P-BM01' LIMIT 1"
         ).fetchone()["task_id"]
+        # core 拒绝 awaiting_merge/reviewing 状态再建 attempt——fixture 先回退
+        # 到 running 建第二个 attempt，再恢复 awaiting_merge（模拟同任务
+        # 第二个 MR 的合法前置态）。
+        self.conn.execute(
+            "UPDATE tasks SET status='running' WHERE task_id=?", (tid,))
         aid = self.L.create_attempt(tid, dispatch_id=f"{tid}:a2")
+        self.conn.execute(
+            "UPDATE tasks SET status='awaiting_merge' WHERE task_id=?", (tid,))
         self.conn.execute(
             "UPDATE attempts SET status='completed', version=3"
             " WHERE attempt_id=?", (aid,))

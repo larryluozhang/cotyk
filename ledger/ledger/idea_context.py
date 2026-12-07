@@ -497,6 +497,12 @@ def start_discussion(conn, idea_row, *, bridge=None,
                   {"discussion_id": discussion_id, "route": route.decision},
                   idempotency_key=discussion_idempotency_key(idea_id, generation)
                   + ":started")
+    # LOCK-SNAP-HEAL（2026-11-30）：进入桥交互前先提交释放写锁——API 进程
+    # _connect_rw 为隐式事务（isolation_level=""），首个写语句即持 RESERVED
+    # 锁直到 commit；steering 轮询最长 120s / context-pack 建会话两次桥 HTTP
+    # 全部在锁内的话，调度器 busy/retry 预算耗尽 → tick error → exit42
+    # crash-loop（2026-11-30 晨 146 实证）。分段提交：慢 IO 前必放锁。
+    conn.commit()
 
     if route.decision in ("in_place", "steering"):
         # steering：带 idea_id 的请求排入现有队列，等 turn 边界；超时降级。
@@ -512,6 +518,7 @@ def start_discussion(conn, idea_row, *, bridge=None,
                           discussion_transferred_to="context_pack",
                           transferred_from_steering_key=_steer_key(idea_id,
                                                                    generation))
+            conn.commit()  # 放锁后再进 context-pack 的桥 HTTP（同上纪律）
     if route.decision in ("context_pack", "snapshot", "inferred_default"):
         return _open_context_pack_session(conn, idea_row, route, bridge,
                                           discussion_id, generation)
@@ -558,6 +565,8 @@ def _steer_in_place(conn, idea_row, route: RouteDecision, bridge,
                            "idempotency_key": _steer_key(idea_id, generation)})
             update_anchor(conn, idea_id, active_discussion_id=None,
                           discussion_session_id=route.session_id)
+            # 先提交再放行后续路由（超时降级会转 context-pack 桥 HTTP）
+            conn.commit()
             return True
         if time.monotonic() >= deadline:
             return False
@@ -572,6 +581,9 @@ def _open_context_pack_session(conn, idea_row, route: RouteDecision, bridge,
     idea_id = idea_row["id"]
     package = assemble_context_package(conn, idea_row, route, bridge=bridge)
     package_id = save_context_package(conn, idea_row, package)
+    # LOCK-SNAP-HEAL：package 落库即提交，桥建会话/下发 prompt 的 HTTP
+    # 不得持有写锁（后续锚更新/事件走新隐式事务，末尾统一 commit）。
+    conn.commit()
 
     session_id = None
     if bridge is not None and route.decision != "snapshot":

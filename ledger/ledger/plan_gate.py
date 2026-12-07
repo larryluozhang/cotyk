@@ -269,11 +269,13 @@ def gate_h1_contract(plan):
     return _gate("H1", checks)
 
 
-def gate_h2_repo(plan, registry):
+def gate_h2_repo(plan, registry, probed=None):
     checks = []
     repos = registry.get("repos") or {}
     hosts = registry.get("hosts") or {}
-    probed = {}
+    # LOCK-SNAP-HEAL：调用方可传入 precompute_host_probes 的预算结果，
+    # 事务内零 ssh；未传则维持原行为（函数内现探，离线/CLI 场合）。
+    probed = probed if probed is not None else {}
     for stage in _stages(plan):
         sid = _stage_id(stage)
         host = stage.get("host")
@@ -576,8 +578,45 @@ def gate_h7_duplicate(plan, conn=None, force_dup=False):
     return _gate("H7", [_check("h7.duplicate_objective", "reject", detail)])
 
 
+def precompute_host_probes(plan, registry_path=None):
+    """LOCK-SNAP-HEAL（2026-11-30）：H2/H3 的 ssh 探测全部预算在事务外
+    （submit_plan 的 BEGIN IMMEDIATE 之前），返回 (h2_probed, h3_reach)：
+    - h2_probed: {host: (reachable, ok)}——与 gate_h2_repo 内建缓存同构，
+      仅对 repo 已注册的 host 探测（与 H2 原逻辑逐条等价）；
+    - h3_reach:  {host: reachable}——H3 的 reachability 入参；host 可达性
+      与 repo 无关，已探过的 host 直接复用 H2 结果，未探的按 H3 原逻辑
+      以 stage repo 或 "." 兜底探测。
+    registry 不可读时返回 ({}, {})——evaluate_plan 会走 H0 registry_missing
+    reject 分支，不会消费这两个 dict。"""
+    try:
+        registry = load_registry(registry_path)
+    except (OSError, ValueError):
+        return {}, {}
+    hosts = registry.get("hosts") or {}
+    repos = registry.get("repos") or {}
+    valid_pairs = {tuple(p) for p in (registry.get("valid_pairs") or [])}
+    h2_probed, h3_reach = {}, {}
+    for stage in _stages(plan):
+        host = stage.get("host")
+        if host not in hosts:
+            continue
+        host_repos = repos.get(host)
+        repo = stage.get("repo")
+        if host not in h2_probed and host_repos is not None \
+                and repo in host_repos:
+            h2_probed[host] = _ssh_probe_repo(host, hosts.get(host, {}), repo)
+        if host not in h3_reach \
+                and (host, stage.get("backend")) in valid_pairs:
+            if host in h2_probed:
+                h3_reach[host] = h2_probed[host][0]
+            else:
+                h3_reach[host] = _ssh_probe_repo(
+                    host, hosts.get(host, {}), repo or ".")[0]
+    return h2_probed, h3_reach
+
+
 def evaluate_plan(plan, registry_path=None, now=None, conn=None, force_dup=False,
-                  strict_depends_on=False):
+                  strict_depends_on=False, probed_hosts=None, reachability=None):
     try:
         registry = load_registry(registry_path)
     except (OSError, ValueError) as exc:
@@ -589,8 +628,8 @@ def evaluate_plan(plan, registry_path=None, now=None, conn=None, force_dup=False
     gates = [
         gate_h0_schema(plan, strict_depends_on=strict_depends_on),
         gate_h1_contract(plan),
-        gate_h2_repo(plan, registry),
-        gate_h3_backend_host(plan, registry),
+        gate_h2_repo(plan, registry, probed=probed_hosts),
+        gate_h3_backend_host(plan, registry, reachability=reachability),
         gate_h4_paths(plan),
         gate_h5_dag(plan),
         gate_h6_window(plan, registry, now=now),

@@ -54,17 +54,32 @@ def _is_busy_error(error: BaseException) -> bool:
 @contextmanager
 def immediate_transaction(conn):
     # R8  flake 根治：首建路径十路并发下 3×20ms 重试预算过短（总 ~60ms），
-    # 一忙即炸；改指数退避+抖动，总预算 ~2s，仍有限不致死等。
+    # 一忙即炸；改指数退避+抖动，仍有限不致死等。
+    # LOCK-SNAP-HEAL（2026-11-30）：总预算 ~2s → ~10s，与 db.py
+    # exec_with_lock_retry / busy_timeout 30s 同量级——旧 2s 预算是全仓最薄
+    # 引信，任何进程持写锁 >2s（API 慢 IO、WAL checkpoint 抖动）即把调度器
+    # 状态转换打崩（tick error → exit42 crash-loop，2026-11-30 晨实证）；
+    # 且重试前先 ROLLBACK 重置连接读快照（WAL BUSY_SNAPSHOT 同连接不重
+    # 回滚永不成功）。
     import random as _random
-    for retry_index in range(8):
+    budget_s, delay, spent = 10.0, 0.02, 0.0
+    while True:
         try:
             conn.execute("BEGIN IMMEDIATE")
             break
         except sqlite3.OperationalError as error:
-            if not _is_busy_error(error) or retry_index == 7:
+            if not _is_busy_error(error) or spent >= budget_s:
                 raise
-            time.sleep(min(0.5, 0.02 * (2 ** retry_index))
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            started = time.monotonic()
+            time.sleep(min(delay, budget_s - spent)
                        + _random.uniform(0, 0.02))
+            spent += time.monotonic() - started
+            delay = min(delay * 2, 1.0)
     try:
         yield conn
         conn.execute("COMMIT")
@@ -639,6 +654,12 @@ class SessionRepository:
                 (binding_id, *ACTIVE_ATTEMPT_STATES)).fetchall()
             for row in attempts:
                 attempt = dict(row)
+                # 已是终态语义的 attempt（lost/failed/completed 等）不被降级：
+                # lost 虽占活跃位（等 stale 抢救）但已是"会话确认死亡"的终态
+                # 判定，release 把它转 stale 会覆盖 recover 的 orphan_lost 语义。
+                from .session_policy import ATTEMPT_TERMINAL_STATES
+                if attempt["status"] in ATTEMPT_TERMINAL_STATES:
+                    continue
                 if "stale" not in ATTEMPT_TRANSITIONS.get(attempt["status"], set()):
                     raise SessionConflict("attempt cancellation/recovery must finish before release")
                 # R1：走统一 _transition（in_transaction）——attempt 终态与未确认

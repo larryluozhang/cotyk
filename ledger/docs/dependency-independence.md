@@ -8,7 +8,7 @@
 | # | 场景 | 判定 | 关键证据 |
 |---|---|---|---|
 | D1 | 拔 OpenClaw（网关+env 文件） | PASS | 闭环无 ~/.openclaw 依赖：task=awaiting_merge attempt=completed merge_request=有 |
-| D2 | 拔飞书（通知/入口层） | PASS | ledger 核心模块零 feishu import（仅 feishu_dispatch.py 入口层） |
+| D2 | 拔飞书（FEISHU-RETIRE 退役验证） | PASS | ledger 核心模块零 feishu import（飞书通道已退役，无入口层残留） |
 | D3 | 拔 memos（记忆系统） | PASS | ledger/ 与 scripts/ 零 memos 引用（memos 仅是 agent 侧上下文增强层） |
 | D4 | 拔 unwalled（OpenAI 兼容端点跑 G2）★最高优先 | PASS | G2 评审经 OpenAI 兼容 /v1/responses 端点（http://127.0.0.1:61498，非 unwalled）全链路 PASS：verdict=pass recommendation=proceed |
 | D5 | 拔 zcode（窗口/免费窗配置） | PASS | 无 codex_zcode 窗口配置 evaluate_plan 正常：verdict=warning |
@@ -24,10 +24,10 @@
 - plan_gate.evaluate_plan 无 openclaw 依赖：verdict=warning
 - plan_reviewer key 可走 env，openclaw env 文件非必需（兜底）
 
-## D2 拔飞书（通知/入口层） — PASS
+## D2 拔飞书（FEISHU-RETIRE 退役验证） — PASS
 
-- ledger 核心模块零 feishu import（仅 feishu_dispatch.py 入口层）
-- notify 静默（无飞书）时 dispatch→execute→verify→delivery 闭环 PASS
+- ledger 核心模块零 feishu import（FEISHU-RETIRE 后无残留）
+- notify 静默时 dispatch→execute→verify→delivery 闭环 PASS
 
 ## D3 拔 memos（记忆系统） — PASS
 

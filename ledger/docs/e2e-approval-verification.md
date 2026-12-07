@@ -6,7 +6,7 @@
 
 ## 1. 验证方法
 
-不动生产库、不依赖真实主机/飞书，全本地自建：
+不动生产库、不依赖真实主机，全本地自建：
 
 - 临时 sqlite 账本：`/tmp/ledger-e2e-approval/ledger.db`（跑完即弃）
 - 中心仓模拟：bare `origin.git` + 工作克隆 `repo`（主克隆停 main）
@@ -14,7 +14,7 @@
 - 假 ssh = 本地 subprocess（同一机器，命令语义与远端一致）
 - 假 bridge 提供 `get_worktree`（分支/worktree 解析）
 - 真实 API 服务：`python3 ledger/api.py`（LEDGER_DB=临时库，端口 8811），HTTP 实证
-- 真实 `MergeGate.tick()`：无 bot（飞书路径不参与），管道逻辑原封不动
+- 真实 `MergeGate.tick()`：app 审批通道，管道逻辑原封不动
 
 驱动脚本：`scripts/e2e-approval/run_e2e.py`（本 worktree 内，可重复执行）。
 

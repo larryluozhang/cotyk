@@ -50,9 +50,17 @@ def test_dispatcher_token_sign_verify(env):
     info = ledger_auth.verify_dispatcher_token(conn, token,
                                                needed_capability="task.dispatch")
     assert info["principal_type"] == "dispatcher"
+    # ADR-REALM-v1 M5：根 dispatcher（default realm owner 控制面凭证）
+    # grant 显式携带 owner 全量能力包（含 admin.ops/task.delegate）——
+    # require_caps 不再对 dispatcher 隐含全权放行，能力必须在 grant 里。
+    assert "admin.ops" in info["capabilities"]
+    info2 = ledger_auth.verify_dispatcher_token(
+        conn, token, needed_capability="task.delegate")
+    assert "task.delegate" in info2["capabilities"]
+    # 白名单外能力仍拒（桥能力不进 dispatcher 包）
     with pytest.raises(ledger_auth.AuthError):
         ledger_auth.verify_dispatcher_token(conn, token,
-                                            needed_capability="task.delegate")
+                                            needed_capability="bridge.heartbeat")
 
 
 def test_dispatcher_token_bad(env):

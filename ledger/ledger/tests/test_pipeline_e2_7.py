@@ -1,9 +1,13 @@
-"""AUTO-3 Candidate/Staging 管道 e2e：G1.5 阻断→批2 / candidate→S0→main
+"""AUTO-3 Candidate/Staging 管道 e2e：G1.5 阻断→app 批2 / candidate→S0→main
 / S0 失败回退 / manifest 与 merge_decisions 落库。
+
+FEISHU-RETIRE：飞书轮询批2 通道已退役，二次批准统一走 app
+（POST /api/v1/approve kind=g15_approval；g15_token 经 inbox 卡下发）。
 
 运行：cd task-ledger && PYTHONPATH=. python3 ledger/tests/test_pipeline_e2_7.py
 """
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -14,25 +18,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 from ledger import Ledger  # noqa
 from ledger.merge_gate import MergeGate, _hash  # noqa
 
+try:
+    from fastapi.testclient import TestClient
+    from ledger.api import create_app
+except ModuleNotFoundError:
+    TestClient = None
+
 PASS = []
 
 
 def ok(name):
     PASS.append(name)
     print(f"  ✓ {name}")
-
-
-class FakeBot:
-    def __init__(self):
-        self.sent = []
-        self.inbox = []
-
-    def send(self, text):
-        self.sent.append(text)
-        return f"msg-{len(self.sent)}"
-
-    def recent_messages(self, n=30):
-        return self.inbox
 
 
 class FakeBridge:
@@ -44,7 +41,7 @@ class FakeBridge:
 def fresh(contract=None):
     tmp = Path(tempfile.mkdtemp(prefix="pipe-test-"))
     L = Ledger(tmp / "ledger.db")
-    bot, fb = FakeBot(), FakeBridge()
+    fb = FakeBridge()
     notes = []
     t = L.create_task("T", json.dumps(contract or {
         "repo": "/r", "prompt": "p", "host": "h", "target_branch": "main"}),
@@ -63,20 +60,35 @@ def fresh(contract=None):
         " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
         (mr, t, aid, "shaHEAD|statushash", "main", "shaBASE", "sha256:x",
          "approved", "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00"))
-    g = MergeGate(L, bot, notify=lambda x: notes.append(x), ssh=lambda h, c: (0, ""),
+    g = MergeGate(L, notify=lambda x: notes.append(x), ssh=lambda h, c: (0, ""),
                   bridges={"h": fb}, now=lambda: time.time())
-    return tmp, L, bot, fb, g, notes, t, mr
+    return tmp, L, fb, g, notes, t, mr
 
 
-def extract_token2(card: str) -> str:
-    for line in card.splitlines():
-        if line.startswith("请回复本群：批2 "):
-            return line.split()[-1]
-    raise AssertionError("卡片缺 G1.5 批准码: " + card)
+def app_client(db_path):
+    os.environ["LEDGER_DB"] = str(db_path)
+    os.environ["LEDGER_API_AUTH"] = "0"
+    return TestClient(create_app())
+
+
+class _env_guard:
+    """保存/恢复 LEDGER_DB/LEDGER_API_AUTH，防测试间环境泄漏。"""
+
+    def __enter__(self):
+        self._old = {k: os.environ.get(k) for k in
+                     ("LEDGER_DB", "LEDGER_API_AUTH")}
+        return self
+
+    def __exit__(self, *a):
+        for k, v in self._old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 def test_clean_mr_full_pipeline():
-    tmp, L, bot, fb, g, notes, t, mr = fresh()
+    tmp, L, fb, g, notes, t, mr = fresh()
     try:
         cmds = []
         def ssh(host, cmd):
@@ -114,7 +126,7 @@ def test_clean_mr_full_pipeline():
 
 
 def test_s0_failure_blocks_main():
-    tmp, L, bot, fb, g, notes, t, mr = fresh({
+    tmp, L, fb, g, notes, t, mr = fresh({
         "repo": "/r", "prompt": "p", "host": "h", "target_branch": "main",
         "g0_command": "cd /r && python3 -m py_compile x.py"})
     try:
@@ -147,8 +159,12 @@ def test_s0_failure_blocks_main():
 
 
 def test_high_risk_requires_second_approval():
-    tmp, L, bot, fb, g, notes, t, mr = fresh()
-    try:
+    if TestClient is None:
+        print("  - 3 高风险→app 批2（跳过：缺 fastapi/httpx）")
+        return
+    tmp, L, fb, g, notes, t, mr = fresh()
+    with _env_guard():
+        client = app_client(tmp / "ledger.db")
         def ssh(host, cmd):
             if "diff --name-status" in cmd:
                 return 0, "M\trequirements.txt"
@@ -168,17 +184,20 @@ def test_high_risk_requires_second_approval():
         assert row["risk_tier"] == "high"
         assert json.loads(row["risk_report"])["blocking"] is True
         assert L.get_task(t)["status"] == "awaiting_merge"  # 不动 main
-        assert any("G1.5" in s and "批2" in s for s in bot.sent)
-        # 错误批准码 → 忽略
-        token = extract_token2(bot.sent[0])
-        bot.inbox.append({"body": {"content": json.dumps(
-            {"text": f"批2 {mr[:8]} 00000000"})}, "sender": {"id": "u"}})
-        g.tick()
+        assert any("G1.5" in s and "二次批准" in s for s in notes)
+        # 错误批准码 → 403 拒绝且仍 blocked
+        r = client.post("/api/v1/approve", json={
+            "mr_prefix": mr[:8], "token": "00000000", "kind": "g15_approval"})
+        assert r.status_code == 403, r.text
         assert L.conn.execute("SELECT g15_status FROM"
                               " merge_requests").fetchone()["g15_status"] == "blocked"
-        # 正确 批2 → 解锁并完成管道
-        bot.inbox.append({"body": {"content": json.dumps(
-            {"text": f"批2 {mr[:8]} {token}"})}, "sender": {"id": "u2"}})
+        # 正确 app 批2 → 解锁并完成管道
+        card = next(i for i in client.get("/api/v1/inbox").json()["items"]
+                    if i["kind"] == "g15_approval")
+        r = client.post("/api/v1/approve", json={
+            "mr_prefix": mr[:8], "token": card["g15_token"],
+            "kind": "g15_approval"})
+        assert r.status_code == 200, r.text
         g.tick()
         row = L.conn.execute("SELECT status, g15_status FROM"
                              " merge_requests").fetchone()
@@ -186,15 +205,14 @@ def test_high_risk_requires_second_approval():
         decs = [r["decision"] for r in
                 L.conn.execute("SELECT decision FROM merge_decisions"
                                " ORDER BY created_at")]
-        assert "g15_block" in decs and "g15_manual_override" in decs \
-            and "merge" in decs, decs
-        ok("3 高风险→G1.5 阻断+批2 解锁；错码忽略；override 记账")
-    finally:
-        L.close(); shutil.rmtree(tmp, ignore_errors=True)
+        assert "g15_block" in decs and "merge" in decs, decs
+        ok("3 高风险→G1.5 阻断+app 批2 解锁；错码 403；override 记账")
+        client.close()
+    L.close(); shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_g15_block_survives_sha_drift_to_revoked():
-    tmp, L, bot, fb, g, notes, t, mr = fresh()
+    tmp, L, fb, g, notes, t, mr = fresh()
     try:
         def ssh(host, cmd):
             if "diff --name-status" in cmd:

@@ -22,6 +22,18 @@ DEFAULT_SILENT_MIN = 30        # 无快照变化的上限（合同可覆盖 max_
 LEASE_TTL = 120                # 租约 TTL（秒）
 RECOVERY_WINDOW_S = 600        # 唤醒后观察窗口（10 分钟有进展则续命）
 RECOVERY_MAX_ATTEMPTS = 2      # 连续唤醒无果次数上限，超过才走原判死
+ROLLOUT_ACTIVITY_WINDOW_S = 600  # 交付协议交付活性窗：rollout/转录 mtime 10 分钟内算活跃
+SEEN_BUSY_META_KEY = "dispatcher_seen_busy"  # dispatcher_meta 持久化键（重启不失明）
+
+
+def parse_iso_ts(value: str | None) -> float | None:
+    """ISO 时间戳 → epoch 秒；空/坏格式返回 None（不猜）。"""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
+        return None
 
 
 def _now() -> float:
@@ -60,6 +72,88 @@ class Monitor:
         self._recovery_count: dict[str, int] = {}   # attempt → 已唤醒次数
         self._recovery_at: dict[str, float] = {}    # attempt → 上次唤醒时间
         self._recovery_ids: dict[str, str] = {}     # attempt → 在途 recovery_id
+
+    # ---------- 见过 busy 的持久化（重启后护栏不失明） ----------
+    # _seen_busy 原是 Dispatcher 内存态：调度器重启即清零，busy→idle 翻转
+    # 路径全灭，空交付护栏跟着失明（2026-11-28/29 四夜实证根因）。改为
+    # dispatcher_meta 持久化 + 内存镜像；启动时若持久态缺失，从 running
+    # attempt 的桥侧真实 busy 状态回填（busy 现查），重启后翻转判定仍成立。
+    @staticmethod
+    def seen_busy_load(ledger) -> set[str]:
+        try:
+            row = ledger.conn.execute(
+                "SELECT value FROM dispatcher_meta WHERE key=?",
+                (SEEN_BUSY_META_KEY,)).fetchone()
+        except Exception:
+            return set()
+        if not row:
+            return set()
+        try:
+            data = json.loads(row["value"])
+            return set(data) if isinstance(data, list) else set()
+        except (json.JSONDecodeError, TypeError):
+            return set()
+
+    @staticmethod
+    def seen_busy_save(ledger, aids: set[str]) -> None:
+        ledger.conn.execute(
+            "INSERT INTO dispatcher_meta (key, value, updated_at)"
+            " VALUES (?,?,datetime('now'))"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value,"
+            " updated_at=excluded.updated_at",
+            (SEEN_BUSY_META_KEY, json.dumps(sorted(aids))))
+
+    def rehydrate_seen_busy(self, aids: set[str]) -> set[str]:
+        """启动回填：持久态缺失的 running attempt，用桥侧当前 busy 现查补齐。"""
+        rehydrated = set(aids)
+        for r in self.L.conn.execute(
+                "SELECT attempt_id, session_key, host_id FROM attempts"
+                " WHERE status='running' AND session_key != ''"):
+            aid = r["attempt_id"]
+            if aid in rehydrated:
+                continue
+            bridge = self.bridges.get(r["host_id"])
+            if bridge is None:
+                continue
+            try:
+                if bridge.busy(r["session_key"]):
+                    rehydrated.add(aid)
+            except Exception:
+                continue
+        if rehydrated != set(aids):
+            self.seen_busy_save(self.L, rehydrated)
+        return rehydrated
+
+    # ---------- 交付活性第二信号：会话转录/rollout mtime ----------
+    def _session_activity_at(self, att: dict, bridge) -> float | None:
+        """attempt 会话最近活性时间（epoch 秒）：session_info.updated_at
+        （桥侧转录/rollout mtime 折算）→ worktree files mtime 兜底。
+        取不到一律 None（不猜、不影响判死主路径）。"""
+        sid = att.get("session_key") or ""
+        if not sid or bridge is None:
+            return None
+        try:
+            info = bridge.session_info(sid) or {}
+            ts = parse_iso_ts(info.get("updated_at") or info.get("last_active_at"))
+            if ts is not None:
+                return ts
+        except Exception:
+            pass
+        try:
+            wt = bridge.get_worktree(sid) or {}
+            mtimes = [f.get("mtime") for f in (wt.get("files") or [])
+                      if f.get("mtime")]
+            if mtimes:
+                return max(float(m) for m in mtimes)
+        except Exception:
+            pass
+        return None
+
+    def _recently_active(self, att: dict, bridge, now: float,
+                         window: float = ROLLOUT_ACTIVITY_WINDOW_S) -> bool:
+        """近 window 秒内会话仍有活性（rollout/转录更新）→ 不判 silent。"""
+        ts = self._session_activity_at(att, bridge)
+        return ts is not None and (now - ts) < window
 
     def tick(self, now: float | None = None) -> None:
         now = now or _now()
@@ -122,6 +216,23 @@ class Monitor:
                 silent_for = now - self._snap_at[aid]
                 limit = self._silent_limit(aid)
                 if silent_for > limit and aid not in self._flagged:
+                    # FIX-SILENT-MISKILL（2026-11-29 sqlite-governance 实证）：
+                    # 快照差分只覆盖 worktree 写路径，读多写少的大改造任务
+                    # （大量读文件/跑测试不改树）长期无快照变化被误杀。判死
+                    # 前加第二信号——会话转录/rollout mtime 近 10 分钟内有
+                    # 更新即视为活跃，本轮不判 silent（也不发唤醒，工人正在
+                    # 干活，催办反而是干扰）。
+                    att = self.L.get_attempt(aid)
+                    if att and self._recently_active(att, bridge, now):
+                        self._record_recovery_event(
+                            aid, "attempt_silent_activity_exempt", {
+                                "attempt_id": aid,
+                                "silent_for_s": int(silent_for),
+                                "limit_s": int(limit),
+                                "detail": "worktree snapshot stale but session"
+                                          " transcript/rollout mtime active"
+                                          " within window; not silent"})
+                        continue
                     # FIX-SILENT-DISCIPLINE：先诊断唤醒，不直接判死
                     if self._try_recovery(aid, bridge, sid, now, silent_for, limit):
                         continue
@@ -148,18 +259,28 @@ class Monitor:
             self._record_snapshot(aid, wt, head)
 
     def _record_snapshot(self, aid: str, wt: dict, head: str) -> None:
-        """快照写 artifacts（诊断证据；恢复与人工接管都靠它）。"""
-        self.L.conn.execute(
-            "INSERT INTO artifacts (artifact_id, attempt_id, kind, uri,"
-            " meta_json, created_at) VALUES (?,?,?,?,?,?)",
-            (uuid.uuid4().hex, aid, "worktree_snapshot",
-             wt.get("path") or "",
-             json.dumps({"head": wt.get("base"), "branch": wt.get("branch"),
-                         "commits_ahead": wt.get("commits_ahead"),
-                         "dirty": wt.get("dirty"),
-                         "untracked": len(wt.get("untracked") or [])},
-                        ensure_ascii=False),
-             _iso(_now())))
+        """快照写 artifacts（诊断证据；恢复与人工接管都靠它）。
+
+        LOCK-CRASH-WAVE3：改走 Ledger._tx——monitor 每 tick 对每个 busy
+        attempt 写一次快照，是调度器内最高频的自治写；WAL 快照过期时
+        裸 execute 的兜底重试不传 conn 无法回滚快照，_tx 重试前先
+        ROLLBACK 重置，一次退避即恢复。
+        """
+        meta = json.dumps({"head": wt.get("base"), "branch": wt.get("branch"),
+                           "commits_ahead": wt.get("commits_ahead"),
+                           "dirty": wt.get("dirty"),
+                           "untracked": len(wt.get("untracked") or [])},
+                          ensure_ascii=False)
+        uri = wt.get("path") or ""
+        art_id = uuid.uuid4().hex
+
+        def _do():
+            self.L.conn.execute(
+                "INSERT INTO artifacts (artifact_id, attempt_id, kind, uri,"
+                " meta_json, created_at) VALUES (?,?,?,?,?,?)",
+                (art_id, aid, "worktree_snapshot", uri, meta, _iso(_now())))
+
+        self.L._tx(_do)
 
     # ---------- FIX-SILENT-DISCIPLINE：silent 判死前的恢复诊断 ----------
     def _record_recovery_event(self, aid: str, event_type: str, payload: dict) -> None:
@@ -277,9 +398,15 @@ class Monitor:
 
     # ---------- FIX-40：attempt_silent 抢救式回收 ----------
     def _branch_has_commits(self, att: dict) -> bool:
-        """attempt 分支相对基线有无新提交（git rev-list --count base..HEAD，
-        经现有 ssh 通道）。确定性检查：查不出/查询失败一律 False——
-        只有确证有新提交才救，维持判死路径的保守方向。"""
+        """attempt 分支相对基线有无交付事实（提交 或 worktree 脏）。
+
+        判定与空交付护栏同一纪律（交付验证=分支领先基线 ≥1 commit 且
+        worktree 干净）：rev-list --count base..HEAD > 0 → True；否则
+        worktree `git status --porcelain` 非空（已改未 commit / 新文件
+        untracked 的半提交态）同样算交付事实——抢救/复活接管后由收卷侧
+        补交 nudge 催 commit，而不是把半提交态误判成"无交付"直接判死。
+        确定性检查：ssh 查不出/查询失败一律 False——只有确证有交付才救，
+        维持判死路径的保守方向。"""
         import subprocess
         host_id = att.get("host_id") or ""
         # host_id 未回填（stale attempt 旧数据）：从合同 host 回退取 bridge/ssh 别名
@@ -300,7 +427,8 @@ class Monitor:
         if not wt:
             return False
         cmd = (f"cd {wt} && git rev-list --count origin/main..HEAD 2>/dev/null"
-               f" || git rev-list --count $(git merge-base HEAD origin/main)..HEAD")
+               f" || git rev-list --count $(git merge-base HEAD origin/main)..HEAD"
+               f"; git status --porcelain | head -1")
         try:
             if self._ssh is not None:
                 rc, out = self._ssh(host, cmd)
@@ -310,7 +438,16 @@ class Monitor:
                 rc, out = r.returncode, r.stdout + r.stderr
             if rc != 0:
                 return False
-            return int(out.strip().splitlines()[-1] or "0") > 0
+            lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
+            if not lines:
+                return False
+            try:
+                if int(lines[0]) > 0:
+                    return True
+            except (ValueError, IndexError):
+                pass
+            # 无提交但 worktree 有改动/untracked → 半提交态，算交付事实
+            return len(lines) > 1
         except Exception:
             return False
 

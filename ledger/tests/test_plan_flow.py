@@ -1,7 +1,7 @@
 """Tests for ledger.plan_flow (T6a 计划审批流，stdlib unittest，裸跑可过)。
 
-临时库 + 注入 mock：reviewer LLM 注入、feishu notify 注入捕获、
-ssh 探测 mock（禁真 ssh/真网关/真飞书）。禁开 repo 内 data/task-ledger.db。
+临时库 + 注入 mock：reviewer LLM 注入、notify 注入捕获、
+ssh 探测 mock（禁真 ssh/真网关/真通知）。禁开 repo 内 data/task-ledger.db。
 """
 
 import copy
@@ -74,7 +74,11 @@ class PlanFlowTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     # ---------- helpers ----------
+    _REGISTRY = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "resource_registry_fixture.json")
+
     def _submit(self, plan=None, **kw):
+        kw.setdefault("registry_path", self._REGISTRY)
         return plan_flow.submit_plan(
             plan or _valid_plan(), actor="test", db=self.db,
             review_llm=_review_ok, notify=self.notify, **kw)

@@ -160,24 +160,47 @@ def bridge_snapshot(key: str, entry: dict, *, client=None) -> dict:
         result.update({"token_masked": mask_token(token),
                        "token_last4": token[-4:] if token else None,
                        "token_readable": bool(token)})
-        if not client.ping():
-            return result
-        result.update({"online": True, "status": "online",
-                       "last_heartbeat": _now()})
-        try:
-            sessions = client.sessions()
-            busy, activity = _session_activity(sessions)
-            result.update({"busy_sessions": busy, "session_count": len(sessions),
-                           "status": "busy" if busy else "online"})
-            if activity:
-                result["last_heartbeat"] = activity
-        except Exception as exc:
-            # ping is the health source; a privileged/session API failure must
-            # not turn a reachable bridge into a false offline result.
-            result["session_error"] = type(exc).__name__
+        if client.ping():
+            result.update({"online": True, "status": "online",
+                           "last_heartbeat": _now()})
+            try:
+                sessions = client.sessions()
+                busy, activity = _session_activity(sessions)
+                result.update({"busy_sessions": busy,
+                               "session_count": len(sessions),
+                               "status": "busy" if busy else "online"})
+                if activity:
+                    result["last_heartbeat"] = activity
+            except Exception as exc:
+                # ping is the health source; a privileged/session API failure
+                # must not turn a reachable bridge into a false offline result.
+                result["session_error"] = type(exc).__name__
     except Exception as exc:
         result["health_error"] = type(exc).__name__
+    if not result["online"]:
+        # 桥健康检查失败 → 能力行 stale（桥下线不显示可用，评审 P1-2）；
+        # 恢复上报经 record_runner_capabilities 自动回 active。
+        _mark_capability_stale_on_offline(route)
     return result
+
+
+def _mark_capability_stale_on_offline(route: str) -> None:
+    """桥离线时把该桥能力行置 stale。best-effort：DB 不可达/无表不阻断
+    健康检查主流程（能力标记是观测副作用，非健康判定本身）。"""
+    try:
+        import os as _os
+        if not (_os.environ.get("LEDGER_DB") or _os.environ.get("LEDGER_REALM")):
+            return  # 无库配置（纯管理面/测试）：无能力表可标记
+        from ledger.api import _connect_rw, _db_path
+        from ledger.model_pool import mark_runner_offline
+        conn = _connect_rw(_db_path())
+        try:
+            mark_runner_offline(conn, route)
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
 
 
 def list_bridges() -> dict:
@@ -496,7 +519,9 @@ def _tail(text: str, limit: int = _TAIL_LIMIT) -> str:
 def build_remote_install_command(*, bridge_id: str, os_name: str, cli: str,
                                  endpoint: str, script_url: str, registry: str,
                                  realm: str, install_token: str,
-                                 host_name: str = "") -> tuple[str, str]:
+                                 host_name: str = "",
+                                 release_base_url: str = "",
+                                 version: str = "") -> tuple[str, str]:
     """组装经 ssh 远端执行的安装命令，返回 (审计安全摘要, 远端命令串)。
 
     远端命令作为 ssh 的单个参数传输（ssh 在目标机用登录 shell 解释它，
@@ -510,14 +535,20 @@ def build_remote_install_command(*, bridge_id: str, os_name: str, cli: str,
         # 与 install-bridge.sh 同源暴露（/static/install-bridge.ps1）。
         ps_url = script_url.replace(".sh", ".ps1").replace("'", "''")
         esc = lambda v: v.replace("'", "''")
+        # 下载用 curl.exe 而非 iwr：目标机系统代理启用但代理进程未运行时
+        # iwr 全线"无法连接到远程服务器"（X1 7890 代理实测），curl.exe 忽略
+        # IE 代理设置且 Win10+ 自带；局域网/中继地址必须直连。
         remote = ("powershell -NoProfile -ExecutionPolicy Bypass -Command \""
                   "$f = Join-Path $env:TEMP 'install-bridge.ps1'; "
-                  "iwr -UseBasicParsing -Uri '" + ps_url + "' -OutFile $f; "
+                  "curl.exe -s -m 120 -o $f '" + ps_url + "'; "
                   "& $f -BridgeId '" + esc(bridge_id) + "'"
                   " -Cli '" + esc(cli) + "'"
                   " -Endpoint '" + esc(endpoint) + "'"
                   " -InstallToken '" + esc(install_token) + "'"
-                  " -SkipFirewall\"")
+                  + (" -ReleaseBaseUrl '" + esc(release_base_url) + "'"
+                     if release_base_url else "")
+                  + (" -Version '" + esc(version) + "'" if version else "")
+                  + " -SkipFirewall\"")
         summary = ("install-bridge.ps1 -BridgeId " + bridge_id
                    + " -Cli " + cli + " -SkipFirewall")
         return summary, remote
@@ -542,7 +573,8 @@ def _default_probe(ssh_host: str) -> tuple[bool, str]:
         proc = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
              ssh_host, "hostname"],
-            capture_output=True, text=True, timeout=SSH_PROBE_TIMEOUT_S,
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=SSH_PROBE_TIMEOUT_S,
             check=False, shell=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, f"SSH 探测失败: {type(exc).__name__}"
@@ -558,7 +590,8 @@ def _default_runner(ssh_host: str, remote_cmd: str, timeout: float
     try:
         proc = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", ssh_host, remote_cmd],
-            capture_output=True, text=True, timeout=timeout,
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=timeout,
             check=False, shell=False)
         return proc.returncode, proc.stdout, proc.stderr
     except subprocess.TimeoutExpired:
@@ -695,6 +728,8 @@ def start_remote_install(body, *, actor: str, db_path: str,
                                "请改用复制命令模式")
 
     summary, remote_cmd = build_remote_install_command(
+        release_base_url=(getattr(body, "release_base_url", None) or ""),
+        version=(getattr(body, "version", None) or ""),
         bridge_id=body.bridge_id, os_name=body.os, cli=body.cli,
         endpoint=endpoint, script_url=script_url, registry=registry,
         realm=realm, install_token=install_token, host_name=host_name)

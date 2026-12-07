@@ -40,6 +40,11 @@ class ClassList {
   add(v){ this.values.add(v); }
   remove(v){ this.values.delete(v); }
   contains(v){ return this.values.has(v); }
+  toggle(v, force){
+    const on = force === undefined ? !this.values.has(v) : !!force;
+    if (on) this.values.add(v); else this.values.delete(v);
+    return on;
+  }
 }
 class Element {
   constructor(id, tag='div') {
@@ -63,10 +68,15 @@ const ids = [
  'verifier-auth-message','verifier-auth-link','verifier-model-options',
  'v-scope','v-gate','v-risk-tier','v-model-id','v-gateway-url',
  'v-concurrency','v-timeout','v-per-call-budget','v-daily-budget',
- 'realm-info','task-stats','inbox-counts','scheduler-health','settings-info'
+ 'realm-info','task-stats','inbox-counts','scheduler-health','settings-info',
+ 'cred-list','cred-form','cred-form-title','cred-form-error','cred-form-card',
+ 'cred-name','cred-backend','cred-base-url','cred-token','cred-token-hint',
+ 'cred-models','cred-models-hint','cred-provider-key','cred-save','cred-cancel',
+ 'cred-grants-card','cred-grants-list','cred-grants-count'
 ];
 const elements = Object.fromEntries(ids.map(id => [id, new Element(id)]));
 elements['v-scope'].value = 'global';
+elements['cred-backend'].value = 'kimi';
 elements['v-gate'].value = 'recovery_triage';
 elements['v-risk-tier'].value = 'low';
 elements['verifier-form'].reportValidity = () => true;
@@ -124,11 +134,204 @@ const fetch = async (path, opts={}) => {
 const sleep = () => new Promise(resolve => setImmediate(resolve));
 """
         suffix = "\n(async()=>{\nawait sleep(); requests.length=0; responses=[];\n" + initial + "\n" + body + "\n})().catch(e=>{console.error(e);process.exitCode=1;});\n"
-        proc = subprocess.run(
-            [self.node, "-e", prefix + admin_script() + suffix],
-            cwd=ROOT, text=True, capture_output=True, timeout=20)
+        # 脚本经临时文件传给 node：`node -e <超长脚本>` 会撞内核单参数上限
+        # （E2BIG / Argument list too long，2026-12-06 146 实证）。
+        import tempfile as _tf, os as _os
+        with _tf.NamedTemporaryFile("w", suffix=".js", delete=False,
+                                    encoding="utf-8") as _f:
+            _f.write(prefix + admin_script() + suffix)
+            _js_path = _f.name
+        try:
+            proc = subprocess.run(
+                [self.node, _js_path],
+                cwd=ROOT, text=True, capture_output=True, timeout=20)
+        finally:
+            _os.unlink(_js_path)
         if proc.returncode:
             self.fail(f"Node 行为测试失败：\n{proc.stdout}\n{proc.stderr}")
+
+    # ---------- 模型提供方（凭证控制面 B 期 · 管理台 UI） ----------
+
+    def test_cred_form_rejects_bad_input_without_losing_draft(self):
+        """填错立刻拦下且不清空输入——不懂配置的客户也不会白填一遍。"""
+        self.run_js(r"""
+credEl('cred-name').value = '公司 Kimi';
+credEl('cred-base-url').value = 'not-a-url';
+credEl('cred-token').value = 'short';
+credEl('cred-models').value = 'kimi code/k3';
+credEl('cred-provider-key').value = 'Bad Key';
+(async () => {
+  requests.length = 0;
+  await saveCredForm({preventDefault(){}});
+  const err = credEl('cred-form-error');
+  assert.ok(!err.classList.contains('hidden'), '校验失败必须显示错误条');
+  const text = err.textContent;
+  assert.ok(text.indexOf('Base URL') >= 0, '缺 Base URL 提示：' + text);
+  assert.ok(text.indexOf('8') >= 0, '缺 Token 长度提示：' + text);
+  assert.ok(text.indexOf('空格') >= 0, '缺模型含空格提示：' + text);
+  assert.ok(text.indexOf('provider_key') >= 0, '缺 provider_key 提示：' + text);
+  assert.strictEqual(requests.length, 0, '校验未过不得发请求');
+  assert.strictEqual(credEl('cred-name').value, '公司 Kimi', '校验失败不得清空输入');
+  assert.strictEqual(credEl('cred-models').value, 'kimi code/k3');
+})();
+""")
+
+    def test_cred_token_never_echoed_and_empty_keeps_server_value(self):
+        """token 永不回显；编辑时留空 = 不提交 auth_token（服务端保持原值）。"""
+        self.run_js(r"""
+(async () => {
+  openCredForm({cred_id:'cred-1', name:'公司 Kimi', backend:'kimi',
+                base_url:'https://api.example.com/v1',
+                models:['kimi-code/k3'], provider_key:'kimi-1',
+                auth_token_configured:true, auth_token_tail:'0001'});
+  assert.strictEqual(credEl('cred-token').value, '', '编辑态 token 框必须为空');
+  const hint = credEl('cred-token-hint').textContent;
+  assert.ok(hint.indexOf('0001') >= 0, '只允许回显末四位：' + hint);
+  assert.ok(hint.indexOf('留空则不修改') >= 0, '必须说明留空不改：' + hint);
+  assert.ok(credEl('cred-form').innerHTML.indexOf('sk-real-secret') < 0);
+
+  credEl('cred-name').value = '公司 Kimi';
+  credEl('cred-base-url').value = 'https://api.example.com/v1';
+  credEl('cred-models').value = 'kimi-code/k3';
+  requests.length = 0; responses = [];
+  responses.push({status:200, data:{cred_id:'cred-1'}});
+  await saveCredForm({preventDefault(){}});
+  const sent = JSON.parse(requests[0].opts.body);
+  assert.strictEqual(requests[0].opts.method, 'PUT');
+  assert.ok(!('auth_token' in sent), 'token 留空时不得提交 auth_token：' + JSON.stringify(sent));
+  assert.deepStrictEqual(sent.models, ['kimi-code/k3']);
+
+  // 未配置过 token 的行：placeholder 必须要求填写而非「留空不改」
+  openCredForm({cred_id:'cred-2', name:'待补', backend:'codex',
+                base_url:'https://api.example.com/v1', models:['auto:codex'],
+                provider_key:'', auth_token_configured:false, auth_token_tail:''});
+  assert.ok(credEl('cred-token-hint').textContent.indexOf('请填写') >= 0,
+    '未配置必须提示填写：' + credEl('cred-token-hint').textContent);
+})();
+""")
+
+    def test_cred_list_shows_tail_only_and_grant_counts(self):
+        """列表 token 列只出末四位；已授权桥按台数显示，悬停给全名。"""
+        self.run_js(r"""
+(async () => {
+  responses = [{status:200, data:{items:[{cred_id:'cred-1', name:'公司 Kimi',
+    backend:'kimi', base_url:'https://api.example.com/v1',
+    models:['kimi-code/k3','kimi-code/k2'], provider_key:'kimi-1',
+    enabled:true, auth_token_configured:true, auth_token_tail:'0001'}]}},
+   {status:200, data:{grants:[{bridge_id:'mac:kimi', decision:'allow'},
+                              {bridge_id:'mac:codex', decision:'deny'}]}}];
+  await loadCreds();
+  const html = credEl('cred-list').innerHTML;
+  assert.ok(html.indexOf('已配置 ····0001') >= 0, 'token 列必须只出末四位：' + html);
+  assert.ok(html.indexOf('sk-real-secret') < 0, '列表不得出现明文 token');
+  assert.ok(html.indexOf('1 台') >= 0, '已授权桥按台数显示（deny 不计）：' + html);
+  assert.ok(html.indexOf('mac:codex') < 0, 'deny 的主机不得算作已授权：' + html);
+  assert.ok(html.indexOf('title="mac:kimi"') >= 0, '悬停需给授权全名：' + html);
+  assert.ok(html.indexOf('data-act="probe"') >= 0, '必须有测试连接按钮');
+  assert.ok(html.indexOf('data-act="grants"') >= 0, '必须有授权主机按钮');
+})();
+""")
+
+    def test_cred_reload_button_refetches_bridge_catalog(self):
+        """「刷新」按钮连桥清单一起重取——新接入主机不必刷浏览器。"""
+        self.run_js(r"""
+(async () => {
+  credBridges = [];
+  credGrantsOpen = null;
+  responses = [{status:200, data:{items:[{cred_id:'cred-1', name:'公司 Kimi',
+    backend:'kimi', base_url:'https://api.example.com/v1', models:['kimi-code/k3'],
+    enabled:true, auth_token_configured:true, auth_token_tail:'0001'}]}},
+   {status:200, data:{grants:[]}},
+   {status:200, data:{items:[{route:'mac:kimi', host:'mac'},
+                             {route:'mac:codex', host:'mac'}]}}];
+  requests.length = 0;
+  await loadCreds(true);
+  const urls = requests.map(r => r.path);
+  assert.ok(urls.some(u => u === '/api/v1/admin/registry/bridges'),
+    '刷新必须重取桥清单：' + JSON.stringify(urls));
+  assert.strictEqual(credBridges.length, 2, '桥清单必须已缓存：' + credBridges.length);
+
+  // 非刷新路径复用缓存，不重复打注册表
+  requests.length = 0;
+  responses = [{status:200, data:{items:[]}}, {status:200, data:{grants:[]}}];
+  await loadCreds();
+  assert.ok(!requests.map(r => r.path).includes('/api/v1/admin/registry/bridges'),
+    '常规加载不得重复打桥清单');
+})();
+""")
+
+    def test_cred_probe_shows_failure_reason(self):
+        """填错 url 立刻在行内看到失败原因（产品化关键）。"""
+        self.run_js(r"""
+(async () => {
+  responses = [{status:200, data:{ok:false, status:401,
+                                 detail:'HTTP 401 未授权'}}];
+  await probeCred({cred_id:'cred-1', name:'公司 Kimi'});
+  const box = credEl('cred-probe-cred-1');
+  assert.ok(box.className.indexOf('err') >= 0, '失败必须标红：' + box.className);
+  assert.ok(box.textContent.indexOf('HTTP 401') >= 0, '必须展示原因：' + box.textContent);
+  assert.ok(box.textContent.indexOf('HTTP HTTP') < 0, '状态词不得重复拼接：' + box.textContent);
+
+  responses = [{status:200, data:{ok:true, status:200, detail:'models ok'}}];
+  await probeCred({cred_id:'cred-1', name:'公司 Kimi'});
+  assert.ok(box.className.indexOf('ok') >= 0, '成功必须标绿：' + box.className);
+})();
+""")
+
+    def test_cred_model_hint_warns_kimi_without_slash(self):
+        """kimi 模型缺「/」给黄色提示；含空格给红色错误。"""
+        self.run_js(r"""
+credEl('cred-backend').value = 'kimi';
+credEl('cred-models').value = 'k3';
+credHintForModels();
+let hint = credEl('cred-models-hint');
+assert.ok(hint.textContent.indexOf('kimi-code/k3') >= 0, '缺 kimi 示例提示：' + hint.textContent);
+assert.ok(hint.style.color.indexOf('#d4a72c') >= 0, '缺斜杠应为黄色警告：' + hint.style.color);
+assert.ok(!hint.classList.contains('hidden'), '提示必须可见');
+
+credEl('cred-models').value = 'kimi code/k3';
+credHintForModels();
+hint = credEl('cred-models-hint');
+assert.ok(hint.style.color.indexOf('var(--red)') >= 0, '含空格应为红色错误：' + hint.style.color);
+
+// codex 无斜杠不算异常
+credEl('cred-backend').value = 'codex';
+credEl('cred-models').value = 'auto:codex';
+credHintForModels();
+assert.ok(credEl('cred-models-hint').classList.contains('hidden'),
+  'codex 合法输入不应有提示：' + credEl('cred-models-hint').textContent);
+""")
+
+    def test_cred_grant_checkbox_saves_immediately(self):
+        """勾选即保存；失败回滚勾选态。"""
+        self.run_js(r"""
+credGrantsOpen = {cred_id:'cred-1', name:'公司 Kimi'};
+credBridges = [{route:'mac:kimi', host:'mac'}];
+credState.grants = {'cred-1':[]};
+(async () => {
+  renderCredGrants();
+  const box = credEl('cred-grants-list');
+  assert.ok(box.innerHTML.indexOf('data-cred-grant="mac:kimi"') >= 0,
+    '授权键必须取 route：' + box.innerHTML);
+  assert.ok(credEl('cred-grants-count').textContent.indexOf('0 / 1') >= 0,
+    '计数必须反映已授权数：' + credEl('cred-grants-count').textContent);
+
+  requests.length = 0;
+  responses = [{status:200, data:{ok:true}},
+               {status:200, data:{grants:[{bridge_id:'mac:kimi', decision:'allow'}]}}];
+  const input = {checked:true, disabled:false, dataset:{credGrant:'mac:kimi'}};
+  await box.listeners['change'][0]({target:{closest:()=>input}});
+  const sent = JSON.parse(requests[0].opts.body);
+  assert.deepStrictEqual(sent, {bridge_id:'mac:kimi', decision:'allow'});
+  assert.strictEqual(credState.grants['cred-1'][0].bridge_id, 'mac:kimi');
+
+  // 服务端报错：勾选态必须回滚，不能假装已授权
+  responses = [{status:403, detail:{detail:'需要 admin.ops'}}];
+  const off = {checked:false, disabled:false, dataset:{credGrant:'mac:kimi'}};
+  await box.listeners['change'][0]({target:{closest:()=>off}});
+  assert.strictEqual(off.checked, true, '保存失败必须回滚勾选态');
+})();
+""")
 
     def test_script_has_valid_syntax(self):
         proc = subprocess.run(

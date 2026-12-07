@@ -23,10 +23,11 @@
   .badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;border:1px solid var(--line)}
   .badge.ok{color:var(--ok);border-color:var(--ok)}
   .badge.err{color:var(--red);border-color:var(--red)}
+  .badge.warn{color:#d4a72c;border-color:#d4a72c}
   button.act{background:#223047;border:1px solid var(--accent);color:var(--fg);padding:5px 12px;border-radius:6px;cursor:pointer;font-size:13px}
   button.act:disabled{opacity:.4;cursor:not-allowed}
   button.danger{border-color:var(--red);color:var(--red);background:none}
-  input,select{background:#121417;border:1px solid var(--line);color:var(--fg);padding:6px 10px;border-radius:6px;font-size:13px}
+  input,select,textarea{background:#121417;border:1px solid var(--line);color:var(--fg);padding:6px 10px;border-radius:6px;font-size:13px}
   .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}
   .muted{color:var(--muted)}
   #authbar{margin-left:auto;display:flex;gap:8px;align-items:center}
@@ -43,6 +44,8 @@
   .field label{color:var(--muted);font-size:13px}
   .field input,.field select{width:100%;min-height:36px}
   .field input:invalid{border-color:var(--red)}
+  .field textarea{width:100%;min-height:80px;font:inherit}
+  .row-actions{display:flex;flex-wrap:wrap;gap:6px}
   .field .hint{color:var(--muted);font-size:12px}
   .host-checks{display:flex;flex-wrap:wrap;gap:6px 14px;padding:6px 0;max-height:180px;overflow-y:auto}
   .host-checks label{display:inline-flex;align-items:center;gap:6px;color:var(--fg);font-size:13px;white-space:nowrap}
@@ -82,6 +85,8 @@
     <button data-view="devices" data-cap="admin.ops">添加设备</button>
     <button data-view="grants" data-cap="admin.ops">授权管理</button>
     <button data-view="verifier" data-cap="admin.ops">验收器</button>
+    <button data-view="modelpool" data-cap="admin.ops">模型池</button>
+    <button data-view="providers" data-cap="admin.ops">模型提供方</button>
     <button data-view="bridges" data-cap="admin.ops">桥管理</button>
     <button data-view="federation">联邦互联</button>
     <button data-view="settings">设置</button>
@@ -124,6 +129,12 @@
       <button class="act" onclick="openBridgeWizard()">+ 添加桥</button></div>
       <div class="muted">配置显示而非猜测默认模型；token 仅显示掩码/后四位，轮换请走服务端 CLI。修改默认模型后请重启调度器；新会话继承该默认值。</div>
       <div id="bridge-admin-list"></div>
+    </div>
+    <!-- BRIDGE-REG-P2：撤桥对称生命周期 -->
+    <div class="card"><div class="section-heading"><h2>桥生命周期（注册表）</h2>
+      <button class="act" onclick="loadBridgeLifecycle()">刷新</button></div>
+      <div class="muted">撤桥走 drain 流程：draining 立即阻断新派单（门禁+调度双侧），在途任务用旧 client 跑完；六项判定全过才允许退役。retired 记录永久保留审计，bridge_id 永不复用。</div>
+      <div id="bridge-lifecycle-list"></div>
     </div>
     <div class="card"><h2>桥运维审计</h2><div id="bridge-audit"></div></div>
   </section>
@@ -355,6 +366,127 @@
     </div>
     <div class="card"><h2>运维提示</h2>
       <div class="muted">模型不可用或预算耗尽必须由服务端 fail-closed 并转人工。本页面不展示密钥，也不提供绕过策略门、自动合并或重派的入口。standard 及以上 tier 的人工要求不因本配置改变。</div>
+    </div>
+  </section>
+  <!-- 模型池：Policy / Catalog / Capabilities / Grants 四视图（ChatGPT 评审：
+       目录 ≠ 能力 ≠ 授权；单页无构建链，全部走 /api/v1/admin/model-*） -->
+  <section id="view-modelpool" class="hidden">
+    <div class="card">
+      <div class="section-heading">
+        <h2>策略 · 当前 Realm</h2>
+        <span id="mp-policy-version" class="badge">未加载</span>
+      </div>
+      <p class="muted">优先级：显式 Deny &gt; 显式 Allow &gt; Realm 默认策略。策略切换只影响本 realm，version 自增供客户端缓存比对。</p>
+      <div class="row">
+        <span class="muted">模式：</span>
+        <span id="mp-policy-mode" class="badge">—</span>
+        <button class="act" id="mp-mode-open" onclick="setPoolMode('open')">切换为 OPEN</button>
+        <button class="act" id="mp-mode-allowlist" onclick="setPoolMode('allowlist')">切换为 ALLOWLIST</button>
+        <button class="act" onclick="loadModelPool()">刷新</button>
+      </div>
+      <div id="mp-policy-warn" class="notice hidden"></div>
+    </div>
+    <div class="card">
+      <div class="section-heading"><h2>目录 · Catalog（系统认识哪些模型）</h2></div>
+      <p class="muted">目录 ≠ 授权：入池只让模型可被选择，能否执行由策略与 Grants 决定。source：declared=桥自报回流 / discovered=网关路由发现 / manual=人工添加 / legacy-migrated=存量平移。</p>
+      <div id="mp-catalog"></div>
+      <form id="mp-catalog-form" autocomplete="off">
+        <div class="form-grid" style="margin-top:12px">
+          <div class="field"><label for="mp-backend">后端</label>
+            <select id="mp-backend">
+              <option value="kimi">kimi</option>
+              <option value="claude">claude</option>
+              <option value="codex">codex</option>
+            </select>
+          </div>
+          <div class="field"><label for="mp-model-id">模型名（model_id）</label>
+            <input id="mp-model-id" required maxlength="200" placeholder="kimi-for-coding">
+            <span class="hint">填后端 CLI 认识的模型名，如 kimi-for-coding / gpt-5-codex / claude-sonnet-4-5</span>
+          </div>
+          <div class="field"><label for="mp-display-name">显示名（可选）</label>
+            <input id="mp-display-name" maxlength="200" placeholder="留空则用模型名">
+          </div>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="act">添加到目录</button>
+          <span class="muted">添加后 source 标记为 manual，不会自动授权</span>
+        </div>
+      </form>
+    </div>
+    <div class="card">
+      <div class="section-heading"><h2>能力 · Capabilities（桥自报，只读）</h2></div>
+      <p class="muted">桥接入后自动上报可用模型；超 TTL 未见上报或桥下线标 stale（选择器不再显示为可用），恢复上报自动回 active。能力发现 ≠ 权限授予，上报永不写 Grants。</p>
+      <div id="mp-capabilities"></div>
+    </div>
+    <div class="card">
+      <div class="section-heading"><h2>授权 · Grants 决策矩阵（当前 Realm）</h2></div>
+      <p class="muted">三态：允许 / 拒绝 / 未设置。显式 Deny 优先于一切（OPEN 模式下同样生效），且能力上报永不复活 Deny；ALLOWLIST 下「未设置」= 不可用，需显式允许。</p>
+      <div id="mp-grants"></div>
+    </div>
+  </section>
+  <!-- 模型提供方：凭证控制面 B 期（LLM 凭证 CRUD + 按桥授权 + 测试连接；
+       全部走 /api/v1/admin/llm-credentials，token 只回末四位、永不回显真值） -->
+  <section id="view-providers" class="hidden">
+    <div class="card">
+      <div class="section-heading">
+        <h2>模型提供方</h2>
+        <span class="row-actions">
+          <button class="act" id="cred-reload" onclick="loadCreds(true)">刷新</button>
+          <button class="act" id="cred-new" data-cap="admin.ops" onclick="openCredForm()">新建提供方</button>
+        </span>
+      </div>
+      <p class="muted">这里登记各家大模型的接入地址与 Token，再按需授权给具体主机。Token 保存后只显示末四位，页面任何位置都不会回显完整值。</p>
+      <div id="cred-list"><span class="muted">加载中…</span></div>
+    </div>
+    <div class="card hidden" id="cred-form-card">
+      <h2 id="cred-form-title">新建提供方</h2>
+      <div id="cred-form-error" class="notice err hidden" role="alert"></div>
+      <form id="cred-form" autocomplete="off">
+        <div class="form-grid">
+          <div class="field"><label for="cred-name">名称</label>
+            <input id="cred-name" required maxlength="100" placeholder="如：公司 Kimi 账号">
+            <span class="hint">给自己看的名字，可重复</span>
+          </div>
+          <div class="field"><label for="cred-backend">后端</label>
+            <select id="cred-backend">
+              <option value="kimi">kimi</option>
+              <option value="codex">codex</option>
+              <option value="claude">claude</option>
+            </select>
+            <span class="hint">保存后不可修改</span>
+          </div>
+          <div class="field"><label for="cred-base-url">Base URL</label>
+            <input id="cred-base-url" required maxlength="500" placeholder="https://api.example.com/v1">
+            <span class="hint">必须以 http:// 或 https:// 开头；填错可点列表里的「测试连接」立刻验证</span>
+          </div>
+          <div class="field"><label for="cred-token">Token</label>
+            <input id="cred-token" type="password" maxlength="2000" autocomplete="new-password" placeholder="粘贴提供方 API Token">
+            <span class="hint" id="cred-token-hint">至少 8 个字符</span>
+          </div>
+          <div class="field"><label for="cred-models">模型（每行一个）</label>
+            <textarea id="cred-models" rows="4" placeholder="kimi-code/k3"></textarea>
+            <span class="hint">填后端 CLI 原生模型 id，每行一个（也可用逗号分隔），不能含空格。示例：kimi 填 <code>kimi-code/k3</code>；codex 可填 <code>auto:codex</code> 或 <code>gpt-5-codex</code>。</span>
+            <span class="hint" id="cred-models-hint"></span>
+          </div>
+          <div class="field"><label for="cred-provider-key">provider_key（选填）</label>
+            <input id="cred-provider-key" maxlength="63" placeholder="留空自动生成">
+            <span class="hint">写入 CLI 配置的提供方键名，仅限小写字母、数字、<code>-</code>、<code>_</code>；留空自动生成</span>
+          </div>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="act" id="cred-save" data-cap="admin.ops">保存</button>
+          <button type="button" class="act" id="cred-cancel" onclick="closeCredForm()">取消</button>
+        </div>
+      </form>
+    </div>
+    <div class="card hidden" id="cred-grants-card">
+      <div class="section-heading">
+        <h2 id="cred-grants-title">授权主机</h2>
+        <button class="act" onclick="closeCredGrants()">收起</button>
+      </div>
+      <p class="muted">勾选即保存：勾上的主机可以拉取这个提供方的 Token，取消勾选立即收回。</p>
+      <div id="cred-grants-count" class="muted"></div>
+      <div id="cred-grants-list"><span class="muted">加载中…</span></div>
     </div>
   </section>
   <!-- 设置 -->
@@ -2666,8 +2798,7 @@ var qrcode = function() {
     return qrcode;
 }));
 
-</script>
-<script>
+
 let token = localStorage.getItem('admin_token') || '';
 document.getElementById('token-input').value = token;
 updateAuthState();
@@ -2704,7 +2835,7 @@ function capsSatisfies(cap){
   return (capsState.caps || []).indexOf(cap) !== -1;
 }
 function applyCapsToNav(){
-  document.querySelectorAll('nav button[data-cap]').forEach(btn=>{
+  document.querySelectorAll('button[data-cap]').forEach(btn=>{
     const need = btn.dataset.cap.split(' ').filter(Boolean);
     const ok = need.some(capsSatisfies);
     btn.classList.toggle('hidden', !ok);
@@ -2734,7 +2865,7 @@ function applyCapsToNav(){
 async function loadCaps(){
   if (!token) { // 未认证：还原全部入口，由服务端 401/403 兜底
     capsState = {loaded: false, isDispatcher: false, caps: []};
-    document.querySelectorAll('nav button[data-cap]').forEach(b=>{ b.classList.remove('hidden'); b.disabled = false; });
+    document.querySelectorAll('button[data-cap]').forEach(b=>{ b.classList.remove('hidden'); b.disabled = false; });
     document.getElementById('cap-locked-banner').classList.add('hidden');
     return;
   }
@@ -2766,7 +2897,9 @@ async function refresh(){
   if (active === 'grants') await loadGrants();
   if (active === 'devices') { await loadDeviceRealms(); await loadAvailableHosts(); await loadPairingSessions(); }
   if (active === 'verifier') await loadVerifierConfig();
-  if (active === 'bridges') { await loadBridgeAdmin(); await loadBridgeAudit(); }
+  if (active === 'modelpool') await loadModelPool();
+  if (active === 'providers') await loadCreds();
+  if (active === 'bridges') { await loadBridgeAdmin(); await loadBridgeLifecycle(); await loadBridgeAudit(); }
   if (active === 'federation') await loadFederation();
 }
 
@@ -2843,6 +2976,123 @@ async function loadBridgeAudit(){
     document.getElementById('bridge-audit').innerHTML = '<table><tr><th>时间</th><th>桥</th><th>事件</th><th>操作者</th><th>前置 attempt</th><th>结果</th></tr>' +
       d.items.map(e => '<tr><td>' + esc(e.occurred_at) + '</td><td>' + esc(e.route) + '</td><td>' + esc(e.event_type) + '</td><td>' + esc(e.actor_id) + '</td><td>' + esc(e.payload.pre_attempt_count) + '</td><td>' + esc(e.payload.result) + '</td></tr>').join('') + '</table>';
   } catch(e) {}
+}
+
+// BRIDGE-REG-P2：撤桥对称生命周期。drain 进度展示在途任务数；强制隔离需
+// 二次确认（输入完整 route + 勾选知晓中断在途）；retired 永久保留展示。
+const LC_STATUS_BADGE = {active: 'ok', validating: 'ok', draining: 'warn',
+  disabled: 'warn', retired: 'err', registered: '', pending: ''};
+const LC_STATUS_LABEL = {active: '可调度', validating: '验收中',
+  draining: '撤桥中(drain)', disabled: '已停用', retired: '已退役',
+  registered: '已注册', pending: '待注册'};
+async function loadBridgeLifecycle(){
+  const box = document.getElementById('bridge-lifecycle-list');
+  try {
+    const d = await api('/api/v1/admin/bridges-lifecycle');
+    if (!d.items || !d.items.length) {
+      box.innerHTML = '<div class="muted">注册表暂无桥记录。</div>'; return;
+    }
+    box.innerHTML = '<table><tr><th>bridge_id</th><th>状态</th><th>drain 进度</th><th>退役信息</th><th>操作</th></tr>' +
+      d.items.map(b => {
+        const badge = LC_STATUS_BADGE[b.status] || '';
+        let drainCell = '<span class="muted">—</span>';
+        if (b.status === 'draining' && b.drain) {
+          if (b.drain.error) {
+            drainCell = '<span class="badge err">判定失败</span> ' + esc(b.drain.error);
+          } else {
+            const checks = Object.entries(b.drain.checks || {}).map(([k, c]) =>
+              '<div>' + (c.ok ? '✅' : '⛔') + ' ' + esc(k) +
+              (c.count !== null && c.count !== undefined ? '（' + c.count + '）' : '') +
+              (c.detail ? ' <span class="muted">' + esc(c.detail) + '</span>' : '') + '</div>').join('');
+            drainCell = '<div>在途任务数：<b>' + esc(b.drain.inflight_count) + '</b> · ' +
+              (b.drain.complete ? '<span class="badge ok">drain 完成，可退役</span>'
+                                : '<span class="badge warn">drain 进行中</span>') + '</div>' + checks;
+          }
+        }
+        const retireCell = b.status === 'retired'
+          ? '<div>' + esc(b.retired_at || '') + '</div><div class="muted">' + esc(b.retirement_reason || '') + '</div>'
+          : '<span class="muted">—</span>';
+        let actions = '';
+        if (b.status === 'active')
+          actions = '<button class="act" data-route="' + esc(b.bridge_id) + '" onclick="drainBridgeP2(this)">撤桥(drain)</button> ' +
+                    '<button class="act danger" data-route="' + esc(b.bridge_id) + '" onclick="forceIsolateBridge(this)">强制隔离</button>';
+        else if (b.status === 'draining')
+          actions = '<button class="act" data-route="' + esc(b.bridge_id) + '" onclick="retryDrain(this)">重试发布/应用</button> ' +
+                    '<button class="act danger" data-route="' + esc(b.bridge_id) + '" onclick="forceIsolateBridge(this)">强制隔离</button> ' +
+                    '<button class="act danger" data-route="' + esc(b.bridge_id) + '" onclick="retireBridge(this)">退役</button>';
+        else if (b.status === 'disabled')
+          actions = '<button class="act danger" data-route="' + esc(b.bridge_id) + '" onclick="retireBridge(this)">退役</button>';
+        else if (b.status === 'retired')
+          actions = '<button class="act" data-route="' + esc(b.bridge_id) + '" onclick="reactivateBridge(this)">重新激活</button>';
+        return '<tr><td>' + esc(b.bridge_id) + '</td>' +
+          '<td><span class="badge ' + badge + '">' + esc(LC_STATUS_LABEL[b.status] || b.status) + '</span></td>' +
+          '<td>' + drainCell + '</td><td>' + retireCell + '</td><td>' + actions + '</td></tr>';
+      }).join('') + '</table>';
+  } catch(e) {
+    box.innerHTML = '<span class="badge err">无法读取注册表生命周期（需 admin.ops）</span>';
+  }
+}
+async function drainBridgeP2(btn){
+  const route = btn.dataset.route;
+  if (!window.confirm('撤桥 ' + route + '？\n进入 draining 后立即阻断该桥新派单（门禁+调度双侧），在途任务继续用旧 client 跑完。')) return;
+  btn.disabled = true;
+  try {
+    const d = await api('/api/v1/admin/bridges/' + encodeURIComponent(route) + '/drain', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({reason: '管理台撤桥'})
+    });
+    toast(d.applied === false ? ('已进入 draining；' + (d.notice || '调度器未确认应用，可重试')) : '已进入 draining：' + route);
+  } catch(e) {} finally { btn.disabled = false; await loadBridgeLifecycle(); await loadBridgeAudit(); }
+}
+async function retryDrain(btn){
+  const route = btn.dataset.route;
+  btn.disabled = true;
+  try {
+    const d = await api('/api/v1/admin/bridges/' + encodeURIComponent(route) + '/drain/retry', {method: 'POST'});
+    toast(d.applied ? '已重新发布并应用' : '已触发重试；调度器确认以 drain 判定为准');
+  } catch(e) {} finally { btn.disabled = false; await loadBridgeLifecycle(); }
+}
+async function retireBridge(btn){
+  const route = btn.dataset.route;
+  const input = window.prompt('退役是不可逆终态（记录永久保留，bridge_id 永不复用）。\n请输入完整桥名以确认：' + route, '');
+  if (input === null) return;
+  const reason = window.prompt('退役原因（必填，落审计）：', '');
+  if (reason === null || !reason.trim()) { toast('退役原因必填', true); return; }
+  btn.disabled = true;
+  try {
+    const d = await api('/api/v1/admin/bridges/' + encodeURIComponent(route) + '/retire', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({confirm_route: input, reason: reason})
+    });
+    toast(d.ok ? ('已退役：' + route) : '退役未完成');
+  } catch(e) {} finally { btn.disabled = false; await loadBridgeLifecycle(); await loadBridgeAudit(); }
+}
+async function forceIsolateBridge(btn){
+  const route = btn.dataset.route;
+  if (!window.confirm('高危操作：强制隔离 ' + route + '？\n该操作可能中断该桥全部在途任务（明确标注）。')) return;
+  const input = window.prompt('二次确认——请输入完整桥名：' + route, '');
+  if (input === null) return;
+  btn.disabled = true;
+  try {
+    const d = await api('/api/v1/admin/bridges/' + encodeURIComponent(route) + '/force-isolate', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({confirm: true, confirm_route: input, reason: '管理台强制隔离'})
+    });
+    toast('已强制隔离 ' + route + '（在途 ' + (d.inflight_at_isolation || 0) + ' 个 attempt 可能中断）');
+  } catch(e) {} finally { btn.disabled = false; await loadBridgeLifecycle(); await loadBridgeAudit(); }
+}
+async function reactivateBridge(btn){
+  const route = btn.dataset.route;
+  const reason = window.prompt('重新激活 ' + route + ' 的原因（必填，落审计；激活后需重新走 G 链验收）：', '');
+  if (reason === null || !reason.trim()) { toast('激活原因必填', true); return; }
+  btn.disabled = true;
+  try {
+    const d = await api('/api/v1/admin/bridges/' + encodeURIComponent(route) + '/reactivate', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({reason: reason})
+    });
+    toast(d.notice || ('已重新激活：' + route));
+  } catch(e) {} finally { btn.disabled = false; await loadBridgeLifecycle(); await loadBridgeAudit(); }
 }
 // DEPLOY-UX B 段：添加桥向导。命令生成完全走服务端契约，前端不保存 install_token。
 let bwState = { bridgeId: '', installToken: '', cmd: '', waitTimer: null, waitDeadline: 0, refreshTimer: null, probeTimer: null, jobTimer: null, jobId: null, sshReachable: false };
@@ -3769,12 +4019,500 @@ verifierEl('verifier-auth-link').addEventListener('click', event => {
   verifierEl('token-input').scrollIntoView({behavior: 'smooth', block: 'center'});
 });
 
+// ---------------------------------------------------------------------------
+// 模型池四视图（Policy / Catalog / Capabilities / Grants）。数据源全部是
+// /api/v1/admin/model-*（global_admin_only）；目录/能力/授权三层分离，
+// 本页只组装展示与显式管理动作，不做任何本地推断冒充服务端事实。
+let mpState = {policy: null, catalog: [], caps: [], matrix: null, realmId: ''};
+function mpRealmParam(){
+  return mpState.realmId ? ('?realm_id=' + encodeURIComponent(mpState.realmId)) : '';
+}
+function mpSourceLabel(s){
+  return {declared: 'declared · 桥自报', discovered: 'discovered · 路由发现',
+          manual: 'manual · 人工添加', 'legacy-migrated': 'legacy-migrated · 存量平移',
+          legacy: 'legacy · 语义不明'}[s] || (s || '—');
+}
+async function loadModelPool(){
+  try {
+    const d = await api('/api/v1/admin/model-policy' + mpRealmParam());
+    mpState.policy = d.policy || null;
+    renderMpPolicy();
+  } catch(e) {
+    document.getElementById('mp-policy-mode').textContent = '读取失败';
+    document.getElementById('mp-policy-version').textContent = '—';
+  }
+  await loadMpCatalog();
+  await Promise.all([loadMpCapabilities(), loadMpMatrix()]);
+}
+function renderMpPolicy(){
+  const p = mpState.policy;
+  if (!p) return;
+  const modeEl = document.getElementById('mp-policy-mode');
+  modeEl.textContent = p.mode === 'allowlist' ? 'ALLOWLIST · 白名单' : 'OPEN · 开放';
+  modeEl.className = 'badge ' + (p.mode === 'allowlist' ? 'warn' : 'ok');
+  document.getElementById('mp-policy-version').textContent = 'policy_version ' + (p.version ?? 0);
+  document.getElementById('mp-mode-open').disabled = p.mode === 'open';
+  document.getElementById('mp-mode-allowlist').disabled = p.mode === 'allowlist';
+  const warn = document.getElementById('mp-policy-warn');
+  const granted = (mpState.matrix && mpState.matrix.rows || []).filter(r => r.decision === 'allow' && r.enabled).length;
+  if (p.mode === 'allowlist' && granted === 0) {
+    warn.textContent = '当前 ALLOWLIST 且零授权：本 realm 全部显式模型请求都会被拒绝（全拒）。请先在下方 Grants 矩阵中允许所需模型。';
+    warn.classList.remove('hidden');
+  } else {
+    warn.classList.add('hidden');
+  }
+}
+async function setPoolMode(mode){
+  const p = mpState.policy || {};
+  if (p.mode === mode) return;
+  const msg = mode === 'allowlist'
+    ? '确认切换为 ALLOWLIST？\n\n白名单外的显式模型请求将全部被拒绝；若当前零授权（allow 且启用），切换即等于全拒。显式 Deny 仍然优先生效。'
+    : '确认切换为 OPEN？\n\n目录内模型默认可用（显式 Deny 除外）；ALLOWLIST 白名单行保留但不生效。';
+  if (!window.confirm(msg)) return;
+  try {
+    const d = await api('/api/v1/admin/model-policy', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({realm_id: mpState.realmId || 'default', mode})
+    });
+    mpState.policy = d.policy || mpState.policy;
+    toast('策略已切换为 ' + (mode === 'allowlist' ? 'ALLOWLIST' : 'OPEN') +
+          '（policy_version ' + (d.policy && d.policy.version) + '）');
+    renderMpPolicy();
+  } catch(e) {}
+}
+async function loadMpCatalog(){
+  const box = document.getElementById('mp-catalog');
+  try {
+    const d = await api('/api/v1/admin/model-catalog' + mpRealmParam());
+    mpState.catalog = d.models || [];
+    if (d.realm_id) mpState.realmId = d.realm_id;
+    renderMpCatalog();
+  } catch(e) {
+    box.innerHTML = '<span class="badge err">目录读取失败（需 admin.ops）</span>';
+  }
+}
+function renderMpCatalog(){
+  const box = document.getElementById('mp-catalog');
+  const rows = mpState.catalog.map(m =>
+    '<tr><td><code>' + esc(m.model_key) + '</code></td><td>' + esc(m.backend) + '</td>' +
+    '<td>' + esc(m.model_id) + '</td><td>' + esc(m.display_name || '—') + '</td>' +
+    '<td>' + esc(mpSourceLabel(m.source)) + '</td>' +
+    '<td><button class="act danger" onclick="removeMpCatalog(\'' + esc(m.model_key) + '\')">移出目录</button></td></tr>').join('');
+  box.innerHTML = rows
+    ? '<table><tr><th>model_key</th><th>backend</th><th>model_id</th><th>显示名</th><th>来源</th><th></th></tr>' + rows + '</table>'
+    : '<div class="muted">目录为空：桥接入后自动上报可用模型，或手动添加。</div>';
+}
+document.getElementById('mp-catalog-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const backend = document.getElementById('mp-backend').value;
+  const modelId = document.getElementById('mp-model-id').value.trim();
+  if (!modelId) return;
+  try {
+    await api('/api/v1/admin/model-catalog', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({model_key: backend + ':' + modelId,
+                            display_name: document.getElementById('mp-display-name').value.trim(),
+                            source: 'manual'})
+    });
+    toast('已加入目录：' + backend + ':' + modelId + '（manual；未授权，请到 Grants 决策）');
+    document.getElementById('mp-model-id').value = '';
+    document.getElementById('mp-display-name').value = '';
+    loadMpCatalog(); loadMpMatrix();
+  } catch(e) {}
+});
+async function removeMpCatalog(modelKey){
+  if (!window.confirm('把 ' + modelKey + ' 移出目录？\n该模型的授权行会一并移除；桥再次上报时仍以 declared 回流目录。')) return;
+  try {
+    await api('/api/v1/admin/model-catalog/' + encodeURIComponent(modelKey), {method: 'DELETE'});
+    toast('已移出目录：' + modelKey);
+    loadMpCatalog(); loadMpMatrix();
+  } catch(e) {}
+}
+async function loadMpCapabilities(){
+  const box = document.getElementById('mp-capabilities');
+  try {
+    const d = await api('/api/v1/admin/model-capabilities');
+    mpState.caps = d.capabilities || [];
+    renderMpCapabilities();
+  } catch(e) {
+    box.innerHTML = '<span class="badge err">能力读取失败（需 admin.ops）</span>';
+  }
+}
+function renderMpCapabilities(){
+  const box = document.getElementById('mp-capabilities');
+  const rows = mpState.caps.map(c => {
+    const st = c.status === 'active'
+      ? '<span class="badge ok">active</span>'
+      : '<span class="badge warn">stale</span>';
+    const avail = c.available ? '' : ' <span class="badge err">不可用</span>';
+    return '<tr><td>' + esc(c.runner_id) + '</td><td>' + esc(c.backend || '—') + '</td>' +
+      '<td>' + esc(c.model_id) + '</td><td>' + esc(c.source) + '</td>' +
+      '<td>' + st + avail + '</td><td>' + esc(c.last_seen_at || '—') + '</td></tr>';
+  }).join('');
+  box.innerHTML = rows
+    ? '<table><tr><th>桥（runner）</th><th>backend</th><th>model_id</th><th>source</th><th>状态</th><th>last_seen</th></tr>' + rows + '</table>'
+    : '<div class="muted">桥接入后自动上报可用模型，或手动添加（目录页）。</div>';
+}
+async function loadMpMatrix(){
+  const box = document.getElementById('mp-grants');
+  try {
+    const d = await api('/api/v1/admin/model-grants/matrix' + mpRealmParam());
+    mpState.matrix = d;
+    if (d.realm_id) mpState.realmId = d.realm_id;
+    if (d.policy) { mpState.policy = d.policy; renderMpPolicy(); }
+    renderMpMatrix();
+  } catch(e) {
+    box.innerHTML = '<span class="badge err">授权矩阵读取失败（需 admin.ops）</span>';
+  }
+}
+function mpDecisionCell(row){
+  const cur = row.decision === 'allow' && row.enabled ? 'allow'
+    : row.decision === 'deny' ? 'deny' : 'unset';
+  const btn = (val, label, cls) =>
+    '<button class="act ' + cls + '" ' + (cur === val ? 'disabled' : '') +
+    ' onclick="setMpDecision(\'' + esc(row.model_key) + '\',\'' + val + '\')">' + label + '</button>';
+  const state = cur === 'allow' ? '<span class="badge ok">允许</span>'
+    : cur === 'deny' ? '<span class="badge err">拒绝</span>'
+    : '<span class="badge">未设置</span>';
+  return state + ' <span class="row" style="display:inline-flex;margin:0">' +
+    btn('allow', '允许', '') + btn('deny', '拒绝', 'danger') + btn('unset', '未设置', '') + '</span>';
+}
+function renderMpMatrix(){
+  const box = document.getElementById('mp-grants');
+  const d = mpState.matrix || {rows: []};
+  const rows = (d.rows || []).map(row =>
+    '<tr><td><code>' + esc(row.model_key) + '</code></td><td>' + esc(row.backend) + '</td>' +
+    '<td>' + esc(mpSourceLabel(row.source)) + '</td><td>' + mpDecisionCell(row) + '</td>' +
+    '<td class="muted">' + esc(row.granted_by || '') + (row.updated_at ? '<br>' + esc(row.updated_at) : '') + '</td></tr>').join('');
+  const bulkBtn = d.policy && d.policy.mode === 'allowlist'
+    ? '<div class="form-actions"><button class="act" onclick="allowAllDiscovered()">一键允许全部 declared/discovered</button>' +
+      '<span class="muted">仅 ALLOWLIST 下有意义；已是 Deny 的行不会被覆盖</span></div>'
+    : '';
+  box.innerHTML = (rows
+    ? '<table><tr><th>model_key</th><th>backend</th><th>来源</th><th>决策（显式 Deny 优先）</th><th>操作者/时间</th></tr>' + rows + '</table>'
+    : '<div class="muted">暂无决策对象：桥接入后自动上报可用模型，或先在目录页手动添加。</div>') + bulkBtn;
+}
+async function setMpDecision(modelKey, decision){
+  const realm = mpState.realmId || 'default';
+  try {
+    if (decision === 'unset') {
+      await api('/api/v1/admin/model-grant-decision/' + encodeURIComponent(realm) + '/' +
+                encodeURIComponent(modelKey), {method: 'DELETE'});
+      toast('已恢复未设置：' + modelKey);
+    } else {
+      await api('/api/v1/admin/model-grants', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({realm_id: realm, model_key: modelKey,
+                              decision, enabled: true})
+      });
+      toast((decision === 'allow' ? '已允许：' : '已拒绝：') + modelKey);
+    }
+    loadMpMatrix(); renderMpPolicy();
+  } catch(e) {}
+}
+async function allowAllDiscovered(){
+  const rows = (mpState.matrix && mpState.matrix.rows || []).filter(
+    r => (r.source === 'declared' || r.source === 'discovered') &&
+         !(r.decision === 'deny'));
+  if (!rows.length) { toast('没有可一键允许的 declared/discovered 模型（Deny 行不覆盖）'); return; }
+  if (!window.confirm('一键允许 ' + rows.length + ' 个 declared/discovered 模型？\n已是 Deny 的行不覆盖。')) return;
+  const realm = mpState.realmId || 'default';
+  let okCount = 0;
+  for (const row of rows) {
+    try {
+      await api('/api/v1/admin/model-grants', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({realm_id: realm, model_key: row.model_key,
+                              decision: 'allow', enabled: true})
+      });
+      okCount++;
+    } catch(e) {}
+  }
+  toast('已允许 ' + okCount + '/' + rows.length + ' 个模型');
+  loadMpMatrix(); renderMpPolicy();
+}
+
+// ---------------------------------------------------------------------------
+// 模型提供方（凭证控制面 B 期）：token 永不回显——列表只用服务端回的
+// auth_token_tail；编辑时 token 输入留空=不改原值。
+let credState = {items: [], grants: {}};
+let credEditing = null;
+let credGrantsOpen = null;
+// 注册表桥清单（/api/v1/admin/registry/bridges）；授权键取 route——桥拉取
+// /bridges/{route}/llm-credentials 按 route 比对 llm_cred_grants.bridge_id。
+let credBridges = [];
+function credBridgeKey(b){ return b.route || b.bridge_id || ''; }
+
+function credEl(id){ return document.getElementById(id); }
+function credApiBase(){ return '/api/v1/admin/llm-credentials'; }
+function credErrText(e){
+  const d = e && e.detail;
+  if (typeof d === 'string' && d) return d;
+  if (d && typeof d === 'object') return JSON.stringify(d);
+  return (e && e.message) ? e.message : '请求失败';
+}
+function parseCredModels(text){
+  return String(text || '').split(/[\n,，]+/).map(s => s.trim()).filter(Boolean);
+}
+function checkCredModels(models, backend){
+  const errors = [];
+  const warns = [];
+  if (!models.length) errors.push('模型至少填 1 个');
+  models.forEach(m=>{
+    if (/\s/.test(m)) errors.push('模型「' + m + '」含空格：每个模型必须是一整串，多个模型请分行');
+    if (backend === 'kimi' && m.indexOf('/') === -1 && !/\s/.test(m)) warns.push('kimi 模型「' + m + '」不含「/」：通常应形如 kimi-code/k3，请确认是否填对');
+  });
+  return {errors: errors, warns: warns};
+}
+function showCredFormError(msg){
+  const box = credEl('cred-form-error');
+  box.textContent = msg;
+  box.classList.remove('hidden');
+}
+function credFormBusy(busy){
+  credEl('cred-save').disabled = busy;
+  credEl('cred-save').textContent = busy ? '保存中…' : '保存';
+}
+function credHintForModels(){
+  const hint = credEl('cred-models-hint');
+  const models = parseCredModels(credEl('cred-models').value);
+  const res = checkCredModels(models, credEl('cred-backend').value);
+  hint.textContent = res.errors.concat(res.warns).join('；');
+  hint.style.color = res.errors.length ? 'var(--red)' : '#d4a72c';
+  hint.classList.toggle('hidden', !(res.errors.length || res.warns.length));
+}
+function openCredForm(cred){
+  credEditing = cred || null;
+  const editing = !!cred;
+  credEl('cred-form-title').textContent = editing ? ('编辑提供方 · ' + cred.name) : '新建提供方';
+  credEl('cred-name').value = editing ? cred.name : '';
+  credEl('cred-backend').value = editing ? cred.backend : 'kimi';
+  credEl('cred-backend').disabled = editing;
+  credEl('cred-base-url').value = editing ? cred.base_url : '';
+  credEl('cred-token').value = '';
+  credEl('cred-token').required = !editing;
+  credEl('cred-token').placeholder = editing ? '已配置，留空不改' : '粘贴提供方 API Token';
+  credEl('cred-token-hint').textContent = editing
+    ? (cred.auth_token_configured ? '已配置 ····' + cred.auth_token_tail + '；留空则不修改' : '尚未配置，请填写（至少 8 个字符）')
+    : '至少 8 个字符';
+  credEl('cred-models').value = editing ? (cred.models || []).join('\n') : '';
+  credEl('cred-provider-key').value = editing ? (cred.provider_key || '') : '';
+  credEl('cred-form-error').classList.add('hidden');
+  credEl('cred-form-card').classList.remove('hidden');
+  credHintForModels();
+  credEl('cred-name').focus();
+}
+function closeCredForm(){
+  credEditing = null;
+  credEl('cred-token').value = '';
+  credEl('cred-form').reset();
+  credEl('cred-backend').disabled = false;
+  credEl('cred-token').required = true;
+  credEl('cred-token').placeholder = '粘贴提供方 API Token';
+  credEl('cred-token-hint').textContent = '至少 8 个字符';
+  credEl('cred-form-error').classList.add('hidden');
+  credEl('cred-models-hint').classList.add('hidden');
+  credEl('cred-form-card').classList.add('hidden');
+}
+async function saveCredForm(event){
+  event.preventDefault();
+  credEl('cred-form-error').classList.add('hidden');
+  const name = credEl('cred-name').value.trim();
+  const backend = credEl('cred-backend').value;
+  const baseUrl = credEl('cred-base-url').value.trim();
+  const tokenValue = credEl('cred-token').value;
+  const models = parseCredModels(credEl('cred-models').value);
+  const providerKey = credEl('cred-provider-key').value.trim();
+  const problems = [];
+  if (!name) problems.push('名称不能为空');
+  if (!/^https?:\/\/[^/\s]+/.test(baseUrl)) problems.push('Base URL 必须以 http:// 或 https:// 开头');
+  if (/\s/.test(tokenValue)) problems.push('Token 不能含空格');
+  if (credEditing ? tokenValue.trim() && tokenValue.trim().length < 8 : tokenValue.trim().length < 8) problems.push('Token 至少 8 个字符');
+  if (providerKey && !/^[a-z0-9_-]{1,63}$/.test(providerKey)) problems.push('provider_key 仅限小写字母、数字、- 和 _');
+  problems.push.apply(problems, checkCredModels(models, backend).errors);
+  credHintForModels();
+  if (problems.length) { showCredFormError(problems.join('；')); return; }
+  const body = {name: name, base_url: baseUrl, models: models};
+  if (tokenValue.trim()) body.auth_token = tokenValue.trim();
+  if (providerKey) body.provider_key = providerKey;
+  if (!credEditing) { body.backend = backend; body.provider_key = providerKey || null; }
+  credFormBusy(true);
+  try {
+    await api(credApiBase() + (credEditing ? '/' + encodeURIComponent(credEditing.cred_id) : ''), {
+      method: credEditing ? 'PUT' : 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)
+    });
+    toast(credEditing ? '已保存：' + name : '已新建提供方：' + name);
+    closeCredForm();
+    loadCreds();
+  } catch(e) {
+    showCredFormError('保存失败：' + credErrText(e));
+  } finally {
+    credFormBusy(false);
+  }
+}
+credEl('cred-form').addEventListener('submit', saveCredForm);
+credEl('cred-models').addEventListener('input', credHintForModels);
+credEl('cred-backend').addEventListener('change', credHintForModels);
+
+function renderCredGrants(){
+  const cred = credGrantsOpen;
+  if (!cred) return;
+  const box = credEl('cred-grants-list');
+  const grants = credState.grants[cred.cred_id];
+  const allowed = new Set((grants || []).filter(g => g.decision === 'allow').map(g => g.bridge_id));
+  credEl('cred-grants-title').textContent = '授权主机 · ' + cred.name;
+  credEl('cred-grants-count').textContent = '已授权 ' + allowed.size + ' / ' + credBridges.length + ' 台';
+  if (grants === null) { box.innerHTML = '<span class="muted">授权列表加载失败，请收起后重试</span>'; return; }
+  if (!credBridges.length) { box.innerHTML = '<span class="muted">主机目录为空：请先在「添加设备」接入主机</span>'; return; }
+  box.innerHTML = '<div class="host-checks">' + credBridges.map(b => {
+    const bid = credBridgeKey(b);
+    if (!bid) return '';
+    return '<label><input type="checkbox" data-cred-grant="' + esc(bid) + '"' +
+      (allowed.has(bid) ? ' checked' : '') + '> ' + esc(bid) +
+      (b.host || b.host_id ? ' <span class="backend-tag">（' + esc(b.host || b.host_id) + '）</span>' : '') +
+      '</label>';
+  }).join('') + '</div>';
+}
+function renderCreds(){
+  const box = credEl('cred-list');
+  const items = credState.items;
+  if (!items.length) {
+    box.innerHTML = '<span class="muted">还没有提供方，点右上角「新建提供方」开始。</span>';
+    return;
+  }
+  box.innerHTML = '<table><thead><tr><th>名称</th><th>后端</th><th>Base URL</th><th>模型数</th><th>Token</th><th>已授权桥</th><th>状态</th><th>操作</th></tr></thead><tbody>' +
+    items.map(c => {
+      const id = esc(c.cred_id);
+      const grants = credState.grants[c.cred_id];
+      const allowed = (grants || []).filter(g => g.decision === 'allow').map(g => g.bridge_id);
+      return '<tr data-cred-row="' + id + '">' +
+        '<td>' + esc(c.name) + '</td>' +
+        '<td>' + esc(c.backend) + '</td>' +
+        '<td style="overflow-wrap:anywhere">' + esc(c.base_url) + '</td>' +
+        '<td title="' + esc((c.models || []).join('、')) + '">' + (c.models || []).length + '</td>' +
+        '<td>' + (c.auth_token_configured ? '已配置 ····' + esc(c.auth_token_tail) : '<span class="muted">未配置</span>') + '</td>' +
+        '<td' + (allowed.length ? ' title="' + esc(allowed.join('、')) + '"' : '') + '>' +
+          (grants === null ? '<span class="muted">—</span>'
+            : (allowed.length ? allowed.length + ' 台' : '<span class="muted">未授权</span>')) + '</td>' +
+        '<td><span class="badge ' + (c.enabled ? 'ok' : '') + '">' + (c.enabled ? '启用' : '已停用') + '</span></td>' +
+        '<td><span class="row-actions">' +
+          '<button class="act" data-cap="admin.ops" data-act="probe" data-id="' + id + '">测试连接</button> ' +
+          '<button class="act" data-cap="admin.ops" data-act="grants" data-id="' + id + '">授权主机</button> ' +
+          '<button class="act" data-cap="admin.ops" data-act="edit" data-id="' + id + '">编辑</button> ' +
+          '<button class="act" data-cap="admin.ops" data-act="del" data-id="' + id + '">删除</button>' +
+        '</span><div id="cred-probe-' + id + '"></div></td></tr>';
+    }).join('') + '</tbody></table>';
+  if (capsState.loaded) applyCapsToNav();
+}
+async function loadCreds(force){
+  const box = credEl('cred-list');
+  box.innerHTML = '<span class="muted">加载中…</span>';
+  try {
+    const data = await api(credApiBase());
+    const items = data.items || [];
+    const grants = {};
+    for (const c of items) {
+      try {
+        grants[c.cred_id] = (await api(credApiBase() + '/' + encodeURIComponent(c.cred_id) + '/grants')).grants || [];
+      } catch(e) { grants[c.cred_id] = null; }
+    }
+    credState = {items: items, grants: grants};
+    renderCreds();
+    renderCredGrants();
+    // 手动刷新连桥清单一起重取：新接入的主机不必刷浏览器才出现在授权面板
+    if (force) { try { await loadCredBridges(true); } catch(e) { /* 桥清单失败不拖垮列表 */ } }
+  } catch(e) {
+    box.innerHTML = '<span class="muted">加载失败：' + esc(credErrText(e)) + '</span>';
+  }
+}
+async function loadCredBridges(force){
+  if (credBridges.length && !force) return;
+  const data = await api('/api/v1/admin/registry/bridges');
+  credBridges = data.items || data.bridges || [];
+}
+async function toggleCredGrants(cred){
+  if (credGrantsOpen && credGrantsOpen.cred_id === cred.cred_id) { closeCredGrants(); return; }
+  credGrantsOpen = cred;
+  credEl('cred-grants-card').classList.remove('hidden');
+  credEl('cred-grants-list').innerHTML = '<span class="muted">加载中…</span>';
+  try { await loadCredBridges(true); renderCredGrants(); }
+  catch(e) { credEl('cred-grants-list').innerHTML = '<span class="muted">主机目录加载失败：' + esc(credErrText(e)) + '</span>'; }
+}
+function closeCredGrants(){
+  credGrantsOpen = null;
+  credEl('cred-grants-card').classList.add('hidden');
+}
+credEl('cred-grants-list').addEventListener('change', async event => {
+  const input = event.target.closest('input[data-cred-grant]');
+  if (!input || !credGrantsOpen) return;
+  const cred = credGrantsOpen;
+  const bridgeId = input.dataset.credGrant;
+  const decision = input.checked ? 'allow' : 'deny';
+  input.disabled = true;
+  try {
+    await api(credApiBase() + '/' + encodeURIComponent(cred.cred_id) + '/grants', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({bridge_id: bridgeId, decision: decision})
+    });
+    toast((decision === 'allow' ? '已授权 ' : '已收回 ') + bridgeId + ' 使用「' + cred.name + '」');
+    credState.grants[cred.cred_id] = (await api(credApiBase() + '/' + encodeURIComponent(cred.cred_id) + '/grants')).grants || [];
+    renderCreds();
+    renderCredGrants();
+  } catch(e) {
+    toast('授权保存失败：' + credErrText(e), true);
+    input.checked = decision !== 'allow';
+  } finally {
+    input.disabled = false;
+  }
+});
+async function probeCred(cred){
+  const span = credEl('cred-probe-' + cred.cred_id);
+  span.className = 'muted';
+  span.textContent = '测试中…';
+  try {
+    const r = await api(credApiBase() + '/' + encodeURIComponent(cred.cred_id) + '/probe', {method: 'POST'});
+    span.className = r.ok ? 'badge ok' : 'badge err';
+    // 失败 detail 自带「HTTP 401」等状态词，避免重复拼接
+    const detail = r.detail || '';
+    span.textContent = (r.ok ? '连接成功：' : '连接失败：') + detail +
+      (r.status && !/HTTP\s/.test(detail) ? '（HTTP ' + r.status + '）' : '');
+  } catch(e) {
+    span.className = 'badge err';
+    span.textContent = '连接失败：' + credErrText(e);
+  }
+}
+async function deleteCred(cred){
+  if (!confirm('删除提供方「' + cred.name + '」？已授权的主机将立即无法再拉取它的 Token。')) return;
+  try {
+    await api(credApiBase() + '/' + encodeURIComponent(cred.cred_id), {method: 'DELETE'});
+    toast('已删除：' + cred.name);
+    if (credEditing && credEditing.cred_id === cred.cred_id) closeCredForm();
+    if (credGrantsOpen && credGrantsOpen.cred_id === cred.cred_id) closeCredGrants();
+    loadCreds();
+  } catch(e) {
+    toast('删除失败：' + credErrText(e), true);
+  }
+}
+credEl('cred-list').addEventListener('click', event => {
+  const btn = event.target.closest('button[data-act]');
+  if (!btn || btn.disabled) return;
+  const cred = credState.items.find(c => c.cred_id === btn.dataset.id);
+  if (!cred) return;
+  if (btn.dataset.act === 'edit') openCredForm(cred);
+  else if (btn.dataset.act === 'grants') toggleCredGrants(cred);
+  else if (btn.dataset.act === 'probe') probeCred(cred);
+  else if (btn.dataset.act === 'del') deleteCred(cred);
+});
+
 loadCaps();
 refresh();
 setInterval(()=>{
   const active = document.querySelector('nav button.active').dataset.view;
   if (active === 'hosts') loadBridges();
   if (active === 'bridges') { loadBridgeAdmin(); loadBridgeAudit(); }
+  if (active === 'modelpool') loadMpCapabilities();
   if (active === 'federation') loadFederation();
 }, 30000);
 

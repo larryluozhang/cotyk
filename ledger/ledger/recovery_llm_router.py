@@ -202,21 +202,25 @@ def _curl_gateway(url: str, model_id: str, prompt: str, system: str | None,
                   timeout_s: int) -> tuple[int | None, int | None, str, str]:
     """POST /v1/chat/completions。返回 (http_code, curl_rc, stdout, stderr)。"""
     api_key = os.environ.get("FREELLMAPI_API_KEY", "")
+    payload = json.dumps({"model": model_id,
+                          "messages": ([{"role": "system", "content": system}]
+                                       if system else [])
+                                       + [{"role": "user",
+                                           "content": prompt}]})
+    # HOTFIX 2026-11-29：payload 走 stdin（-d @-）不进 argv——大 MR 的 diff
+    # 证据塞命令行会撞 E2BIG（Argument list too long），curl 未发出即失败，
+    # LLM 复核 fail-closed 转人工、预审为空（dbcdcb50 实证，900+行 diff）。
     cmd = [
         "curl", "-sS", "-X", "POST", f"{url}/v1/chat/completions",
         "-H", "Content-Type: application/json",
         "-H", f"Authorization: Bearer {api_key}",
-        "-d", json.dumps({"model": model_id,
-                          "messages": ([{"role": "system", "content": system}]
-                                       if system else [])
-                                       + [{"role": "user",
-                                           "content": prompt}]}),
+        "-d", "@-",
         "-m", str(timeout_s),
         "-w", "\n%{http_code}",
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=timeout_s + 10)
+        proc = subprocess.run(cmd, input=payload, capture_output=True,
+                              text=True, timeout=timeout_s + 10)
     except subprocess.TimeoutExpired:
         return None, 28, "", "curl timed out"
     out = proc.stdout

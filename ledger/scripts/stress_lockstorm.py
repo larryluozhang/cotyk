@@ -2,7 +2,7 @@
 """FIX-LOCKSTORM 验收压测：多写者并发打同一 sqlite，调度器侧零 exit42。
 
 模拟 2026-11-28 夜间病灶：scheduler tick（状态机写）+ API（读写）+
-G15 worker（租约/写回）+ feishu_dispatch（读）多进程/多线程并发写同一库。
+G15 worker（租约/写回）+ 轮询读（read-only 巡检）多进程/多线程并发写同一库。
 断言：全程零 SQLITE_BUSY/LOCKED 上抛到顶层（锁冲突在 helper 层重试吸收）。
 
 用法：
@@ -28,7 +28,7 @@ from ledger.core import Ledger
 
 STOP = time.monotonic()  # 占位，main 里重设
 errors: list[BaseException] = []
-counters = {"scheduler": 0, "api": 0, "g15": 0, "feishu": 0}
+counters = {"scheduler": 0, "api": 0, "g15": 0, "reader": 0}
 
 
 def _is_lock(e: BaseException) -> bool:
@@ -111,15 +111,15 @@ def g15_writer(db_path: str, stop: float) -> None:
         L.close()
 
 
-def feishu_reader(db_path: str, stop: float) -> None:
-    """模拟 feishu_dispatch：轮询读。"""
+def poll_reader(db_path: str, stop: float) -> None:
+    """模拟轮询读（read-only 巡检形态，保留多写者压测覆盖面）。"""
     while time.monotonic() < stop:
         conn = _db.per_thread_connection(db_path, read_only=True)
         try:
             conn.execute(
                 "SELECT task_id, status FROM tasks ORDER BY updated_at DESC"
                 " LIMIT 20").fetchall()
-            counters["feishu"] += 1
+            counters["reader"] += 1
         except Exception as e:  # noqa: BLE001
             if _is_lock(e):
                 errors.append(e)
@@ -147,8 +147,8 @@ def main() -> int:
                          name="scheduler"),
         threading.Thread(target=api_reader, args=(db_path, stop), name="api"),
         threading.Thread(target=g15_writer, args=(db_path, stop), name="g15"),
-        threading.Thread(target=feishu_reader, args=(db_path, stop),
-                         name="feishu"),
+        threading.Thread(target=poll_reader, args=(db_path, stop),
+                         name="reader"),
     ]
     started = time.monotonic()
     for t in threads:

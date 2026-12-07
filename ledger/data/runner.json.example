@@ -18,10 +18,5 @@
       "base": "http://<bridge-host>:9100",
       "token_file": "data/bridge-146.token"
     }
-  },
-  "feishu": {
-    "app_id": "<feishu-app-id>",
-    "app_secret": "<feishu-app-secret>",
-    "chat_id": "<feishu-chat-id>"
   }
 }
