@@ -1,52 +1,74 @@
 package com.kimi.desktop
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ContextMenuArea
+import androidx.compose.foundation.ContextMenuItem
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.FloatingActionButton
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -54,22 +76,48 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.boundsInParent
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.loadImageBitmap
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.window.Dialog
 import java.io.ByteArrayInputStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 /** 输入区待发图片：选中后立即上传拿到 file_id（发送时图文一起走）；本地字节用于预览与回显 */
 private data class PendingImage(val fileId: String, val bytes: ByteArray, val name: String)
@@ -111,40 +159,259 @@ private suspend fun scrollListToEnd(listState: LazyListState, lastIndex: Int) {
     if (overflow > 0) listState.scrollBy(overflow.toFloat())
 }
 
+/** 运行方式漂移确认内容：权限/模型漂移文案（已合并）+ 本次待发送负载 */
+private data class RunDriftConfirm(
+    val drifts: List<String>,
+    val steer: Boolean,
+    val text: String,
+    val image: PendingImage?
+)
+
+/** 模型 id 展示名解析（MainScreen 内引用，供漂移文案使用） */
+private fun modelDisplayNameLabel(state: AppState, modelId: String): String =
+    state.modelItems.firstOrNull { it.model == modelId }?.displayName
+        ?: modelId.removePrefix("kimi-code/")
+
+private fun openSession(state: AppState, session: SessionItem) {
+    if (session.profileId.isNotEmpty() && state.activeProfileId != session.profileId) {
+        Prefs.setActiveProfile(session.profileId)
+        state.activeProfileId = session.profileId
+    }
+    state.serverType = session.serverType ?: "kimi"
+    state.activeSessionId = session.id
+    // 打开会话即记住其主机/工作区，作为下一次「新会话」的落点（指示器永远显示真实落点）
+    if (session.profileId.isNotEmpty()) {
+        state.setNewTarget(session.profileId, session.workspaceId)
+    }
+}
+
+/**
+ * 在显式目标主机/工作区上新建会话并切换过去（侧边栏「新会话」按钮与 /new 共用）。
+ * 目标主机与当前主机不同则先切主机，ChatPane 才能正确订阅新会话。
+ */
+private fun createSessionAtTarget(state: AppState, scope: kotlinx.coroutines.CoroutineScope, onError: (String) -> Unit) {
+    val profile = state.newTargetProfile() ?: return
+    scope.launch {
+        try {
+            if (state.activeProfileId != profile.id) {
+                Prefs.setActiveProfile(profile.id)
+                state.activeProfileId = profile.id
+            }
+            val s = withContext(Dispatchers.IO) {
+                Api.createSession(state.server(profile), state.token(profile), state.newTargetWorkspace())
+            }
+            loadSidebar(state)
+            state.activeSessionId = s.id
+        } catch (e: ApiException) {
+            if (e.httpCode == 401 || e.httpCode == 403) state.onAuthFailure(e.message ?: "认证失败")
+            else onError(e.message ?: "新建会话失败")
+        } catch (e: Exception) {
+            onError(e.message ?: "新建会话失败")
+        }
+    }
+}
+
+/**
+ * 侧边栏会话操作（右键归档/删除、已归档对话框恢复）的统一入口：
+ * IO 线程调 bridge 端点 → 成功后回调 onSuccess 并刷新侧边栏；失败走 chatError/onAuthFailure 模式。
+ */
+private fun runSessionAction(
+    state: AppState,
+    scope: kotlinx.coroutines.CoroutineScope,
+    profileId: String,
+    sessionId: String,
+    fallbackError: String,
+    onSuccess: () -> Unit = {},
+    op: suspend (HostProfile) -> Unit
+) {
+    val profile = state.profiles.firstOrNull { it.id == profileId }
+    if (profile == null) {
+        state.chatError = fallbackError
+        return
+    }
+    scope.launch {
+        try {
+            withContext(Dispatchers.IO) { op(profile) }
+            AppLog.log("SESSION-OP", "会话操作成功 session=${sessionId.take(24)}")
+            onSuccess()
+            loadSidebar(state)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ApiException) {
+            if (e.httpCode == 401 || e.httpCode == 403) state.onAuthFailure(e.message ?: "认证失败")
+            else state.chatError = e.message ?: fallbackError
+        } catch (e: Exception) {
+            AppLog.error("SESSION-OP", "$fallbackError 失败", e)
+            state.chatError = e.message ?: fallbackError
+        }
+    }
+}
+
+/** 当前打开的会话被归档/删除后回到会话列表（与 /archive 命令行为一致） */
+private fun exitIfCurrent(state: AppState, s: SessionItem) {
+    if (state.activeSessionId == s.id && state.activeProfileId == s.profileId) {
+        state.activeSessionId = ""
+    }
+}
+
 @Composable
 fun MainScreen(state: AppState) {
     val scope = rememberCoroutineScope()
 
-    // 初始加载工作区 + 会话
-    LaunchedEffect(state.activeProfileId) {
-        loadSidebar(state, state.activeWorkspaceId)
-        // 自动选中最近会话：用户进主界面即看到历史，同时建立 WS 长连接（可观测）
+    // CP-SLIM-V2-D：启动拉取可见主机清单（已配对才发请求），随后经 reloadPrefs 应用主机门禁
+    LaunchedEffect(Unit) { state.refreshVisibleHosts() }
+
+    // cotyk:// 深链 App 级消费：任何界面收到深链统一弹配对确认（码 + realm/主机数），
+    // 确认后走 enroll；配对面板不再自行消费（面板打开时同样经此对话框，行为一致）。
+    PairingDeepLinkDialog(state)
+
+    // 初始加载所有主机会话；新会话落点取显式目标，从未选择时回退当前主机 + 其首个工作区。
+    LaunchedEffect(state.profiles) {
+        if (state.activeSessionId.isNotEmpty() && state.activeSession() == null) {
+            state.activeSessionId = ""
+        }
+        loadSidebar(state)
+        // 自动选中当前主机最近会话；当前主机无会话时才回退到全局列表。
         if (state.activeSessionId.isEmpty()) {
-            val visible = state.sessions.filter {
-                state.activeWorkspaceId.isEmpty() || it.workspaceId.isEmpty() || it.workspaceId == state.activeWorkspaceId
-            }
-            visible.firstOrNull()?.let {
-                AppLog.log("MAIN", "自动选中会话 ${it.id}")
-                state.activeSessionId = it.id
+            val next = state.sessions.firstOrNull { it.profileId == state.activeProfileId }
+                ?: state.sessions.firstOrNull()
+            next?.let {
+                AppLog.log("MAIN", "自动选中会话 ${it.consoleKey}")
+                openSession(state, it)
             }
         }
     }
 
-    // 定时刷新侧边栏（30s）：其他会话的 busy 徽标需要周期对齐服务端状态，
-    // 否则已停止的会话会一直显示"运行中"。historyLoading/会话加载中途跳过，避免打断当前 UI
+    LaunchedEffect(state) {
+        while (true) {
+            state.sidebarRefreshRequests.receive()
+            delay(2_000)
+            state.sidebarRefreshRequests.tryReceive()
+            loadSidebar(state, silent = true)
+        }
+    }
+
+    // 定时刷新侧边栏（间隔取设置「空闲自动刷新」，默认 60s；0=关闭）：其他会话的 busy 徽标需要周期对齐
+    // 服务端状态，否则已停止的会话会一直显示"运行中"。historyLoading/会话加载中途跳过，避免打断当前 UI。
+    // 每轮重读 Prefs：设置页改动即时生效；关闭期间低频回读设置以便重新打开后生效
     LaunchedEffect(Unit) {
         while (true) {
-            delay(30_000)
+            val sec = Prefs.refreshIntervalSec()
+            if (sec <= 0) {
+                delay(10_000)
+                continue
+            }
+            delay(sec * 1_000L)
             if (!state.historyLoading && !state.sessionsLoading) {
-                loadSidebar(state, state.activeWorkspaceId)
+                loadSidebar(state)
             }
         }
     }
 
-    Row(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        Sidebar(state, scope, modifier = Modifier.width(280.dp).fillMaxHeight())
-        VerticalDivider(color = MaterialTheme.colorScheme.outline)
-        ChatPane(state, scope, modifier = Modifier.weight(1f).fillMaxHeight())
+    // 有待审批/待回答的会话数变化时同步 macOS Dock 角标（0 清除；Windows 无 com.apple.eawt，静默跳过）
+    LaunchedEffect(state.pendingAttentionCount) {
+        PendingNotifier.updateDockBadge(state.pendingAttentionCount)
+    }
+
+    LaunchedEffect(state.ledgerUrl) {
+        while (true) {
+            state.ownerInbox.reload(visible = state.screen == Screen.Inbox)
+            state.recomputePendingAttention()
+            delay(30_000)
+        }
+    }
+
+    LaunchedEffect(state.ownerInbox.unreadCount) {
+        state.recomputePendingAttention()
+    }
+
+    LaunchedEffect(state.ledgerUrl) {
+        while (true) {
+            state.ideas.reload()
+            state.plans.reload()
+            delay(60_000)
+        }
+    }
+
+    // 速记弹层全局状态（灯泡图标 / ⌘⇧Space 唤起）：不占常驻高度，Enter 留档、Esc 关闭
+    var ideaPopupOpen by remember { mutableStateOf(false) }
+    Column(
+        modifier = Modifier.fillMaxSize().background(CanvasBg)
+            // 应用内快捷键 ⌘⇧Space 唤起速记弹层（无冲突：现有快捷键仅会话内 Enter/Shift+Enter）
+            .onPreviewKeyEvent { event ->
+                if (event.type == KeyEventType.KeyDown && event.key == Key.Spacebar &&
+                    event.isMetaPressed && event.isShiftPressed
+                ) {
+                    ideaPopupOpen = true
+                    true
+                } else false
+            }
+    ) {
+        // 配置异常横幅：direct 档案缺 url（serverUrl fail-fast）→ 可读诊断 + 打开设置，不静默回落
+        state.serverUrlError?.let { err ->
+            Surface(color = SurfaceDefault) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { state.settingsOpen = true }
+                        .padding(horizontal = 24.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    StatusDot(StatusDanger)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "$err（点击打开设置）",
+                        color = TextSecondary,
+                        style = MaterialTheme.typography.labelLarge,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        // 全局待处理横幅：统计所有主机；点击自动切换主机并跳到最近更新的待处理会话。
+        val pendingSessions = state.sessions.filter { it.pendingInteraction != "none" }
+        if (pendingSessions.isNotEmpty()) {
+            Surface(color = SurfaceDefault) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            state.screen = Screen.Main
+                            pendingSessions.maxWithOrNull(
+                                compareBy<SessionItem> { isoToMillis(it.updatedAt) }.thenBy { it.updatedAt }
+                            )?.let { openSession(state, it) }
+                        }
+                        .padding(horizontal = 24.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    StatusDot(StatusWarning)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "${pendingSessions.size} 个会话待审批/待回答",
+                        color = TextSecondary,
+                        style = MaterialTheme.typography.labelLarge,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        Row(modifier = Modifier.fillMaxWidth().weight(1f)) {
+            Sidebar(
+                state, scope,
+                modifier = Modifier.width(280.dp).fillMaxHeight(),
+                ideaPopupOpen = ideaPopupOpen,
+                onIdeaPopupOpenChange = { ideaPopupOpen = it }
+            )
+            VerticalDivider(color = BorderSubtle, thickness = Dp.Hairline)
+            when (state.screen) {
+                Screen.Inbox -> Box(Modifier.weight(1f).fillMaxHeight()) { InboxScreen(state) }
+                Screen.Ideas -> Box(Modifier.weight(1f).fillMaxHeight()) { IdeasScreen(state.ideas, onBack = { state.screen = Screen.Main }) }
+                Screen.Plans -> PlansScreen(state.plans, modifier = Modifier.weight(1f).fillMaxHeight())
+                else -> ChatPane(state, scope, modifier = Modifier.weight(1f).fillMaxHeight())
+            }
+        }
     }
 }
 
@@ -159,12 +426,14 @@ private fun formatTokenCount(n: Long): String =
     } else "$n"
 
 /**
- * 上下文上限：当前模型（会话级 profile.model，空则全局默认 model）在服务端模型列表中的 max_context_size
- * > WS maxContextTokens（>0 才用）> 兜底 1M。读 snapshot 状态，模型切换后随重组自动更新。
+ * 上下文上限：当前模型（会话级 profile.model，空则全局默认 model——仅官方 kimi 主机）在服务端模型列表中的
+ * max_context_size > WS maxContextTokens（>0 才用）> 兜底 1M。读 snapshot 状态，模型切换后随重组自动更新。
  */
 private fun contextLimit(state: AppState): Long {
-    val current = state.sessionProfile?.model?.ifEmpty { null } ?: state.model
-    val byModel = state.modelItems.firstOrNull { it.model == current }?.maxContextSize ?: -1
+    // 桥主机（claude/codex）未选会话级模型时不映射全局默认 k3：CLI 走自身路由，用量交给 WS 上报
+    val current = state.sessionProfile?.model?.ifEmpty { null }
+        ?: state.model.takeIf { state.serverType == "kimi" }
+    val byModel = current?.let { c -> state.modelItems.firstOrNull { it.model == c }?.maxContextSize } ?: -1
     return when {
         byModel > 0 -> byModel
         state.maxContextTokens > 0 -> state.maxContextTokens
@@ -178,53 +447,200 @@ private fun formatContextUsage(contextTokens: Long, limit: Long): String {
     return "${formatTokenCount(contextTokens)}/${formatTokenCount(limit)} ($pct%)"
 }
 
-private suspend fun loadSidebar(state: AppState, preferWorkspaceId: String = "") {
-    state.sessionsLoading = true
+private data class ProfileSidebarResult(
+    val profile: HostProfile,
+    val sessions: List<SessionItem>,
+    val workspaces: List<WorkspaceItem>,
+    val serverType: String?,
+    val error: Throwable? = null,
+    val archived: List<SessionItem> = emptyList()
+)
+
+private val sessionOrder = compareByDescending<SessionItem> { it.pendingInteraction != "none" }
+    .thenByDescending { isoToMillis(it.updatedAt) }
+    .thenByDescending { it.updatedAt }
+    .thenBy { it.consoleKey }
+
+private suspend fun loadSidebar(state: AppState, silent: Boolean = false) = state.sidebarLoadMutex.withLock {
+    if (!silent) state.sessionsLoading = true
     state.sidebarError = null
-    AppLog.log("MAIN", "loadSidebar 开始")
+    val profiles = state.profiles.toList()
+    val knownTypes = state.serverTypes.toMap()
+    AppLog.log("MAIN", "loadSidebar 开始: profiles=${profiles.size}")
     try {
-        val (ws, ss) = withContext(Dispatchers.IO) {
-            val w = Api.listWorkspaces(state.server(), state.token())
-            val s = Api.listSessions(state.server(), state.token())
-            w to s
+        val results = withContext(Dispatchers.IO.limitedParallelism(3)) {
+            profiles.map { profile ->
+                async {
+                    var failure: Throwable? = null
+                    val workspaces = try {
+                        Api.listWorkspaces(state.server(profile), state.token(profile))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        failure = e
+                        emptyList()
+                    }
+                    val sessions = try {
+                        Api.listSessions(state.server(profile), state.token(profile))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        if (failure == null) failure = e
+                        emptyList()
+                    }
+                    // 已归档列表：失败静默置空，不影响主列表加载
+                    val archived = try {
+                        Api.listArchivedSessions(state.server(profile), state.token(profile))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        emptyList()
+                    }
+                    val serverType = knownTypes[profile.id] ?: Api.getMeta(state.server(profile), state.token(profile))
+                        ?.optString("server", "")?.ifEmpty { "kimi" }
+                    ProfileSidebarResult(profile, sessions, workspaces, serverType, failure, archived)
+                }
+            }.awaitAll()
         }
-        AppLog.log("MAIN", "loadSidebar 成功: workspaces=${ws.size} sessions=${ss.size}")
-        state.workspaces.clear()
-        state.workspaces.addAll(ws)
-        state.sessions.clear()
-        state.sessions.addAll(ss)
-        val remembered = preferWorkspaceId.ifEmpty { Prefs.lastWorkspaceId() ?: "" }
-        if (state.workspaces.isNotEmpty() && state.workspaces.none { it.id == state.activeWorkspaceId }) {
-            state.activeWorkspaceId =
-                state.workspaces.firstOrNull { it.id == remembered }?.id ?: state.workspaces.first().id
+        if (state.profiles != profiles) return@withLock
+
+        for (result in results) {
+            result.serverType?.let { state.serverTypes[result.profile.id] = it }
+            result.error?.let { AppLog.error("MAIN", "主机 ${result.profile.name} 加载失败", it) }
         }
-    } catch (e: ApiException) {
-        AppLog.error("MAIN", "loadSidebar ApiException", e)
-        if (e.httpCode == 401 || e.httpCode == 403) state.onAuthFailure(e.message ?: "认证失败")
-        else state.sidebarError = e.message
+        val merged = LinkedHashMap<String, SessionItem>()
+        for (result in results) {
+            val workspaceNames = result.workspaces.associate { it.id to it.name }
+            for (session in result.sessions) {
+                val item = session.copy(
+                    profileId = result.profile.id,
+                    profileName = result.profile.name,
+                    profileUrl = state.server(result.profile),
+                    workspaceName = workspaceNames[session.workspaceId].orEmpty(),
+                    serverType = result.serverType
+                )
+                merged[item.consoleKey] = item
+            }
+        }
+        val sessions = hideNativeDispatchDuplicates(merged.values).sortedWith(sessionOrder)
+        AppLog.log("MAIN", "loadSidebar 成功: sessions=${sessions.size} failed=${results.count { it.error != null }}")
+        state.reconcileSessions(sessions)
+        PendingNotifier.onSessionList(sessions)
+        state.recomputePendingAttention()
+
+        // 记录每个主机的全部工作区（跨主机的工作区过滤与新会话目标选择共用）
+        for (result in results) {
+            state.workspacesByProfile[result.profile.id] = result.workspaces
+        }
+        // 已归档会话：同主机工作区名映射补全后按统一排序，供侧边栏「已归档」折叠区
+        state.archivedSessions.clear()
+        for (result in results) {
+            val workspaceNames = result.workspaces.associate { it.id to it.name }
+            for (session in result.archived) {
+                state.archivedSessions.add(
+                    session.copy(
+                        profileId = result.profile.id,
+                        profileName = result.profile.name,
+                        profileUrl = state.server(result.profile),
+                        workspaceName = workspaceNames[session.workspaceId].orEmpty(),
+                        serverType = result.serverType
+                    )
+                )
+            }
+        }
+        state.archivedSessions.sortWith(sessionOrder)
+        val failures = results.filter { it.error != null }
+        if (failures.isNotEmpty()) {
+            state.sidebarError = failures.joinToString("；") {
+                "${it.profile.name}：${it.error?.message ?: "加载失败"}"
+            }
+            val activeFailure = failures.firstOrNull { it.profile.id == state.activeProfileId }?.error
+            if (activeFailure is ApiException && (activeFailure.httpCode == 401 || activeFailure.httpCode == 403)) {
+                state.onAuthFailure(activeFailure.message ?: "认证失败")
+            }
+        }
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Throwable) {
         AppLog.error("MAIN", "loadSidebar 异常", e)
         state.sidebarError = e.message ?: "加载失败"
     } finally {
-        state.sessionsLoading = false
+        if (!silent) state.sessionsLoading = false
     }
 }
 
-/** 重拉服务端历史与排队/执行中列表并调和本地回显（失败静默，不打扰当前界面）；返回队列快照供 busy 轮询判活 */
-private suspend fun refreshHistory(state: AppState, sessionId: String): Api.PromptQueue? {
-    return try {
-        val page = withContext(Dispatchers.IO) {
-            Api.getMessages(state.server(), state.token(), sessionId)
+/** 服务端/wire 历史条目统一转气泡模型（wire 直读条目 createdAt 为空，时间已在 timeMillis） */
+private fun HistoryMessage.toChatMessage() = ChatMessage(
+    id, role, text,
+    timeMillis = if (createdAt.isNotEmpty()) isoToMillis(createdAt) else timeMillis,
+    imageFileIds = imageFileIds,
+    toolName = toolName, toolDone = toolDone, muted = muted
+)
+
+/**
+ * 拉一页历史：统一走桥 API（桥归一后本机会话亦由 9102 桥档案下发）。
+ * WireHistory 直读保留为桥不可达（HTTP 拉取失败且本机存在 wire.jsonl）时的兜底。
+ * 返回 null 表示 HTTP 拉取失败且 wire 兜底不可用（由调用方处理）。
+ */
+private suspend fun loadHistoryPage(state: AppState, sessionId: String, server: String, token: String, older: Boolean = false): Api.MessagesPage? {
+    val page = withContext(Dispatchers.IO) {
+        try {
+            Api.getMessages(server, token, sessionId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.error("MAIN", "HTTP 历史拉取失败，尝试 wire 兜底", e)
+            null
         }
-        val prompts = fetchPromptQueue(state, sessionId)
+    }
+    if (page != null) {
+        state.wireReader = null
+        state.chatEmptyHint = ""
+        return page
+    }
+    // 桥不可达兜底：本机 wire.jsonl 直读（仅本机会话可用，远端会话无 wire 文件自然落 null）
+    try {
+        val reader = state.wireReader ?: WireHistory.locateAll(sessionId).takeIf { it.isNotEmpty() }?.let {
+            WireHistory.SessionReader(it).also { r -> state.wireReader = r }
+        }
+        if (reader != null) {
+            // FIX-SLIDING-TAIL：刷新走锚定 readFrom（起点=上次锚点，不随新行滑动），
+            // 否则忙碌轮询期间尾窗持续前移，olderHistory 未覆盖的部分整段消失（用户消息"凭空不见"根因）
+            val wirePage = withContext(Dispatchers.IO) { if (older) reader.readBefore(state.wireLoadedFromIndex) else reader.readFrom(state.wireLoadedFromIndex) }
+            if (!older) state.wireLoadedFromIndex = wirePage.startIndex
+            state.chatEmptyHint = if (wirePage.messages.isEmpty() && !older) "该会话暂无本地历史" else ""
+            return Api.MessagesPage(
+                wirePage.messages.map {
+                    HistoryMessage(it.id, it.role, it.text, "", it.imageFileIds, it.toolName, it.toolDone, it.muted, it.timeMillis)
+                },
+                wirePage.hasMore
+            )
+        }
+    } catch (e: Exception) {
+        AppLog.error("WIRE", "wire 兜底直读失败", e)
+        state.wireReader = null
+    }
+    return null
+}
+
+/** 重拉服务端历史与排队/执行中列表并调和本地回显（失败静默，不打扰当前界面）；返回队列快照供 busy 轮询判活 */
+private suspend fun refreshHistory(state: AppState, sessionId: String, profile: HostProfile? = null): Api.PromptQueue? {
+    val profileId = profile?.id ?: state.activeProfileId
+    return try {
+        val page = loadHistoryPage(
+            state, sessionId,
+            profile?.let { state.server(it) } ?: state.server(),
+            profile?.let { state.token(it) } ?: state.token()
+        ) ?: return null
+        val prompts = fetchPromptQueue(state, sessionId, profile)
         // 跨会话竞态防护：拉取期间用户已切走则丢弃本次结果，别把别的会话内容写进当前视图
-        if (state.activeSessionId != sessionId) {
+        if (state.activeSessionId != sessionId || state.activeProfileId != profileId) {
             AppLog.log("RECONCILE", "拉取完成时已切到 ${state.activeSessionId.take(24)}，丢弃 ${sessionId.take(24)} 的结果")
             return null
         }
         state.historyHasMore = page.hasMore
-        state.reconcileHistory(
-            page.messages.map { ChatMessage(it.id, it.role, it.text, timeMillis = isoToMillis(it.createdAt), imageFileIds = it.imageFileIds) },
+        state.lastReconcileChanged = state.reconcileHistory(
+            page.messages.map { it.toChatMessage() },
             sessionId,
             prompts.queued,
             prompts.active
@@ -248,12 +664,12 @@ private fun loadOlderMessages(state: AppState, scope: kotlinx.coroutines.Corouti
     scope.launch {
         state.olderLoading = true
         try {
-            val page = withContext(Dispatchers.IO) {
-                Api.getMessages(state.server(), state.token(), sessionId, oldest)
-            }
+            val page = loadHistoryPage(state, sessionId, state.server(), state.token(), older = true) ?:
+                withContext(Dispatchers.IO) { Api.getMessages(state.server(), state.token(), sessionId, oldest) }
             if (state.activeSessionId != sessionId) return@launch // 拉取期间已切走
+            if (state.wireReader != null) state.wireLoadedFromIndex -= page.messages.size
             state.prependOlderHistory(
-                page.messages.map { ChatMessage(it.id, it.role, it.text, timeMillis = isoToMillis(it.createdAt), imageFileIds = it.imageFileIds) }
+                page.messages.map { it.toChatMessage() }
             )
             state.historyHasMore = page.hasMore
             state.olderLoadedOnce = true
@@ -268,272 +684,1374 @@ private fun loadOlderMessages(state: AppState, scope: kotlinx.coroutines.Corouti
 }
 
 /** 拉服务端排队/执行中的 prompt 快照；失败返回空快照（不影响历史调和） */
-private suspend fun fetchPromptQueue(state: AppState, sessionId: String): Api.PromptQueue =
+private suspend fun fetchPromptQueue(state: AppState, sessionId: String, profile: HostProfile? = null): Api.PromptQueue =
     withContext(Dispatchers.IO) {
         try {
-            Api.listQueuedPrompts(state.server(), state.token(), sessionId)
+            Api.listQueuedPrompts(
+                profile?.let { state.server(it) } ?: state.server(),
+                profile?.let { state.token(it) } ?: state.token(),
+                sessionId
+            )
         } catch (e: Exception) {
             AppLog.error("MAIN", "拉取排队列表失败", e)
             Api.PromptQueue(emptyList(), null)
         }
     }
 
-@Composable
-private fun Sidebar(state: AppState, scope: kotlinx.coroutines.CoroutineScope, modifier: Modifier) {
-    var wsMenuOpen by remember { mutableStateOf(false) }
+private const val STEER_FAILURE = "注入失败，消息已保留排队，将在当前轮结束后发送"
 
-    Column(modifier = modifier.background(MaterialTheme.colorScheme.surface)) {
-        // 顶栏：品牌 + 设置
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
+private fun latestQueuedPrompt(queue: Api.PromptQueue, text: String): Api.QueuedPrompt? =
+    queue.queued
+        .filter { it.text.trim() == text.trim() }
+        .maxWithOrNull(compareBy<Api.QueuedPrompt> { isoToMillis(it.createdAt) }.thenBy { it.createdAt })
+
+private fun showSteerFailure(state: AppState, sessionId: String) {
+    if (state.activeSessionId == sessionId) state.chatError = STEER_FAILURE
+}
+
+private suspend fun steerPromptWithFeedback(state: AppState, sessionId: String, promptId: String) {
+    val steered = if (promptId.isEmpty()) false else try {
+        withContext(Dispatchers.IO) { Api.steerPrompt(state.server(), state.token(), sessionId, promptId) }
+    } catch (e: Throwable) {
+        AppLog.error("STEER", "实时注入失败 prompt=${promptId.take(24)}", e)
+        false
+    }
+    if (state.activeSessionId != sessionId) return
+    if (!steered) state.steerUnsupportedByBackend = true // 后端明确拒绝/报错 → 入口置灰（能力兜底探测）
+    if (steered) {
+        state.chatError = "已注入当前轮"
+        refreshHistory(state, sessionId)
+    } else {
+        state.chatError = STEER_FAILURE
+    }
+}
+
+/** 发送后按文本定位刚入队的 prompt；同文本多条时取 created_at 最新的一条 */
+private suspend fun steerLatestQueuedPrompt(state: AppState, sessionId: String, text: String, waitMs: Long = 0) {
+    try {
+        if (waitMs > 0) delay(waitMs)
+        val queue = withContext(Dispatchers.IO) {
+            Api.listQueuedPrompts(state.server(), state.token(), sessionId)
+        }
+        val prompt = latestQueuedPrompt(queue, text)
+        if (prompt == null) {
+            AppLog.log("STEER", "未找到刚入队的 prompt len=${text.length}")
+            showSteerFailure(state, sessionId)
+        } else {
+            steerPromptWithFeedback(state, sessionId, prompt.id)
+        }
+    } catch (e: Throwable) {
+        AppLog.error("STEER", "定位排队 prompt 失败", e)
+        showSteerFailure(state, sessionId)
+    }
+}
+
+private fun searchSnippet(text: String, query: String): String? {
+    val index = text.indexOf(query, ignoreCase = true)
+    if (index < 0) return null
+    val start = (index - 40).coerceAtLeast(0)
+    val end = (start + 120).coerceAtMost(text.length)
+    val adjustedStart = (end - 120).coerceAtLeast(0)
+    return buildString {
+        if (adjustedStart > 0) append('…')
+        append(text.substring(adjustedStart, end))
+        if (end < text.length) append('…')
+    }
+}
+
+private suspend fun searchSessionRows(state: AppState, query: String, searchContent: Boolean): List<SessionItem> {
+    val profiles = state.profiles.toList()
+    val knownSessions = state.sessions.associateBy { it.consoleKey }
+    val knownTypes = state.serverTypes.toMap()
+    val primary = withContext(Dispatchers.IO.limitedParallelism(3)) {
+        profiles.map { profile ->
+            async {
+                try {
+                    // scope 仅对 bridge 主机下发（官方 kimi 服务端可能不识别该字段）；未知类型不传，客户端过滤兜底
+                    val st = knownTypes[profile.id].orEmpty()
+                    val scope = if (!searchContent && st.isNotEmpty() && st != "kimi") "title" else ""
+                    Api.searchSessions(state.server(profile), state.token(profile), query, scope).map { item ->
+                        val key = "${profile.id}:${item.id}"
+                        val known = knownSessions[key]
+                        item.copy(
+                            profileId = profile.id,
+                            profileName = profile.name,
+                            profileUrl = state.server(profile),
+                            workspaceId = item.workspaceId.ifEmpty { known?.workspaceId.orEmpty() },
+                            dispatchId = item.dispatchId.ifEmpty { known?.dispatchId.orEmpty() },
+                            workspaceName = known?.workspaceName.orEmpty(),
+                            serverType = knownTypes[profile.id]
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    AppLog.error("SEARCH", "主机 ${profile.name} 服务端搜索失败", e)
+                    emptyList()
+                }
+            }
+        }.awaitAll().flatten()
+    }
+    // 仅标题模式：官方 kimi 服务端不识别 scope，内容命中在此过滤掉（bridge 已服务端过滤，幂等兜底）
+    val scopedPrimary = if (searchContent) primary
+        else primary.filter { it.title.contains(query.trim(), ignoreCase = true) }
+    val latest = state.sessions
+        .sortedWith(compareByDescending<SessionItem> { isoToMillis(it.updatedAt) }.thenByDescending { it.updatedAt })
+        .take(25)
+    // 合并而非二选一：任一主机原生搜索成功时，其余主机仍补标题匹配——
+    // 此前 primary 非空就直接返回，bridge 不支持 /search 的主机（claude/codex）结果被整体丢弃
+    val matches = LinkedHashMap<String, SessionItem>()
+    for (r in scopedPrimary) matches[r.consoleKey] = r
+    for (session in latest) {
+        val snippet = searchSnippet(session.title, query)
+        if (snippet != null && session.consoleKey !in matches) matches[session.consoleKey] = session.copy(lastPrompt = snippet)
+    }
+    if (query.length < 2 || matches.isNotEmpty() || !searchContent) return matches.values.toList()
+
+    val profilesById = profiles.associateBy { it.id }
+    val contentMatches = withContext(Dispatchers.IO.limitedParallelism(3)) {
+        latest.filter { it.consoleKey !in matches }.map { session ->
+            async {
+                val profile = profilesById[session.profileId] ?: return@async null
+                try {
+                    val page = Api.getMessages(state.server(profile), state.token(profile), session.id)
+                    currentCoroutineContext().ensureActive()
+                    val snippet = page.messages.firstNotNullOfOrNull { searchSnippet(it.text, query) }
+                    snippet?.let { session.copy(lastPrompt = it) }
+                } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
+                    AppLog.error("SEARCH", "搜索会话内容失败 session=${session.consoleKey.take(32)}", e)
+                    null
+                }
+            }
+        }.awaitAll().filterNotNull()
+    }
+    for (session in contentMatches) matches[session.consoleKey] = session
+    return matches.values.toList()
+}
+
+/** X-ALIGN s1：本地索引命中 → 会话行。已知会话吸附其主机/工作区归属；索引里有而服务端列表没有的
+ * （归档、掉线主机历史会话）落到 kimi 类型主机上，点击仍可经 wire 直读打开。 */
+private fun localSearchRows(state: AppState, query: String): List<SessionItem> {
+    val entries = SessionIndex.search(SessionIndex.scan(), query)
+    if (entries.isEmpty()) return emptyList()
+    val known = (state.sessions.asSequence() + state.archivedSessions.asSequence())
+        .associateBy { it.id }
+    val kimiProfile = state.profiles.firstOrNull { (state.serverTypes[it.id] ?: "kimi") == "kimi" }
+        ?: state.profiles.firstOrNull()
+    val q = query.trim()
+    return entries.map { e ->
+        val knownSession = known[e.id]
+        val profile = state.profiles.firstOrNull { it.id == knownSession?.profileId } ?: kimiProfile
+        SessionItem(
+            id = e.id,
+            title = e.title.ifEmpty { e.firstUser.take(60) },
+            updatedAt = e.updatedAtText,
+            busy = knownSession?.busy ?: false,
+            workspaceId = knownSession?.workspaceId.orEmpty(),
+            lastPrompt = searchSnippet(e.firstUser, q) ?: e.firstUser.take(120),
+            profileId = profile?.id.orEmpty(),
+            profileName = profile?.name.orEmpty(),
+            profileUrl = profile?.let { state.server(it) }.orEmpty(),
+            workspaceName = knownSession?.workspaceName.orEmpty(),
+            serverType = knownSession?.serverType ?: "kimi",
+            origin = knownSession?.origin.orEmpty()
+        )
+    }
+}
+
+private enum class SessionStatusFilter(val label: String) {
+    All("全部"), Pending("待处理"), Running("运行中"), Idle("空闲")
+}
+
+private fun matchesStatus(session: SessionItem, filter: SessionStatusFilter): Boolean = when (filter) {
+    SessionStatusFilter.All -> true
+    SessionStatusFilter.Pending -> session.pendingInteraction != "none"
+    SessionStatusFilter.Running -> session.pendingInteraction == "none" && session.busy
+    SessionStatusFilter.Idle -> session.pendingInteraction == "none" && !session.busy
+}
+
+private const val AGENT_DISPATCH_WORKSPACE_ID = "__agent_dispatch__"
+private const val AGENT_DISPATCH_WORKSPACE_NAME = "调度任务"
+private val agentDispatchWorkspace = WorkspaceItem(
+    id = AGENT_DISPATCH_WORKSPACE_ID,
+    name = AGENT_DISPATCH_WORKSPACE_NAME,
+    root = ""
+)
+
+internal fun isDispatchSession(session: SessionItem): Boolean =
+    session.workspaceId == AGENT_DISPATCH_WORKSPACE_ID || session.dispatchId.isNotEmpty()
+
+internal fun hideNativeDispatchDuplicates(
+    sessions: Collection<SessionItem>,
+    knownSessions: Collection<SessionItem> = emptyList()
+): List<SessionItem> {
+    val dispatchSessionIds = (knownSessions.asSequence() + sessions.asSequence())
+        .filter { it.serverType != null && it.serverType != "kimi" && isDispatchSession(it) }
+        .map { it.id }
+        .filter { it.isNotEmpty() }
+        .toHashSet()
+    return sessions.filterNot {
+        it.serverType == "kimi" && !isDispatchSession(it) && it.id in dispatchSessionIds
+    }
+}
+
+/** 调度工作区是跨主机虚拟入口；普通工作区仍按（主机, 工作区）精确匹配。 */
+internal fun workspaceFilterEntries(
+    profiles: List<HostProfile>,
+    workspacesByProfile: Map<String, List<WorkspaceItem>>,
+    selectedHostId: String = ""
+): List<Pair<String, String>> {
+    val hosts = if (selectedHostId.isEmpty()) profiles else profiles.filter { it.id == selectedHostId }
+    val entries = hosts.flatMap { profile ->
+        workspacesByProfile[profile.id].orEmpty()
+            .filterNot { it.id == AGENT_DISPATCH_WORKSPACE_ID }
+            .map { profile.id to it.id }
+    }
+    val hasDispatch = hosts.any {
+        workspacesByProfile[it.id].orEmpty().any { ws -> ws.id == AGENT_DISPATCH_WORKSPACE_ID }
+    }
+    return if (hasDispatch) listOf("" to AGENT_DISPATCH_WORKSPACE_ID) + entries else entries
+}
+
+/** 调度任务常驻区点击逻辑：未选中→选中（跨主机只看调度会话）；已选中→恢复「全部工作区」 */
+internal fun dispatchFilterAfterClick(current: Pair<String, String>?): Pair<String, String>? =
+    if (current?.second == AGENT_DISPATCH_WORKSPACE_ID) null else "" to AGENT_DISPATCH_WORKSPACE_ID
+
+/** 调度区进行中计数圆点：统计 __agent_dispatch__ 工作区内 busy 会话数 */
+internal fun dispatchBusyCount(sessions: List<SessionItem>): Int =
+    sessions.count { isDispatchSession(it) && it.busy }
+
+/** 角标计数 99+ 封顶：>99 显示 "99+"，避免 9→10→100 位宽跳动 */
+private fun badgeCount(n: Int): String = if (n > 99) "99+" else n.toString()
+
+internal fun matchesWorkspaceFilter(session: SessionItem, filter: Pair<String, String>?): Boolean = when {
+    filter == null -> !isDispatchSession(session)
+    filter.second == AGENT_DISPATCH_WORKSPACE_ID -> isDispatchSession(session)
+    else -> !isDispatchSession(session) && session.profileId == filter.first && session.workspaceId == filter.second
+}
+
+/** 工作区过滤按钮文案："主机名 / 工作区名"；选项已不存在（主机删除/工作区改名）时返回 null 回退「全部工作区」 */
+private fun workspaceFilterLabel(state: AppState, filter: Pair<String, String>?): String? {
+    if (filter == null) return null
+    if (filter.second == AGENT_DISPATCH_WORKSPACE_ID) return agentDispatchWorkspace.name
+    val host = state.profiles.firstOrNull { it.id == filter.first } ?: return null
+    val ws = state.workspacesByProfile[filter.first]?.firstOrNull { it.id == filter.second } ?: return null
+    return "${host.name} / ${ws.name}"
+}
+
+/** 速记弹层：灯泡图标 / ⌘⇧Space 唤起；自动聚焦、Enter 留档、Esc 关闭；保存失败保留已输入文本 */
+@Composable
+private fun IdeaCapturePopup(ideas: IdeasState, scope: kotlinx.coroutines.CoroutineScope, onDismiss: () -> Unit) {
+    val focusRequester = remember { FocusRequester() }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(dismissOnBackPress = true, dismissOnClickOutside = true)
+    ) {
+        Column(
+            modifier = Modifier.width(360.dp).background(SurfaceOverlay, ShapeMd)
+                .border(1.dp, BorderDefault, ShapeMd)
+                .onPreviewKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
+                        onDismiss()
+                        true
+                    } else false
+                },
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Text(
-                "Kimi Mobile",
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.weight(1f)
+                "记个创意",
+                style = MaterialTheme.typography.labelLarge,
+                color = TextSecondary,
+                modifier = Modifier.padding(start = 16.dp, top = 12.dp)
             )
-            IconButton(onClick = { state.settingsOpen = true }) {
-                Icon(Icons.Default.Settings, contentDescription = "设置", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            IdeaCaptureField(ideas, scope, focusRequester)
+        }
+    }
+    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+}
+
+@Composable
+private fun SidebarSearchField(value: String, onValueChange: (String) -> Unit, searchContent: Boolean) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        singleLine = true,
+        textStyle = MaterialTheme.typography.labelLarge.copy(color = TextPrimary),
+        cursorBrush = SolidColor(InteractionAccent),
+        interactionSource = interactionSource,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).heightIn(min = 36.dp)
+            .background(SurfaceRaised, ShapeMd)
+            .border(if (focused) 2.dp else 1.dp, if (focused) BorderFocus else BorderDefault, ShapeMd),
+        decorationBox = { innerTextField ->
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Default.Search, contentDescription = null, tint = TextTertiary, modifier = Modifier.size(16.dp))
+                Box(Modifier.weight(1f)) {
+                    if (value.isEmpty()) Text(if (searchContent) "搜索标题和消息" else "搜索会话标题", style = MetadataTextStyle)
+                    innerTextField()
+                }
             }
         }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+    )
+}
 
-        // 工作区切换器
-        Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-            OutlinedButton(onClick = { wsMenuOpen = true }, modifier = Modifier.fillMaxWidth()) {
+@Composable
+private fun SidebarFrame(modifier: Modifier, content: @Composable ColumnScope.() -> Unit) {
+    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 36.dp) {
+        Column(modifier = modifier.background(SidebarBg), content = content)
+    }
+}
+
+@Composable
+private fun SidebarNavigationRow(
+    label: String,
+    onClick: () -> Unit,
+    selected: Boolean = false,
+    icon: ImageVector? = null,
+    metadata: String? = null,
+    runningCount: Int = 0
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val hovered by interactionSource.collectIsHoveredAsState()
+    val focused by interactionSource.collectIsFocusedAsState()
+    Row(
+        // heightIn 而非固定 height：文字放大 130% 时行高随内容增长，不裁切
+        modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp)
+            .glassRow(selected, hovered, focused)
+            .hoverable(interactionSource)
+            .selectable(selected = selected, interactionSource = interactionSource, indication = null, onClick = onClick)
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        val contentColor = if (selected) TextPrimary else TextSecondary
+        if (icon != null) {
+            val iconRotation by animateFloatAsState(
+                targetValue = if (selected) 90f else 0f,
+                label = "sidebar-group-arrow"
+            )
+            Icon(
+                icon,
+                contentDescription = null,
+                tint = contentColor,
+                modifier = Modifier.size(16.dp).rotate(iconRotation)
+            )
+        }
+        Text(label, style = MaterialTheme.typography.labelLarge, color = contentColor, modifier = Modifier.weight(1f))
+        if (runningCount > 0) RunStatus("$runningCount 运行中", StatusSuccess, breathing = true)
+        if (metadata != null) {
+            // 角标固定最小宽度 + 右对齐 + 99+ 封顶：9→10 不引起水平位移（Quiet Precision 零跳动）
+            Text(
+                metadata,
+                style = NumericTextStyle,
+                maxLines = 1,
+                textAlign = TextAlign.End,
+                modifier = Modifier.widthIn(min = 24.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun Sidebar(
+    state: AppState,
+    scope: kotlinx.coroutines.CoroutineScope,
+    modifier: Modifier,
+    ideaPopupOpen: Boolean,
+    onIdeaPopupOpenChange: (Boolean) -> Unit
+) {
+    var hostMenuOpen by remember { mutableStateOf(false) }
+    var wsFilterMenuOpen by remember { mutableStateOf(false) }
+    var targetPickerOpen by remember { mutableStateOf(false) }
+    var targetPickerHostId by remember { mutableStateOf("") } // 目标选择对话框：空=选主机步，非空=选该主机工作区步
+    var statusFilter by remember { mutableStateOf(SessionStatusFilter.All) }
+    /** 功能区（落点指示/状态筛选/主机·工作区筛选）折叠状态，持久化 */
+    var filtersCollapsed by remember { mutableStateOf(Prefs.filtersCollapsed()) }
+    var hostFilter by remember { mutableStateOf("") }
+    // 工作区过滤（主机 id, 工作区 id）；null=全部工作区。只过滤列表展示，绝不影响新会话创建
+    var workspaceFilter by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var searchQuery by remember { mutableStateOf("") }
+    var searchResults by remember { mutableStateOf<List<SessionItem>>(emptyList()) }
+    var searching by remember { mutableStateOf(false) }
+    // 会话归档/删除：已归档/已删除管理对话框 + 删除确认对话框
+    var archiveManagerOpen by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf<SessionItem?>(null) }
+    // 侧边栏「已归档」折叠区（默认收起，展开状态持久化）
+    var archivedExpanded by remember { mutableStateOf(Prefs.archivedExpanded()) }
+
+    // 搜索范围：false=仅标题（默认，快），true=标题+消息内容；切换后按当前关键词立即重搜
+    var searchContent by remember { mutableStateOf(Prefs.searchContent()) }
+
+    LaunchedEffect(searchQuery, searchContent, state.profiles) {
+        val query = searchQuery.trim()
+        if (query.isEmpty()) {
+            searchResults = emptyList()
+            searching = false
+            return@LaunchedEffect
+        }
+        // X-ALIGN s1：本地索引（标题+首条用户消息+最近活动）先即时过滤出结果，不等网络；
+        // 随后服务端搜索（150ms 防抖）合并补充，本地独有命中（归档/离线历史）保留在尾部
+        val localRows = withContext(Dispatchers.IO) { localSearchRows(state, query) }
+        searchResults = localRows
+        searching = true
+        delay(150)
+        try {
+            val serverRows = searchSessionRows(state, query, searchContent)
+            val merged = LinkedHashMap<String, SessionItem>()
+            for (r in serverRows) merged[r.consoleKey] = r
+            for (r in localRows) if (r.consoleKey !in merged) merged[r.consoleKey] = r
+            searchResults = merged.values.toList()
+            searching = false
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.error("SEARCH", "搜索失败", e)
+            searchResults = emptyList()
+            searching = false
+        }
+    }
+
+    SidebarFrame(modifier) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .background(BrandGradientBrush, ShapeMd),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(AppVersion.BRAND.take(1), color = Color.White, style = MaterialTheme.typography.titleMedium)
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                AppVersion.BRAND,
+                style = MaterialTheme.typography.titleMedium,
+                color = TextSecondary,
+                modifier = Modifier.weight(1f)
+            )
+            QuietButton(onClick = { state.settingsOpen = true }, modifier = Modifier.size(36.dp), contentPadding = PaddingValues(8.dp)) {
+                Icon(Icons.Default.Settings, contentDescription = "设置", tint = TextSecondary, modifier = Modifier.size(16.dp))
+            }
+        }
+
+        SidebarSearchField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            searchContent = searchContent
+        )
+        // 功能区头：折叠态独立显示 Owner Inbox 待审批（点击展开并跳转 Inbox）；「消息内容」开关与功能区折叠开关
+        val inboxPending = state.ownerInbox.unreadCount
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            QuietButton(
+                onClick = {
+                    searchContent = !searchContent
+                    Prefs.setSearchContent(searchContent)
+                },
+                modifier = Modifier.weight(1f).heightIn(min = 36.dp).clip(ShapeSm).glassRow(searchContent)
+            ) {
+                Text("消息内容")
+            }
+            QuietButton(
+                onClick = {
+                    filtersCollapsed = !filtersCollapsed
+                    Prefs.setFiltersCollapsed(filtersCollapsed)
+                },
+                modifier = Modifier.heightIn(min = 36.dp)
+            ) {
+                Text("功能区")
+                Spacer(Modifier.width(8.dp))
+                CollapseChevron(expanded = !filtersCollapsed)
+            }
+            // 折叠态审批提醒独立显示（不合并且不与其他入口计数相加，语义=仅待审批）
+            if (filtersCollapsed && inboxPending > 0) {
+                QuietButton(
+                    onClick = {
+                        filtersCollapsed = false
+                        Prefs.setFiltersCollapsed(false)
+                        state.screen = Screen.Inbox
+                    },
+                    modifier = Modifier.heightIn(min = 36.dp).testTag("sidebar-inbox-pending")
+                ) {
+                    RunStatus("$inboxPending 待审批", StatusWarning)
+                }
+            }
+        }
+        if (!filtersCollapsed) {
+        // 新会话目标指示器：明确显示下一次「新会话」落在哪个主机/工作区；点击可改目标（不影响列表过滤）
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            QuietButton(
+                onClick = {
+                    targetPickerHostId = ""
+                    targetPickerOpen = true
+                },
+                modifier = Modifier.weight(1f).heightIn(min = 36.dp),
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+            ) {
                 Text(
-                    state.activeWorkspace()?.name ?: "（无工作区）",
+                    buildString {
+                        append("新建到：")
+                        append(state.newTargetProfile()?.name ?: "（无主机）")
+                        state.newTargetWorkspace()?.name?.let { append(" / ").append(it) }
+                    },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            DropdownMenu(expanded = wsMenuOpen, onDismissRequest = { wsMenuOpen = false }) {
-                for (w in state.workspaces) {
-                    DropdownMenuItem(
-                        text = { Text(w.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        onClick = {
-                            state.activeWorkspaceId = w.id
-                            Prefs.setLastWorkspaceId(w.id)
-                            wsMenuOpen = false
+            QuietButton(onClick = { archiveManagerOpen = true }, modifier = Modifier.heightIn(min = 36.dp)) {
+                Text("已归档")
+            }
+        }
+        if (targetPickerOpen) {
+            AlertDialog(
+                modifier = Modifier.dialogShadow(),
+                shape = ShapeXl,
+                containerColor = SurfaceOverlay,
+                tonalElevation = 0.dp,
+                onDismissRequest = { targetPickerOpen = false },
+                title = {
+                    Text(if (targetPickerHostId.isEmpty()) "新会话目标：选择主机" else "新会话目标：选择工作区")
+                },
+                text = {
+                    Column {
+                        if (targetPickerHostId.isEmpty()) {
+                            // CP-SLIM-V2-D：未配对新装 App → 主机选择器空态引导配对
+                            if (state.needsPairingGuidance) {
+                                Text(
+                                    "尚未配对设备：主机清单由服务端按设备授权下发。请到「设置 → 配对设备」输入配对码完成配对。",
+                                    fontSize = 12.sp,
+                                    color = TextSecondary,
+                                    modifier = Modifier.padding(bottom = 8.dp)
+                                )
+                            }
+                            for (p in state.profiles) {
+                                QuietButton(onClick = { targetPickerHostId = p.id }, modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp)) {
+                                    Text(p.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                HorizontalDivider(color = BorderSubtle, thickness = Dp.Hairline)
+                            }
+                        } else {
+                            val host = state.profiles.firstOrNull { it.id == targetPickerHostId }
+                            Text(
+                                host?.name ?: targetPickerHostId,
+                                style = MetadataTextStyle,
+                                modifier = Modifier.padding(bottom = 4.dp)
+                            )
+                            val list = state.workspacesByProfile[targetPickerHostId].orEmpty()
+                            if (list.isEmpty()) {
+                                QuietButton(
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp),
+                                    onClick = {
+                                        state.setNewTarget(targetPickerHostId, "")
+                                        targetPickerOpen = false
+                                    }
+                                ) {
+                                    Text("（无工作区，使用默认目录）")
+                                }
+                            }
+                            for (w in list) {
+                                QuietButton(
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp),
+                                    onClick = {
+                                        state.setNewTarget(targetPickerHostId, w.id)
+                                        targetPickerOpen = false
+                                    }
+                                ) {
+                                    Text(w.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                HorizontalDivider(color = BorderSubtle, thickness = Dp.Hairline)
+                            }
                         }
+                    }
+                },
+                confirmButton = {
+                    if (targetPickerHostId.isEmpty()) {
+                        QuietButton(onClick = { targetPickerOpen = false }, accent = true) { Text("取消") }
+                    } else {
+                        QuietButton(onClick = { targetPickerHostId = "" }, accent = true) { Text("返回") }
+                    }
+                }
+            )
+        }
+        } // if (!filtersCollapsed) 结束（新建到指示器/已归档入口区块）
+
+        // 操作行：新会话（主按钮）/ 速记灯泡 / 刷新（弱化小图标）
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            PrimaryButton(
+                onClick = {
+                    state.screen = Screen.Main
+                    createSessionAtTarget(state, scope) { state.sidebarError = it }
+                },
+                modifier = Modifier.weight(1f).heightIn(min = 36.dp)
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("新会话")
+            }
+            QuietButton(
+                onClick = { onIdeaPopupOpenChange(true) },
+                modifier = Modifier.size(36.dp).testTag("idea-capture-open"),
+                contentPadding = PaddingValues(8.dp)
+            ) {
+                Icon(Icons.Default.Star, contentDescription = "速记创意", tint = TextSecondary, modifier = Modifier.size(16.dp))
+            }
+            QuietButton(
+                onClick = { scope.launch { loadSidebar(state) } },
+                modifier = Modifier.size(36.dp).testTag("sidebar-refresh"),
+                contentPadding = PaddingValues(8.dp)
+            ) {
+                Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = TextSecondary, modifier = Modifier.size(16.dp))
+            }
+        }
+        // 功能区内容（四导航行）：折叠时整组收起，展开态维持现状
+        AnimatedVisibility(
+            visible = !filtersCollapsed,
+            enter = expandVertically(tween(160)) + fadeIn(tween(160)),
+            exit = shrinkVertically(tween(160)) + fadeOut(tween(160))
+        ) {
+        Column(Modifier.fillMaxWidth()) {
+        SidebarNavigationRow(
+            label = "计划区",
+            selected = state.screen == Screen.Plans,
+            icon = Icons.Default.PlayArrow,
+            metadata = state.plans.parkedCount.takeIf { it > 0 }?.let(::badgeCount),
+            onClick = { state.screen = Screen.Plans }
+        )
+        SidebarNavigationRow(
+            label = "创意箱",
+            selected = state.screen == Screen.Ideas,
+            icon = Icons.Default.Star,
+            metadata = state.ideas.items.count { it.status == "inbox" }.takeIf { it > 0 }?.let(::badgeCount),
+            onClick = { state.screen = Screen.Ideas }
+        )
+        SidebarNavigationRow(
+            label = "Owner Inbox",
+            selected = state.screen == Screen.Inbox,
+            icon = Icons.Default.Email,
+            metadata = state.ownerInbox.items.size.takeIf { it > 0 }?.let(::badgeCount),
+            onClick = { state.screen = Screen.Inbox }
+        )
+        // 调度任务常驻区：跨主机 __agent_dispatch__ 会话入口；有运行中会话时显示圆点+计数；点击即筛选主列表只看调度会话
+        val dispatchSelected = state.screen == Screen.Main && workspaceFilter?.second == AGENT_DISPATCH_WORKSPACE_ID
+        val dispatchSessions = state.sessions.filter(::isDispatchSession)
+        val dispatchBusy = dispatchBusyCount(state.sessions)
+        SidebarNavigationRow(
+            label = AGENT_DISPATCH_WORKSPACE_NAME,
+            selected = dispatchSelected,
+            icon = Icons.Default.PlayArrow,
+            metadata = badgeCount(dispatchSessions.size),
+            runningCount = dispatchBusy,
+            onClick = {
+                    state.screen = Screen.Main
+                    // 再次点击恢复「全部工作区」；选中时清空主机过滤以保持跨主机语义
+                    workspaceFilter = dispatchFilterAfterClick(if (dispatchSelected) workspaceFilter else null)
+                    hostFilter = ""
+            }
+        )
+        }
+        }
+        if (ideaPopupOpen) {
+            IdeaCapturePopup(ideas = state.ideas, scope = scope, onDismiss = { onIdeaPopupOpenChange(false) })
+        }
+        val selectedHost = state.profiles.firstOrNull { it.id == hostFilter }
+        // 搜索范围开关：默认仅标题；勾选后标题+消息内容一起搜（切换即重搜，见上方 LaunchedEffect）
+        AnimatedVisibility(
+            visible = !filtersCollapsed,
+            enter = expandVertically(tween(160)) + fadeIn(tween(160)),
+            exit = shrinkVertically(tween(160)) + fadeOut(tween(160))
+        ) {
+        Column(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            for (filter in SessionStatusFilter.entries) {
+                QuietButton(
+                    onClick = { statusFilter = filter },
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 36.dp).clip(ShapeSm).glassRow(statusFilter == filter)
+                ) {
+                    Text(filter.label, maxLines = 1)
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(modifier = Modifier.weight(1f)) {
+                QuietButton(onClick = { hostMenuOpen = true }, modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp)) {
+                    Text(selectedHost?.name ?: "全部主机", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                QuietMenu(expanded = hostMenuOpen, onDismissRequest = { hostMenuOpen = false }) {
+                    QuietMenuItem(text = { Text("全部主机") }, onClick = { hostFilter = ""; hostMenuOpen = false })
+                    for (profile in state.profiles) {
+                        QuietMenuItem(
+                            text = { Text(profile.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            onClick = {
+                                hostFilter = profile.id
+                                // 级联：普通工作区切主机后清空冲突过滤；跨主机调度入口保持选中。
+                                val wf = workspaceFilter
+                                if (wf != null && wf.second != AGENT_DISPATCH_WORKSPACE_ID && wf.first != profile.id) {
+                                    workspaceFilter = null
+                                }
+                                hostMenuOpen = false
+                            }
+                        )
+                    }
+                }
+            }
+            Box(modifier = Modifier.weight(1f)) {
+                QuietButton(
+                    onClick = { wsFilterMenuOpen = true },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp).clip(ShapeSm)
+                        .glassRow(state.screen == Screen.Main && workspaceFilter != null)
+                ) {
+                    Text(
+                        workspaceFilterLabel(state, workspaceFilter) ?: "全部工作区",
+                        color = if (state.screen == Screen.Main && workspaceFilter != null) TextPrimary else TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
+                }
+                QuietMenu(expanded = wsFilterMenuOpen, onDismissRequest = { wsFilterMenuOpen = false }) {
+                    QuietMenuItem(
+                        text = { Text("全部工作区") },
+                        onClick = { workspaceFilter = null; wsFilterMenuOpen = false }
+                    )
+                    // 调度任务固定第一且跨主机汇总；其余工作区保留原主机归属。
+                    val wsEntries = workspaceFilterEntries(
+                        state.profiles,
+                        state.workspacesByProfile,
+                        selectedHost?.id.orEmpty()
+                    )
+                    for (entry in wsEntries) {
+                        val isDispatch = entry.second == AGENT_DISPATCH_WORKSPACE_ID
+                        val profile = state.profiles.firstOrNull { it.id == entry.first }
+                        val workspace = if (isDispatch) agentDispatchWorkspace else
+                            state.workspacesByProfile[entry.first]?.firstOrNull { it.id == entry.second }
+                        if (workspace != null) {
+                            QuietMenuItem(
+                                text = {
+                                    Text(
+                                        if (isDispatch || selectedHost != null) workspace.name
+                                        else "${profile?.name ?: entry.first} / ${workspace.name}",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                onClick = { workspaceFilter = entry; wsFilterMenuOpen = false }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        }
+        } // AnimatedVisibility 结束（搜索范围/状态筛选/主机·工作区筛选）
+        Spacer(Modifier.height(8.dp))
+
+        state.sidebarError?.let {
+            Row(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StatusDot(StatusDanger)
+                Text(it, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            }
+        }
+        if ((state.sessionsLoading && state.sessions.isEmpty()) || searching) {
+            Row(
+                Modifier.fillMaxWidth().padding(12.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                if (searching) {
+                    Spacer(Modifier.width(8.dp))
+                    Text("搜索中…", style = MetadataTextStyle)
                 }
             }
         }
 
-        // 操作行：新建 / 刷新
+        // 全部主机统一列表；主机/工作区过滤只影响展示，新会话落点由顶部「新建到」指示器决定。
+        val source = hideNativeDispatchDuplicates(
+            if (searchQuery.trim().isNotEmpty()) searchResults else state.sessions,
+            state.sessions
+        )
+        val wf = workspaceFilter
+        val displayed = source.filter { session ->
+            matchesStatus(session, statusFilter) &&
+                (selectedHost == null || session.profileId == selectedHost.id) &&
+                matchesWorkspaceFilter(session, wf)
+        }.sortedWith(sessionOrder)
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp).padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            OutlinedButton(
-                onClick = {
-                    scope.launch {
-                        try {
-                            val s = withContext(Dispatchers.IO) {
-                                Api.createSession(state.server(), state.token(), state.activeWorkspace())
-                            }
-                            loadSidebar(state, state.activeWorkspaceId)
-                            state.activeSessionId = s.id
-                        } catch (e: ApiException) {
-                            if (e.httpCode == 401 || e.httpCode == 403) state.onAuthFailure(e.message ?: "认证失败")
-                            else state.sidebarError = e.message
-                        } catch (e: Exception) {
-                            state.sidebarError = e.message
-                        }
-                    }
-                },
-                modifier = Modifier.weight(1f)
-            ) {
-                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("新会话", fontSize = 13.sp)
-            }
-            OutlinedButton(
-                onClick = { scope.launch { loadSidebar(state, state.activeWorkspaceId) } },
-                modifier = Modifier.weight(1f)
-            ) {
-                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("刷新", fontSize = 13.sp)
-            }
-        }
-        Spacer(Modifier.height(8.dp))
-        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-
-        state.sidebarError?.let {
-            Text(
-                it,
-                color = MaterialTheme.colorScheme.error,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-            )
-        }
-        if (state.sessionsLoading) {
-            Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.Center) {
-                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-            }
-        }
-
-        // 会话列表（按当前工作区过滤；无工作区信息时显示全部）
-        val visible = state.sessions.filter {
-            state.activeWorkspaceId.isEmpty() || it.workspaceId.isEmpty() || it.workspaceId == state.activeWorkspaceId
+            Text("Runs", style = MaterialTheme.typography.labelLarge, color = TextSecondary, modifier = Modifier.weight(1f))
+            Text("${displayed.size}", style = NumericTextStyle)
         }
         LazyColumn(modifier = Modifier.fillMaxSize()) {
-            items(visible, key = { it.id }) { s ->
-                val selected = s.id == state.activeSessionId
-                Column(
+            items(displayed, key = { it.consoleKey }) { s ->
+                val selected = s.id == state.activeSessionId && s.profileId == state.activeProfileId
+                val status = when {
+                    s.pendingInteraction != "none" -> "等待处理"
+                    s.busy -> "运行中"
+                    else -> "空闲"
+                }
+                // 右键菜单：复制标题/会话 ID（唯一性标志，跨主机定位用）；归档（所有主机）；删除（仅 bridge 主机，软删除可在「已归档」对话框恢复）
+                val isBridgeHost = (state.serverTypes[s.profileId] ?: s.serverType ?: "kimi") != "kimi"
+                val clipboard = LocalClipboardManager.current
+                Column(modifier = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)) {
+                ContextMenuArea(items = {
+                    buildList {
+                        add(ContextMenuItem("复制标题") { clipboard.setText(AnnotatedString(s.title)) })
+                        add(ContextMenuItem("复制会话 ID") { clipboard.setText(AnnotatedString(s.id)) })
+                        add(ContextMenuItem("复制「标题 | id前8位」") { clipboard.setText(AnnotatedString(titleIdCopy(s.title, s.id))) })
+                        add(ContextMenuItem("归档") {
+                            runSessionAction(state, scope, s.profileId, s.id, "归档失败",
+                                onSuccess = { exitIfCurrent(state, s) }) {
+                                Api.archiveSession(state.server(it), state.token(it), s.id)
+                            }
+                        })
+                        if (isBridgeHost) {
+                            add(ContextMenuItem("删除…") { confirmDelete = s })
+                        }
+                    }
+                }) {
+                    val rowHover = remember { MutableInteractionSource() }
+                    val rowHovered by rowHover.collectIsHoveredAsState()
+                    val rowFocused by rowHover.collectIsFocusedAsState()
+                    Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { state.activeSessionId = s.id }
-                        .background(if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface)
-                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .glassRow(selected, hovered = rowHovered, focused = rowFocused)
+                        .hoverable(rowHover)
+                        .clickable(interactionSource = rowHover, indication = null) {
+                            state.screen = Screen.Main
+                            openSession(state, s)
+                        }
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             s.title,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            fontSize = 14.sp,
-                            color = MaterialTheme.colorScheme.onSurface,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = TextSecondary,
                             modifier = Modifier.weight(1f)
                         )
-                        if (s.busy) {
-                            // 运行中标记：小圆点 + 文案
-                            Box(
-                                Modifier
-                                    .size(8.dp)
-                                    .background(MaterialTheme.colorScheme.primary, CircleShape)
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                "运行中",
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+                        Spacer(Modifier.width(8.dp))
+                        RunStatus(
+                            status,
+                            color = when {
+                                s.pendingInteraction != "none" -> StatusWarning
+                                s.busy -> StatusSuccess
+                                else -> TextTertiary
+                            },
+                            breathing = s.busy && s.pendingInteraction == "none",
+                            // 等待处理用空心点，与运行中（实心呼吸）/空闲（实心灰）在符号上区分，不只靠颜色
+                            hollow = s.pendingInteraction != "none"
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                        buildList {
+                            add(s.profileName.ifEmpty { "未命名主机" })
+                            if (s.workspaceName.isNotEmpty()) add(s.workspaceName)
+                        }.joinToString(" · "),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MetadataTextStyle
+                        )
+                        if (s.updatedAt.isNotEmpty()) {
+                            Text(s.updatedAt.take(16).replace('T', ' '), style = NumericTextStyle)
                         }
                     }
-                    if (s.updatedAt.isNotEmpty()) {
+                    if (s.lastPrompt.isNotEmpty()) {
                         Text(
-                            s.updatedAt.take(16).replace('T', ' '),
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            s.lastPrompt,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MetadataTextStyle
                         )
                     }
                 }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                }
+                HorizontalDivider(color = BorderSubtle, thickness = Dp.Hairline)
+                }
+            }
+            // 已归档折叠区：默认收起，仅在有归档会话时显示；展开后列出各主机归档会话，可恢复
+            if (state.archivedSessions.isNotEmpty()) {
+                item(key = "archived-header") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp)
+                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
+                                archivedExpanded = !archivedExpanded
+                                Prefs.setArchivedExpanded(archivedExpanded)
+                            }
+                            .padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CollapseChevron(expanded = archivedExpanded)
+                        Text("已归档", style = MaterialTheme.typography.labelLarge, color = TextSecondary, modifier = Modifier.weight(1f))
+                        Text("${state.archivedSessions.size}", style = NumericTextStyle)
+                    }
+                    HorizontalDivider(color = BorderSubtle, thickness = Dp.Hairline)
+                }
+                if (archivedExpanded) {
+                    items(state.archivedSessions, key = { "archived-${it.consoleKey}" }) { s ->
+                        ArchivedSessionRow(state, scope, s) { loadSidebar(state) }
+                        HorizontalDivider(color = BorderSubtle, thickness = Dp.Hairline)
+                    }
+                }
+            }
+        }
+        if (archiveManagerOpen) {
+            ArchiveManagerDialog(state, scope, onDismiss = { archiveManagerOpen = false })
+        }
+        confirmDelete?.let { target ->
+            AlertDialog(
+                modifier = Modifier.dialogShadow(),
+                shape = ShapeXl,
+                containerColor = SurfaceOverlay,
+                tonalElevation = 0.dp,
+                onDismissRequest = { confirmDelete = null },
+                title = { Text("删除会话") },
+                text = {
+                    Text("确定要删除「${target.title}」吗？\n\n会话将从会话列表移除，但聊天记录不会丢失，之后可在「已归档」对话框的「已删除」区块中恢复。")
+                },
+                confirmButton = {
+                    QuietButton(onClick = {
+                        confirmDelete = null
+                        runSessionAction(state, scope, target.profileId, target.id, "删除失败",
+                            onSuccess = { exitIfCurrent(state, target) }) {
+                            Api.deleteSession(state.server(it), state.token(it), target.id)
+                        }
+                    }) {
+                        Text("删除", color = TextSecondary)
+                    }
+                },
+                dismissButton = {
+                    QuietButton(onClick = { confirmDelete = null }, accent = true) { Text("取消") }
+                }
+            )
+        }
+    }
+}
+
+/** cotyk:// 深链配对确认（App 级）：显示短码与目标 realm/主机数，确认后走 enroll 流程；
+ *  消费即清（pendingPairingDeepLink=null）防重复触发；设置面板打开时确认后自动填入短码。 */
+@Composable
+private fun PairingDeepLinkDialog(state: AppState) {
+    val link = state.pendingPairingDeepLink ?: return
+    val parsed = remember(link) { PairingEnrollment.parseDeepLink(link) }
+    if (parsed == null) {
+        // 非配对深链（或格式无法解析）：直接丢弃，不打扰当前界面
+        LaunchedEffect(link) {
+            AppLog.log("DEEPLINK", "深链无法解析为配对码，丢弃：$link")
+            if (state.pendingPairingDeepLink == link) state.pendingPairingDeepLink = null
+        }
+        return
+    }
+    var enrolling by remember(link) { mutableStateOf(false) }
+    var enrollError by remember(link) { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    AlertDialog(
+        modifier = Modifier.dialogShadow().testTag("pairing-deeplink-dialog"),
+        shape = ShapeXl,
+        containerColor = SurfaceOverlay,
+        tonalElevation = 0.dp,
+        onDismissRequest = { if (!enrolling) state.pendingPairingDeepLink = null },
+        title = { Text("设备配对请求") },
+        text = {
+            Column {
+                Text("收到配对深链，确认后完成设备入网：自动写入主机档案、账本与 realm 配置。", fontSize = 13.sp, color = TextSecondary)
+                Spacer(Modifier.height(8.dp))
+                Text("配对码：${parsed.code}", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary, modifier = Modifier.testTag("pairing-deeplink-code"))
+                if (parsed.realmId.isNotEmpty()) {
+                    Text("目标 realm：${parsed.realmId}", fontSize = 12.sp, color = TextSecondary)
+                }
+                if (parsed.hostCount > 0) {
+                    Text("可见主机：${parsed.hostCount} 台", fontSize = 12.sp, color = TextSecondary)
+                }
+                if (parsed.serverBaseUrl.isNotEmpty()) {
+                    Text("服务端：${parsed.serverBaseUrl}", fontSize = 12.sp, color = TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                enrollError?.let {
+                    Spacer(Modifier.height(6.dp))
+                    Text(it, fontSize = 12.sp, color = StatusDanger, modifier = Modifier.testTag("pairing-deeplink-error"))
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !enrolling,
+                onClick = {
+                    enrolling = true
+                    enrollError = null
+                    scope.launch {
+                        try {
+                            val ledgerBase = PairingEnrollment.deriveLedgerBase(parsed.serverBaseUrl, Prefs.inboxUrl())
+                            val summary = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                PairingEnrollment.enroll(ledgerBase, parsed.code)
+                            }
+                            AppLog.log("ENROLL", "深链入网完成 realm=${summary.realmId} hosts=${summary.hostsWritten}")
+                            state.reloadPrefs()
+                            state.consumeProfileConvergeReport()
+                            state.refreshVisibleHosts()
+                            state.pendingPairingDeepLink = null
+                        } catch (e: Exception) {
+                            AppLog.error("ENROLL", "深链设备入网失败", e)
+                            enrollError = e.message ?: e.javaClass.simpleName
+                        } finally {
+                            enrolling = false
+                        }
+                    }
+                },
+                modifier = Modifier.testTag("pairing-deeplink-confirm")
+            ) { Text(if (enrolling) "入网中…" else "确认配对") }
+        },
+        dismissButton = {
+            QuietButton(enabled = !enrolling, onClick = { state.pendingPairingDeepLink = null }) { Text("取消") }
+        }
+    )
+}
+
+/** 拉取单台主机的已归档（archived=true）或已删除（false）列表；失败返回错误信息，列表置空 */
+private suspend fun fetchArchiveManagerList(
+    state: AppState,
+    profile: HostProfile,
+    serverType: String,
+    archived: Boolean
+): Pair<List<SessionItem>, String?> {
+    return try {
+        val list = withContext(Dispatchers.IO) {
+            if (archived) Api.listArchivedSessions(state.server(profile), state.token(profile))
+            else Api.listDeletedSessions(state.server(profile), state.token(profile))
+        }
+        list.map {
+            it.copy(
+                profileId = profile.id,
+                profileName = profile.name,
+                serverType = serverType
+            )
+        } to null
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        AppLog.error("ARCHIVE-MGR", "主机 ${profile.name} 拉取${if (archived) "已归档" else "已删除"}列表失败", e)
+        emptyList<SessionItem>() to (e.message ?: "拉取失败")
+    }
+}
+
+/**
+ * 已归档/已删除管理对话框：两个区块列出各主机的已归档会话（所有主机）与已删除会话（仅 bridge 主机），
+ * bridge 主机的条目带「恢复」按钮（restoreSession → 回主列表）；官方 kimi 主机无恢复端点，仅展示。
+ */
+@Composable
+private fun ArchiveManagerDialog(state: AppState, scope: kotlinx.coroutines.CoroutineScope, onDismiss: () -> Unit) {
+    var archived by remember { mutableStateOf<List<SessionItem>?>(null) }
+    var deleted by remember { mutableStateOf<List<SessionItem>?>(null) }
+    var hasBridgeHost by remember { mutableStateOf(false) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(true) }
+    var busyKey by remember { mutableStateOf<String?>(null) }
+
+    suspend fun reload() {
+        loading = true
+        loadError = null
+        try {
+            val profiles = state.profiles.toList()
+            val knownTypes = state.serverTypes.toMap()
+            val errors = mutableListOf<String>()
+            withContext(Dispatchers.IO.limitedParallelism(3)) {
+                coroutineScope {
+                    val archJobs = profiles.map { p ->
+                        async { fetchArchiveManagerList(state, p, knownTypes[p.id] ?: "kimi", archived = true) }
+                    }
+                    val delJobs = profiles.filter { (knownTypes[it.id] ?: "kimi") != "kimi" }.map { p ->
+                        async { fetchArchiveManagerList(state, p, knownTypes[p.id] ?: "kimi", archived = false) }
+                    }
+                    val archResults = archJobs.awaitAll()
+                    val delResults = delJobs.awaitAll()
+                    archived = archResults.flatMap { it.first }.sortedWith(sessionOrder)
+                    deleted = delResults.flatMap { it.first }.sortedWith(sessionOrder)
+                    hasBridgeHost = delJobs.isNotEmpty()
+                    archResults + delResults
+                }
+            }.forEach { (_, err) -> err?.let(errors::add) }
+            if (errors.isNotEmpty()) loadError = errors.distinct().joinToString("；")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.error("ARCHIVE-MGR", "拉取已归档/已删除列表失败", e)
+            loadError = e.message ?: "拉取失败"
+        } finally {
+            loading = false
+        }
+    }
+
+    LaunchedEffect(state.profiles) { reload() }
+
+    AlertDialog(
+        modifier = Modifier.dialogShadow(),
+        shape = ShapeXl,
+        containerColor = SurfaceOverlay,
+        tonalElevation = 0.dp,
+        onDismissRequest = onDismiss,
+        title = { Text("已归档 / 已删除会话") },
+        text = {
+            Column(
+                modifier = Modifier.heightIn(max = dialogTextMaxHeight()).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (loading) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("加载中…", style = MetadataTextStyle)
+                    }
+                }
+                loadError?.let {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        StatusDot(StatusDanger)
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                    }
+                }
+                Text("已归档", style = MaterialTheme.typography.titleSmall)
+                val archList = archived.orEmpty()
+                if (!loading && archList.isEmpty()) {
+                    Text("（无）", style = MetadataTextStyle)
+                }
+                for (a in archList) {
+                    ArchiveManagerRow(
+                        s = a,
+                        canRestore = a.serverType != null && a.serverType != "kimi",
+                        busy = busyKey == a.consoleKey,
+                        onRestore = {
+                            busyKey = a.consoleKey
+                            runSessionAction(state, scope, a.profileId, a.id, "恢复失败",
+                                onSuccess = { scope.launch { reload() } }) {
+                                Api.restoreSession(state.server(it), state.token(it), a.id)
+                            }
+                        }
+                    )
+                }
+                if (hasBridgeHost) {
+                    Spacer(Modifier.height(6.dp))
+                    Text("已删除", style = MaterialTheme.typography.titleSmall)
+                    val delList = deleted.orEmpty()
+                    if (!loading && delList.isEmpty()) {
+                        Text("（无）", style = MetadataTextStyle)
+                    }
+                    for (d in delList) {
+                        ArchiveManagerRow(
+                            s = d,
+                            canRestore = true,
+                            busy = busyKey == d.consoleKey,
+                            onRestore = {
+                                busyKey = d.consoleKey
+                                runSessionAction(state, scope, d.profileId, d.id, "恢复失败",
+                                    onSuccess = { scope.launch { reload() } }) {
+                                    Api.restoreSession(state.server(it), state.token(it), d.id)
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            QuietButton(onClick = onDismiss, accent = true) { Text("关闭") }
+        },
+        dismissButton = {
+            QuietButton(onClick = { scope.launch { reload() } }, accent = true) { Text("刷新") }
+        }
+    )
+}
+
+/** 侧边栏「已归档」折叠区的单条会话：标题 + 主机名；bridge 主机点击/右键恢复，官方主机仅展示（服务端不支持恢复） */
+@Composable
+private fun ArchivedSessionRow(state: AppState, scope: kotlinx.coroutines.CoroutineScope, s: SessionItem, reload: suspend () -> Unit) {
+    val isBridgeHost = (state.serverTypes[s.profileId] ?: s.serverType ?: "kimi") != "kimi"
+    val clipboard = LocalClipboardManager.current
+    Column {
+        ContextMenuArea(items = {
+            buildList {
+                add(ContextMenuItem("复制标题") { clipboard.setText(AnnotatedString(s.title)) })
+                add(ContextMenuItem("复制会话 ID") { clipboard.setText(AnnotatedString(s.id)) })
+                add(ContextMenuItem("复制「标题 | id前8位」") { clipboard.setText(AnnotatedString(titleIdCopy(s.title, s.id))) })
+                if (isBridgeHost) {
+                    add(ContextMenuItem("恢复") {
+                        runSessionAction(state, scope, s.profileId, s.id, "恢复失败",
+                            onSuccess = { scope.launch { reload(); openSession(state, s) } }) {
+                            Api.restoreSession(state.server(it), state.token(it), s.id)
+                        }
+                    })
+                }
+            }
+        }) {
+            val rowHover = remember { MutableInteractionSource() }
+            val rowHovered by rowHover.collectIsHoveredAsState()
+            val rowFocused by rowHover.collectIsFocusedAsState()
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .glassRow(selected = false, hovered = rowHovered, focused = rowFocused)
+                    .hoverable(rowHover)
+                    .clickable(interactionSource = rowHover, indication = null, enabled = isBridgeHost) {
+                        runSessionAction(state, scope, s.profileId, s.id, "恢复失败",
+                            onSuccess = { scope.launch { reload(); openSession(state, s) } }) {
+                            Api.restoreSession(state.server(it), state.token(it), s.id)
+                        }
+                    }
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        s.title,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TextTertiary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    RunStatus("已归档", color = TextTertiary)
+                }
+                Text(
+                    buildList {
+                        add(s.profileName.ifEmpty { "未命名主机" })
+                        if (s.workspaceName.isNotEmpty()) add(s.workspaceName)
+                        if (!isBridgeHost) add("官方服务端暂不支持恢复")
+                    }.joinToString(" · "),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MetadataTextStyle
+                )
             }
         }
     }
 }
 
+/** 已归档/已删除对话框的单条会话：标题 + 主机名；bridge 主机带「恢复」按钮，官方主机给不可恢复说明 */
+@Composable
+private fun ArchiveManagerRow(s: SessionItem, canRestore: Boolean, busy: Boolean, onRestore: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                s.title,
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                color = TextPrimary
+            )
+            Text(
+                s.profileName.ifEmpty { "未命名主机" },
+                style = MetadataTextStyle
+            )
+        }
+        if (canRestore) {
+            QuietButton(onClick = onRestore, enabled = !busy, accent = true) {
+                Text(if (busy) "恢复中…" else "恢复")
+            }
+        } else {
+            Text(
+                "官方服务端暂不支持恢复",
+                style = MetadataTextStyle
+            )
+        }
+    }
+    HorizontalDivider(color = BorderSubtle, thickness = Dp.Hairline)
+}
+
 @Composable
 private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, modifier: Modifier) {
     val sessionId = state.activeSessionId
-    // 输入框草稿按会话隔离（state.drafts 持久于重组，切走再切回时恢复）
-    var input by remember(sessionId) { mutableStateOf(state.drafts[sessionId] ?: "") }
+    val profileId = state.activeProfileId
+    val sessionKey = "$profileId:$sessionId"
+    // 输入框草稿按主机 + 会话隔离（state.drafts 持久于重组，切走再切回时恢复）
+    var input by remember(sessionKey) { mutableStateOf(state.drafts[sessionKey] ?: "") }
     // 待发图片与上传中标记（切会话不保留；输入框文本则按会话保留在 state.drafts）
     var pendingImage by remember { mutableStateOf<PendingImage?>(null) }
     var imageUploading by remember { mutableStateOf(false) }
+    // 运行方式漂移确认（bridge-mode-truth）：非 null 时弹确认框，内容含本次待发送文本/图片
+    var runDriftConfirm by remember(sessionKey) { mutableStateOf<RunDriftConfirm?>(null) }
+    // 恢复 LazyColumn 虚拟化（2762a3f 曾弃用）：稳定 key + contentType 下组合项只在视口附近创建，
+    // 轮询/流式更新只重组可见项，不再全量 250 条重组（卡顿根因）；丢项根因见下方列表注释
     val listState = rememberLazyListState()
+    // 对话内搜索定位（同一对话内快速找回之前的命令/回复；FIX-INCHAT-SEARCH）
+    var showSearch by remember(sessionKey) { mutableStateOf(false) }
+    var searchQuery by remember(sessionKey) { mutableStateOf("") }
+    var searchMatchIdx by remember(sessionKey) { mutableStateOf(-1) }
+    val searchMatches = remember(state.messages, searchQuery) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) emptyList()
+        else state.messages.mapIndexedNotNull { i, m -> if (m.text.contains(q, true)) i else null }
+    }
 
     // 切换会话：加载历史 + 服务端排队列表 + 建立 WS 订阅
     // 注意：不清 pendingEchoes（按 sessionId 隔离，切走再切回时本端未确认回显仍在）
-    LaunchedEffect(sessionId) {
+    LaunchedEffect(sessionKey) {
         if (sessionId.isEmpty()) return@LaunchedEffect
+        val profile = state.activeProfile() ?: return@LaunchedEffect
+        val server = state.server(profile)
+        val token = state.token(profile)
         state.stopWs()
         state.messages.clear()
         state.frames.clear()
         state.pendingApprovals.clear()
         state.pendingQuestions.clear()
+        state.recomputePendingAttention()
         state.chatError = null
         state.contextTokens = -1
         state.maxContextTokens = -1
-        state.busy = state.sessions.firstOrNull { it.id == sessionId }?.busy ?: false
+        state.busy = state.activeSession()?.busy ?: false
         state.resetOlderHistory()
+        state.steerUnsupportedByBackend = false
         state.historyLoading = true
-        try {
-            val page = withContext(Dispatchers.IO) {
-                Api.getMessages(state.server(), state.token(), sessionId)
-            }
-            // 以服务端队列为真相来源重建排队/执行中气泡（含其他端提交/重启前排队的消息）
-            val prompts = fetchPromptQueue(state, sessionId)
-            if (state.activeSessionId != sessionId) return@LaunchedEffect // 拉取期间已切走
-            state.historyHasMore = page.hasMore
-            state.reconcileHistory(
-                page.messages.map { ChatMessage(it.id, it.role, it.text, timeMillis = isoToMillis(it.createdAt), imageFileIds = it.imageFileIds) },
-                sessionId,
-                prompts.queued,
-                prompts.active
-            )
-        } catch (e: ApiException) {
-            if (e.httpCode == 401 || e.httpCode == 403) state.onAuthFailure(e.message ?: "认证失败")
-            else state.chatError = e.message
-        } catch (e: Exception) {
-            state.chatError = e.message
-        } finally {
-            state.historyLoading = false
-        }
 
-        // 会话模式档：本地持久化状态为准（v0.35.0 服务端 GET /profile 不回显，仅硬编码占位），
-        // 本地无记录时用服务端回显（未来服务端版本可能返回真实值），仍无则给默认
-        state.sessionProfile = null
-        state.profileLoading = true
-        try {
-            val remote = withContext(Dispatchers.IO) { Api.getProfile(state.server(), state.token(), sessionId) }
-            AppLog.log("PROFILE", "GET 回显 plan=${remote.planMode} swarm=${remote.swarmMode} perm=${remote.permissionMode} model='${remote.model}' goal='${remote.goalObjective.take(20)}'")
-            val local = Prefs.sessionMode(sessionId)
-            state.sessionProfile = local ?: remote
-        } catch (e: ApiException) {
-            AppLog.error("PROFILE", "加载失败", e)
-            if (e.httpCode == 401 || e.httpCode == 403) state.onAuthFailure(e.message ?: "认证失败")
-            else state.chatError = e.message
-            state.sessionProfile = Prefs.sessionMode(sessionId)
-        } catch (e: Throwable) {
-            AppLog.error("PROFILE", "加载异常", e)
-            state.sessionProfile = Prefs.sessionMode(sessionId)
-        } finally {
-            state.profileLoading = false
-            if (state.sessionProfile == null) {
-                state.sessionProfile = Api.SessionProfile("", "", "manual", false, false, "", "")
-            }
-        }
-
-        // 后端类型（kimi/claude/codex）：进会话拉一次 meta，仅影响权限模式文案；失败保持 kimi，不阻塞会话打开
-        launch {
-            state.serverType = "kimi"
-            val meta = withContext(Dispatchers.IO) { Api.getMeta(state.server(), state.token()) }
-            if (meta != null && state.activeSessionId == sessionId) {
-                state.serverType = meta.optString("server", "").ifEmpty { "kimi" }
-                AppLog.log("META", "后端类型: ${state.serverType}")
-            }
-        }
-
-        // 上下文上限改为按当前模型 max_context_size（进会话时拉取模型列表，含 max_context_size）
-        loadModelList(state)
-
-        // 上下文使用量兜底：WS reset 快照/meta.merge 未上报时，GET /sessions/{id} usage（实测可能全 0）
-        try {
-            val usage = withContext(Dispatchers.IO) { Api.getSessionUsage(state.server(), state.token(), sessionId) }
-            if (usage != null && state.activeSessionId == sessionId && state.contextTokens < 0) {
-                state.contextTokens = usage.first
-                state.maxContextTokens = usage.second
-            }
-        } catch (e: Throwable) {
-            AppLog.error("MAIN", "拉取会话 usage 失败", e)
-        }
-
+        // WS 先行建立订阅：只依赖 server/token/sessionId，与历史数据无关——
+        // 提前后 busy/流式帧/上下文快照立即生效，不必等历史拉完
         var wsOpenedOnce = false
-        val ws = WsClient(state.server(), state.token(), sessionId, object : WsClient.Listener {
+        val ws = WsClient(server, token, sessionId, object : WsClient.Listener {
             override fun onOpen() {
                 state.wsConnected = true
                 // 重连后对齐一次历史 + 侧边栏（首次连接前刚加载过，跳过）；回显由 reconcileHistory 保留
                 if (wsOpenedOnce) {
+                    state.requestSidebarRefresh()
                     scope.launch {
                         refreshHistory(state, sessionId)
-                        loadSidebar(state, state.activeWorkspaceId)
                     }
                 }
                 wsOpenedOnce = true
@@ -544,11 +2062,14 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
             override fun onWorkChanged(busy: Boolean) {
                 val wasBusy = state.busy
                 state.busy = busy
+                // busy=true 无条件戳侧栏：发送路径先行置忙时转换判据失效，
+                // 徽章最长滞后一个空闲周期（owner 986d4df4 实证"一直空闲"）；
+                // channel CONFLATED+2s 去抖，突发零成本
+                if (busy || wasBusy != busy) state.requestSidebarRefresh()
                 // busy 刚消失：立即做最后一次历史对齐（迟订阅收不到该 turn 的 turn.upsert，实测 v0.37.2）
                 if (wasBusy && !busy) {
                     scope.launch {
                         refreshHistory(state, sessionId)
-                        loadSidebar(state, state.activeWorkspaceId)
                     }
                 }
             }
@@ -565,6 +2086,10 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                 AppLog.log("WS", "frame.upsert kind=$kind role=$role len=${text.length}: ${text.take(80)}")
                 // 幻影消息：系统注入的 user 帧不显示
                 if (Api.isPhantomUserText(role, text)) return
+                // FIX-USERFRAME-REFRESH：用户消息帧到达即触发历史调和——桌面端长回合期间
+                // 无周期刷新，用户发的消息要等回合结束才渲染（"只能看到回复"的根因）；我的回复走
+                // WS 帧实时上屏，两边渲染路径不一致造成观感丢消息。用户帧=发送已确认，调和安全
+                if (role == "user") scope.launch { refreshHistory(state, sessionId) }
                 val idx = state.frames.indexOfFirst { it.frameId == frameId }
                 val f = StreamFrame(frameId, kind, role, text)
                 if (idx >= 0) state.frames[idx] = f else state.frames.add(f)
@@ -588,12 +2113,12 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                     "running" -> state.busy = true
                     "completed", "failed", "cancelled" -> {
                         state.busy = false
+                        state.requestSidebarRefresh()
                         if (error != null) state.chatError = error
                         // turn 结束：重拉历史对齐（未确认回显保留），清空流式缓冲
                         scope.launch {
                             refreshHistory(state, sessionId)
                             state.frames.clear()
-                            loadSidebar(state, state.activeWorkspaceId)
                         }
                     }
                 }
@@ -603,54 +2128,216 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                 state.contextTokens = contextTokens
                 if (maxContextTokens > 0) state.maxContextTokens = maxContextTokens
             }
+            // WS 双协议推送的审批/问答事件（v2.7.0）：pending 立即出卡（去重后追加，5s 轮询
+            // 随后全量覆盖，同一数据源模型天然一致）；ended 按 interaction_id 移除对应卡片
+            override fun onInteraction(json: JSONObject) {
+                val kind = json.optString("kind")
+                if (kind != "approval" && kind != "question") return
+                val id = json.optString("interaction_id")
+                if (id.isEmpty()) return
+                when (json.optString("status")) {
+                    "pending" -> {
+                        val (approval, question) = Api.parseInteraction(json)
+                        if (approval != null && state.pendingApprovals.none { it.id == id }) {
+                            state.pendingApprovals.add(approval)
+                        }
+                        if (question != null && state.pendingQuestions.none { it.id == id }) {
+                            state.pendingQuestions.add(question)
+                        }
+                        if (approval != null || question != null) state.recomputePendingAttention()
+                    }
+                    "ended" -> {
+                        val removed = state.pendingApprovals.removeAll { it.id == id } ||
+                            state.pendingQuestions.removeAll { it.id == id }
+                        if (removed) state.recomputePendingAttention()
+                    }
+                }
+            }
         })
         state.wsClient = ws
         ws.start()
+
+        // 互不依赖的会话数据并发拉取：此前 6 个请求串行排队（Tailscale 下累加 1-3s，期间界面只有 spinner）
+        coroutineScope {
+            val messagesDef = async(Dispatchers.IO) { runCatching { loadHistoryPage(state, sessionId, server, token) ?: Api.MessagesPage(emptyList(), false) } }
+            val promptsDef = async(Dispatchers.IO) { runCatching { Api.listQueuedPrompts(server, token, sessionId) } }
+            val profileDef = async(Dispatchers.IO) { runCatching { Api.getProfile(server, token, sessionId) } }
+
+            // 历史 + 队列：最先让用户看到消息列表
+            try {
+                val page = messagesDef.await().getOrElse { throw it }
+                val prompts = promptsDef.await().getOrElse { Api.PromptQueue(emptyList(), null) }
+                if (state.activeSessionId != sessionId || state.activeProfileId != profileId) return@coroutineScope // 拉取期间已切走
+                state.historyHasMore = page.hasMore
+                state.reconcileHistory(
+                    page.messages.map { it.toChatMessage() },
+                    sessionId,
+                    prompts.queued,
+                    prompts.active
+                )
+            } catch (e: ApiException) {
+                if (e.httpCode == 401 || e.httpCode == 403) state.onAuthFailure(e.message ?: "认证失败")
+                else state.chatError = e.message
+            } catch (e: Exception) {
+                state.chatError = e.message
+            } finally {
+                state.historyLoading = false
+            }
+
+            // 会话模式档：本地持久化状态为准（v0.35.0 服务端 GET /profile 不回显，仅硬编码占位），
+            // 本地无记录时用服务端回显（未来服务端版本可能返回真实值），仍无则给默认。
+            // bridge-mode-truth：列表/详情携带的服务端上次运行档（空=未知）合并进选择器基线与漂移确认
+            state.sessionProfile = null
+            state.profileLoading = true
+            try {
+                val remote = profileDef.await().getOrElse { throw it }
+                AppLog.log("PROFILE", "GET 回显 plan=${remote.planMode} swarm=${remote.swarmMode} perm=${remote.permissionMode} model='${remote.model}' goal='${remote.goalObjective.take(20)}'")
+                val local = Prefs.sessionMode(sessionId)
+                val listed = state.activeSession()
+                val defaultModel = if (state.serverType == "kimi") "" else state.activeProfile()?.defaultModel.orEmpty()
+                state.sessionProfile = applyServerLastRun(
+                    local ?: remote,
+                    listed?.serverPermissionMode.orEmpty(),
+                    listed?.serverModel.orEmpty(),
+                    defaultModel
+                )
+                AppLog.log(
+                    "PROFILE",
+                    "服务端上次运行档 perm='${state.sessionProfile?.serverPermissionMode}' model='${state.sessionProfile?.serverModel}'"
+                )
+            } catch (e: ApiException) {
+                AppLog.error("PROFILE", "加载失败", e)
+                if (e.httpCode == 401 || e.httpCode == 403) state.onAuthFailure(e.message ?: "认证失败")
+                else state.chatError = e.message
+                state.sessionProfile = Prefs.sessionMode(sessionId)
+            } catch (e: Throwable) {
+                AppLog.error("PROFILE", "加载异常", e)
+                state.sessionProfile = Prefs.sessionMode(sessionId)
+            } finally {
+                state.profileLoading = false
+                if (state.sessionProfile == null) {
+                    state.sessionProfile = Api.SessionProfile("", "", "", false, false, "", "")
+                }
+            }
+
+            // 后端类型 + 上下文用量兜底：与消息显示无关，后台补齐不阻塞
+            launch {
+                try {
+                    state.serverType = state.serverTypes[profileId] ?: "kimi"
+                    if (state.serverTypes[profileId] == null) {
+                        val meta = withContext(Dispatchers.IO) { Api.getMeta(server, token) }
+                        if (meta != null && state.activeSessionId == sessionId && state.activeProfileId == profileId) {
+                            state.serverType = meta.optString("server", "").ifEmpty { "kimi" }
+                            state.serverTypes[profileId] = state.serverType
+                            AppLog.log("META", "后端类型: ${state.serverType}")
+                        }
+                    }
+                } catch (e: Throwable) {
+                    AppLog.error("META", "拉取后端类型失败", e)
+                }
+            }
+            launch {
+                try {
+                    // 上下文用量兜底：WS reset 快照/meta.merge 未上报时，GET /sessions/{id} usage（实测可能全 0）；
+                    // 同请求携带服务端上次运行档（bridge-mode-truth），合并进当前模式档供选择器与漂移确认使用
+                    val info = withContext(Dispatchers.IO) { Api.getSessionInfo(server, token, sessionId) }
+                    if (state.activeSessionId == sessionId && state.activeProfileId == profileId) {
+                        if (state.contextTokens < 0 && (info.contextTokens > 0 || info.maxContextTokens > 0)) {
+                            state.contextTokens = info.contextTokens
+                            state.maxContextTokens = info.maxContextTokens
+                        }
+                        val cur = state.sessionProfile
+                        if (cur != null && (info.serverPermissionMode.isNotEmpty() || info.serverModel.isNotEmpty())) {
+                            state.sessionProfile = cur.withServerLast(info.serverPermissionMode, info.serverModel)
+                        }
+                    }
+                } catch (e: Throwable) {
+                    AppLog.error("MAIN", "拉取会话详情失败", e)
+                }
+            }
+        }
+
+        // 上下文上限改为按当前模型 max_context_size（进会话时拉取模型列表，含 max_context_size；带 TTL 缓存）
+        loadModelList(state)
     }
 
-    DisposableEffect(sessionId) {
+    DisposableEffect(sessionKey) {
         onDispose { state.stopWs() }
     }
 
     // 周期轮询历史（含队列调和）：busy 时 15s 一轮（迟订阅的 WS 收不到进行中 turn 的任何
-    // transcript.ops，含 turn.upsert 完成事件，实测 v0.37.2），空闲时 60s 一轮兜底对齐。
+    // transcript.ops，含 turn.upsert 完成事件，实测 v0.37.2），空闲时按设置「空闲自动刷新」间隔
+    // （默认 60s；0=关闭）兜底对齐。
     // 轮询发现服务端已无 active/queued（busy 消失但 work_changed 事件缺失）时落 busy 并做最后一次对齐。
-    // LaunchedEffect(sessionId) 保证同一会话只有一个轮询，切会话即取消
-    LaunchedEffect(sessionId) {
+    // LaunchedEffect(sessionKey) 保证同一主机会话只有一个轮询，切会话即取消
+    LaunchedEffect(sessionKey) {
         if (sessionId.isEmpty()) return@LaunchedEffect
+        val profile = state.activeProfile() ?: return@LaunchedEffect
+        // busy 轮询退避：15s 起步（迟订阅收不到 turn 事件，靠轮询在 turn 完成 15s 内看到回复），
+        // 连续调和无变化（kimi 桥 /messages 每次全量解析持续增长的 wire.jsonl，代价高）逐级加倍到
+        // 30s 封顶；一旦有变化立即回到 15s。空闲时按设置间隔兜底对齐——WS 稳定后不再有重连刷新，
+        // 空闲会话的气泡状态（排队/执行中/未送达）只能靠周期调和保持新鲜。
+        // 每轮重读 Prefs，设置改动即时生效；关闭（0）时空闲不刷新，低频回读设置以便重新打开后生效
+        var busyDelayMs = 15_000L
         while (true) {
-            // busy 时 15s 一轮（迟订阅收不到 turn 事件，靠轮询在 turn 完成 15s 内看到回复）；
-            // 空闲时 60s 一轮兜底对齐——WS 稳定后不再有重连刷新，空闲会话的气泡状态
-            // （排队/执行中/未送达）只能靠周期调和保持新鲜
-            delay(if (state.busy) 15_000 else 60_000)
-            val prompts = refreshHistory(state, sessionId) ?: continue
+            val idleMs = Prefs.refreshIntervalSec() * 1_000L
+            when {
+                state.busy -> delay(busyDelayMs)
+                idleMs <= 0 -> { delay(10_000); continue }
+                else -> delay(idleMs)
+            }
+            val prompts = refreshHistory(state, sessionId, profile) ?: continue
+            // 闲→忙对称检测（2026-11-28 owner 实证）：外部启动的 turn（CLI/cron/
+            // 他端发起）无本地发送、native 会话又无 WS work_changed，busy 永假 →
+            // 按空闲间隔慢刷，回复"看不到，切对话回来才有"。轮询发现服务端有
+            // 执行中/排队 prompt 即转忙，回到 15s 节奏（与下方忙→闲判定对称）。
+            if (!state.busy && (prompts.active != null || prompts.queued.isNotEmpty())) {
+                AppLog.log("MAIN", "轮询发现服务端 active/queued，转入 busy 节奏")
+                state.busy = true
+                busyDelayMs = 15_000L
+                state.requestSidebarRefresh()
+            }
+            if (state.busy) {
+                busyDelayMs = if (state.lastReconcileChanged) 15_000L
+                else (busyDelayMs * 2).coerceAtMost(30_000L)
+            }
             // 本地还有未确认回显（POST 在途/待确认）时不能据此判 busy 消失
             val hasPending = state.pendingEchoes.any { it.sessionId == sessionId && !it.undelivered }
             if (state.busy && !hasPending && prompts.active == null && prompts.queued.isEmpty()) {
                 AppLog.log("MAIN", "轮询发现 busy 消失（无 active/queued），做最后一次对齐")
                 state.busy = false
-                refreshHistory(state, sessionId)
-                loadSidebar(state, state.activeWorkspaceId)
+                refreshHistory(state, sessionId, profile)
+                state.requestSidebarRefresh()
             }
         }
     }
 
     // 轮询待审批/待回答（5s 一轮）：agent 卡审批或等待问答时无 WS 帧也无 history 变化，只能靠轮询发现。
     // 拉取期间切会话则丢弃结果；失败静默（不清空已有卡片，避免 UI 闪烁——真已被处理时下轮返回空列表自然消失）
-    LaunchedEffect(sessionId) {
+    LaunchedEffect(sessionKey) {
         if (sessionId.isEmpty()) return@LaunchedEffect
+        val profile = state.activeProfile() ?: return@LaunchedEffect
+        val server = state.server(profile)
+        val token = state.token(profile)
         while (true) {
             delay(5_000)
             try {
                 val (approvals, questions) = withContext(Dispatchers.IO) {
-                    Api.listPendingApprovals(state.server(), state.token(), sessionId) to
-                        Api.listPendingQuestions(state.server(), state.token(), sessionId)
+                    Api.listPendingInteractions(server, token, sessionId)
                 }
-                if (state.activeSessionId != sessionId) return@LaunchedEffect // 轮询期间已切走
+                if (state.activeSessionId != sessionId || state.activeProfileId != profileId) return@LaunchedEffect // 轮询期间已切走
                 state.pendingApprovals.clear()
                 state.pendingApprovals.addAll(approvals)
                 state.pendingQuestions.clear()
                 state.pendingQuestions.addAll(questions)
+                // 新出现的审批/问题发系统级通知（托盘弹窗 + macOS Dock 弹跳；按 id 去重）
+                PendingNotifier.onChatPending(
+                    sessionKey,
+                    state.activeSession()?.title ?: "",
+                    approvals,
+                    questions
+                )
+                state.recomputePendingAttention()
             } catch (e: ApiException) {
                 AppLog.error("MAIN", "审批/问答轮询失败", e)
                 if (e.httpCode == 401 || e.httpCode == 403) state.onAuthFailure(e.message ?: "认证失败")
@@ -660,27 +2347,90 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
         }
     }
 
-    // 新内容自动滚到底：会话打开/切换后的首次内容到达无条件滚到底（listState 跨会话复用，
-    // 切走时的阅读位置会让"接近底部"判断在首次加载时失效，导致打开历史会话停在列表顶部）；
-    // 此后仅当用户本就在底部附近时才跟随，避免轮询刷新把阅读位置顶掉
-    var pendingInitialScroll by remember(sessionId) { mutableStateOf(true) }
+    // 新内容自动滚到底（LazyColumn 虚拟化恢复版）：scrollToItem 只保证条目可见（比视口高的条目只露
+    // 顶部），须再补一帧把末项底边对齐到列表底——等价旧 Column 的 scrollTo(MAX_VALUE) 钳制语义
+    var initialScrollUntil by remember(sessionKey) { mutableStateOf(0L) }
+    var lastScrollNonce by remember(sessionKey) { mutableStateOf(0) }
     val itemCount = state.messages.size + state.frames.size
-    LaunchedEffect(itemCount, state.frames.lastOrNull()?.text) {
+    // 回底钮显隐：偏离底部 >300px 且内容超出视口（等价旧 scrollState.maxValue>400 的语义）
+    val showScrollToBottom by remember(sessionKey) {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()
+            when {
+                info.totalItemsCount == 0 -> false
+                lastVisible == null -> false
+                else -> {
+                    val last = info.visibleItemsInfo.last()
+                    last.index < info.totalItemsCount - 1 ||
+                        last.offset + last.size - info.viewportEndOffset > 300
+                }
+            }
+        }
+    }
+    val listNearBottom by remember(sessionKey) {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index
+            when {
+                lastVisible == null || info.visibleItemsInfo.isEmpty() -> true
+                lastVisible >= info.totalItemsCount - 2 -> {
+                    val last = info.visibleItemsInfo.last()
+                    last.offset + last.size <= info.viewportEndOffset + 60
+                }
+                else -> false
+            }
+        }
+    }
+    LaunchedEffect(itemCount, state.frames.lastOrNull()?.text, state.historyLoading, state.scrollToBottomNonce) {
         if (itemCount <= 0) return@LaunchedEffect
-        if (pendingInitialScroll) {
-            pendingInitialScroll = false
-            // LazyColumn 实际还含顶部「加载更早」与底部 loading 占位条目，定位末尾要算上
-            val headerItems = if (state.historyHasMore || state.olderLoading || state.olderLoadedOnce) 1 else 0
-            val lastIndex = headerItems + itemCount - 1 + (if (state.historyLoading) 1 else 0)
-            scrollListToEnd(listState, lastIndex)
+        val now = System.currentTimeMillis()
+        if (state.scrollToBottomNonce != lastScrollNonce) {
+            lastScrollNonce = state.scrollToBottomNonce
+            initialScrollUntil = now + 3000
+            scrollListToEnd(listState, itemCount - 1)
             return@LaunchedEffect
         }
-        val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: return@LaunchedEffect
-        // 在底部附近（允许 1 条容差）才滚到底；否则 LazyColumn 按 key 保持位置，无需干预
-        if (lastVisible >= itemCount - 2) listState.animateScrollToItem(itemCount - 1)
+        if (initialScrollUntil == 0L) {
+            if (state.historyLoading) return@LaunchedEffect
+            initialScrollUntil = now + 3000
+            scrollListToEnd(listState, itemCount - 1)
+            return@LaunchedEffect
+        }
+        if (now < initialScrollUntil) {
+            scrollListToEnd(listState, itemCount - 1)
+            return@LaunchedEffect
+        }
+        // 仅当用户本就在底部附近才跟随（60px 容差），否则保留阅读位置
+        if (listNearBottom) listState.animateScrollToItem(itemCount - 1)
     }
 
-    Column(modifier = modifier.background(MaterialTheme.colorScheme.background)) {
+    /** 对话内搜索：跳到第 idx 个匹配。虚拟化下不可见项无布局偏移，先按索引近似滚动
+     *  （LazyListState 对索引跳转自带前跳保护），入布局后由 layoutInfo 精修到项顶上方 120px */
+    fun jumpToMatch(idx: Int) {
+        if (idx !in searchMatches.indices) return
+        searchMatchIdx = idx
+        val targetIndex = searchMatches[idx]
+        scope.launch {
+            listState.scrollToItem(targetIndex)
+            // 精修：项入布局后把它的内容 y 滚到视口顶上方 120px；最多试 3 帧
+            var tries = 0
+            while (tries < 3) {
+                val info = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == targetIndex }
+                if (info != null) {
+                    val target = (listState.firstVisibleItemScrollOffset + info.offset - 120).coerceAtLeast(0)
+                    if (target != listState.firstVisibleItemScrollOffset || listState.firstVisibleItemIndex != 0) {
+                        listState.scrollToItem(0, target)
+                    }
+                    break
+                }
+                kotlinx.coroutines.yield()
+                tries++
+            }
+        }
+    }
+
+    ChatScreen(modifier = modifier) {
         // / 命令与头部按钮共用的失败处理（引用它的 UI 在下方定义，须提前声明）
         val slashFail: (Throwable, String) -> Unit = { e, action ->
             AppLog.error("SLASH", "$action 失败", e)
@@ -696,7 +2446,7 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                 try {
                     val newId = withContext(Dispatchers.IO) { Api.forkSession(state.server(), state.token(), sessionId) }
                     AppLog.log("FORK", "已分叉会话 newId=${newId.take(24)}")
-                    loadSidebar(state, state.activeWorkspaceId)
+                    loadSidebar(state)
                     if (newId.isNotEmpty()) state.activeSessionId = newId
                     else state.chatError = "分叉成功，但服务端未返回新会话 id"
                 } catch (e: Throwable) { slashFail(e, "分叉会话") }
@@ -723,43 +2473,29 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                         }
                     }
                     AppLog.log("FORK", "已从消息 #$idx 分叉 newId=${newId.take(24)} undoCount=$n")
-                    loadSidebar(state, state.activeWorkspaceId)
+                    loadSidebar(state)
                     state.activeSessionId = newId
                 } catch (e: Throwable) { slashFail(e, "从这里分叉") }
             }
         }
-        // 聊天头部
-        Surface(color = MaterialTheme.colorScheme.surface) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                val title = state.sessions.firstOrNull { it.id == sessionId }?.title ?: "未选择会话"
-                Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                // 上下文使用量（WS reset 快照/meta.merge 上报，GET session usage 兜底；上限按当前模型 max_context_size）
-                if (state.contextTokens >= 0) {
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        formatContextUsage(state.contextTokens, contextLimit(state)),
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+        RunHeader(
+            title = state.activeSession()?.title ?: "未选择会话",
+            host = state.activeSession()?.profileName.orEmpty(),
+            workspace = state.activeSession()?.workspaceName.orEmpty(),
+            sessionId = sessionId,
+            contextUsage = if (state.contextTokens >= 0) formatContextUsage(state.contextTokens, contextLimit(state)) else null,
+            runningStatus = if (state.busy || state.pendingEchoes.any { it.sessionId == sessionId && !it.undelivered }) {
+                when {
+                    state.pendingEchoes.any { it.sessionId == sessionId && it.queued } -> "排队中…"
+                    state.phase == "streaming" -> "正在输出…"
+                    state.phase == "tool_call" -> "执行工具…"
+                    else -> "正在思考…"
                 }
+            } else null
+        ) {
                 if (state.busy || state.pendingEchoes.any { it.sessionId == sessionId && !it.undelivered }) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        when {
-                            state.pendingEchoes.any { it.sessionId == sessionId && it.queued } -> "排队中…"
-                            state.phase == "streaming" -> "正在输出…"
-                            else -> "正在思考…"
-                        },
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    // 中断按钮：busy 时显示，点击中断当前 turn（POST :abort，实测返回 {"aborted":true}）
-                    TextButton(onClick = {
+                    // 中断按钮：busy 时显示，点击中断当前 turn（Api.abortSession：优先 POST :cancel，404 回退 :abort）
+                    QuietButton(onClick = {
                         scope.launch {
                             try {
                                 withContext(Dispatchers.IO) {
@@ -776,23 +2512,21 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                             }
                         }
                     }) {
-                        Text("停止", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                        Text("停止")
                     }
                 }
                 // 分叉按钮：与 /fork 命令同一路径（Api.forkSession + 成功后切到新会话）
                 if (sessionId.isNotEmpty()) {
-                    TextButton(onClick = { doFork() }) {
-                        Text("分叉", fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                    QuietButton(onClick = { doFork() }, accent = true) {
+                        Text("分叉")
                     }
                 }
-            }
         }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
 
         // 会话模式栏
         if (sessionId.isNotEmpty()) {
             ModeBar(state, scope, sessionId)
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            HorizontalDivider(color = BorderSubtle, thickness = Dp.Hairline)
         }
 
         // 计划/Swarm 模式视觉提示
@@ -802,19 +2536,28 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
             if (state.sessionProfile?.goalObjective?.isNotEmpty() == true) add("目标模式")
         }
         if (modeHints.isNotEmpty()) {
-            Surface(color = StatusBg) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StatusDot(StatusInfo)
                 Text(
                     modeHints.joinToString(" ｜ "),
-                    color = StatusText,
-                    fontSize = 12.sp,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
+                    color = TextSecondary,
+                    style = MaterialTheme.typography.bodySmall
                 )
             }
         }
 
         state.chatError?.let {
-            Surface(color = StatusBg) {
-                Text(it, color = StatusText, fontSize = 12.sp, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StatusDot(StatusDanger)
+                Text(it, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
             }
         }
 
@@ -826,68 +2569,161 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
-                    Text("选择左侧会话，或点击「新会话」开始", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("选择左侧会话，或点击「新会话」开始", color = TextSecondary, style = MaterialTheme.typography.bodyMedium)
                 }
             } else {
-                LazyColumn(state = listState, modifier = Modifier.fillMaxSize().padding(vertical = 8.dp)) {
+                // LazyColumn 虚拟化（2762a3f 回摆）：当年"组合窗口丢中段项"的根因是旧实现以
+                // 「截断上限 250 的索引」当 key——分页前插/轮询调和替换会让同 key 指向另一条消息，
+                // LazyColumn 把按 key 缓存的旧状态套到新内容上，中段项被错渲染/丢失；且对列表用
+                // 匿名 mutableStateListOf 的 filter 快照做 items，key 派生不稳定。稳定 key（消息 id/
+                // frameId）+ contentType 区分气泡类型后，复用按内容类型对齐，丢项病灶消除。
+                LazyColumn(state = listState, modifier = Modifier.fillMaxSize().padding(vertical = 16.dp)) {
                     // 顶部：加载更早历史（前插；keyed items 保持滚动位置不跳动）
                     if (state.historyHasMore || state.olderLoading) {
-                        item(key = "load-older") {
+                        item(key = "load-older", contentType = "status") {
                             Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.Center) {
                                 if (state.olderLoading) {
                                     CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                    Text(" 加载中…", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+                                    Text(" 加载中…", style = MetadataTextStyle)
                                 } else {
-                                    TextButton(onClick = { loadOlderMessages(state, scope, sessionId) }) {
-                                        Text("加载更早消息", fontSize = 13.sp)
+                                    QuietButton(onClick = { loadOlderMessages(state, scope, sessionId) }, accent = true) {
+                                        Text("加载更早消息")
                                     }
                                 }
                             }
                         }
                     } else if (state.olderLoadedOnce) {
-                        item(key = "no-more-history") {
+                        item(key = "no-more-history", contentType = "status") {
                             Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.Center) {
-                                Text("没有更多了", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+                                Text("没有更多了", style = MetadataTextStyle)
                             }
                         }
                     }
-                    itemsIndexed(state.messages, key = { _, m -> "h-" + m.id }) { idx, m ->
+                    if (!state.historyLoading && state.messages.isEmpty() && state.frames.isEmpty()) {
+                        item(key = "chat-empty", contentType = "status") {
+                            Row(Modifier.fillMaxWidth().padding(24.dp), horizontalArrangement = Arrangement.Center) {
+                                Text(state.chatEmptyHint.ifEmpty { "暂无消息" }, color = TextSecondary, style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                    }
+                    val filteredMsgs = state.messages.filter { m -> m.text.isNotBlank() || m.role == "user" || m.toolName.isNotEmpty() || m.imageFileIds.isNotEmpty() || m.queued || m.executing }
+                    itemsIndexed(
+                        filteredMsgs,
+                        // 稳定 key：消息 id（服务端 id / local-echo / queued- / active- / wire w* 均唯一）；
+                        // 同一 id 重复出现说明上游 id 冲突（病灶），加序号防崩但保日志可查
+                        key = { idx, m ->
+                            val k = "h-" + m.id
+                            val dup = filteredMsgs.subList(0, idx).count { it.id == m.id }
+                            if (dup > 0) {
+                                AppLog.log("LIST", "消息 id 重复 id=${m.id.take(24)} idx=$idx dup=$dup")
+                                "$k#$dup"
+                            } else k
+                        },
+                        contentType = { _, m ->
+                            when {
+                                m.toolName.isNotEmpty() -> "tool-card"
+                                m.role == "user" -> "user"
+                                m.role == "thinking" -> "thinking"
+                                else -> "assistant"
+                            }
+                        }
+                    ) { idx, m ->
+                        val searchHl = searchMatches.isNotEmpty() && searchMatches.getOrNull(searchMatchIdx) == idx
+                        Box(
+                            Modifier.fillMaxWidth()
+                                .background(if (searchHl) InteractionAccent.copy(alpha = 0.22f) else Color.Transparent)
+                        ) {
                         MessageBubble(
                             m.role, m.text,
-                            queued = m.queued, executing = m.executing, undelivered = m.undelivered,
+                            queued = m.queued, executing = m.executing, undelivered = m.undelivered, awaitingTurn = m.awaitingTurn,
+                            toolName = m.toolName, toolDone = m.toolDone, muted = m.muted,
                             onForkFromHere = if (m.role == "user") ({ doForkFrom(idx) }) else null,
-                            imageFileIds = m.imageFileIds, localImageBytes = m.localImageBytes
+                            onSteerQueued = if (m.queued && !state.steerUnsupportedByBackend) ({
+                                scope.launch {
+                                    if (m.promptId.isNotEmpty()) steerPromptWithFeedback(state, sessionId, m.promptId)
+                                    else steerLatestQueuedPrompt(state, sessionId, m.text)
+                                }
+                            }) else null,
+                            imageFileIds = m.imageFileIds, localImageBytes = m.localImageBytes,
+                            parseImmediate = idx >= state.messages.size - 20,
+                            highlightQuery = searchQuery
                         )
+                        }
                     }
-                    items(state.frames, key = { "f-" + it.frameId }) { f ->
+                    items(
+                        state.frames,
+                        key = { "f-" + it.frameId },
+                        contentType = { if (it.kind == "tool") "tool-row" else "frame" }
+                    ) { f ->
                         if (f.kind == "tool") {
                             ToolActivityRow(f.name, f.text, done = f.state == "done")
-                        } else {
-                            val role = if (f.kind == "thinking") "thinking" else "assistant"
-                            MessageBubble(role, f.text, streaming = true)
+                        } else if (f.text.isNotBlank()) {
+                            // FIX-FRAME-ROLE：尊重帧自带 role（服务端重连回放会推 role=user 的历史帧），
+                            // 不再一刀切 assistant——否则用户消息被渲染成左侧 agent 格式（随机性=回放/发送竞态）
+                            val role = when {
+                                f.kind == "thinking" -> "thinking"
+                                f.role.isNotEmpty() -> f.role
+                                else -> "assistant"
+                            }
+                            // 用户帧与历史/回显去重：重连回放的历史 user 帧已在 messages 里（右侧），
+                            // 跳过防止一条消息右侧（历史）+右侧（帧）双份
+                            // 去重：历史/回显已含同文本，或过渡帧（local-echo-*）正在显示同文本（重连回放帧不双份）
+                            val dupUserFrame = role == "user" && (state.messages.any { it.role == "user" && it.text.trim() == f.text.trim() }
+                                || state.frames.any { it.frameId.startsWith("local-echo-") && it.text.trim() == f.text.trim() && it.frameId != f.frameId })
+                            if (!dupUserFrame) {
+                                MessageBubble(role, f.text, streaming = true)
+                            }
                         }
                     }
                     if (state.historyLoading) {
-                        item {
+                        item(key = "history-loading", contentType = "status") {
                             Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.Center) {
                                 CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                             }
                         }
                     }
                 }
+                // 回到底部悬浮钮：必须置于消息列表之后——Box 后绘制的子项在上层，否则点击被消息区吃掉
+                // （FIX-FAB-ZORDER 实证）；高对比强调色底，远离背景色
+                if (showScrollToBottom) {
+                    FloatingActionButton(
+                        onClick = { scope.launch { scrollListToEnd(listState, listState.layoutInfo.totalItemsCount - 1) } },
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(20.dp).size(44.dp),
+                        backgroundColor = InteractionAccent.copy(alpha = 0.92f),
+                        contentColor = Color.White
+                    ) {
+                        Text("↓", style = MaterialTheme.typography.titleMedium)
+                    }
+                }
+            }
+            if (state.pendingApprovals.isNotEmpty() || state.pendingQuestions.isNotEmpty()) {
+                // FIX-APPROVAL-OVERFLOW：容器限高（消息区可用高）+ 滚动 + 多卡折叠策略——
+                // 此前裸 Column 无总高限制无滚动，单卡高约 540dp，720p 窗口消息区仅约 450dp，
+                // plan_review 长计划审批的批准/拒绝按钮被裁剪出可视区（最大化才可见，owner 实证）。
+                val windowHeightDp = with(LocalDensity.current) {
+                    LocalWindowInfo.current.containerSize.height.toDp()
+                }
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .heightIn(max = approvalStackMaxHeight(windowHeightDp))
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    ApprovalStack(
+                        state = state,
+                        scope = scope,
+                        sessionId = sessionId,
+                        approvals = state.pendingApprovals,
+                        questions = state.pendingQuestions
+                    )
+                }
             }
         }
 
-        // 待审批 / 待回答卡片：agent 挂起等人类决策时显示，响应后服务端恢复 turn
-        for (a in state.pendingApprovals) {
-            ApprovalCard(state, scope, sessionId, a)
-        }
-        for (q in state.pendingQuestions) {
-            QuestionCard(state, scope, sessionId, q)
-        }
-
         // 输入区
-        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+        HorizontalDivider(color = BorderSubtle, thickness = Dp.Hairline)
         // / 命令帮助弹窗（/help 触发）
         var slashHelpOpen by remember { mutableStateOf(false) }
         // / 命令：发送前拦截，精确匹配（忽略大小写）；返回 true 表示已消费，未识别的 / 开头文本当普通 prompt 发送
@@ -912,7 +2748,7 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                             AppLog.log("SLASH", "已归档会话 session=${sessionId.take(24)}")
                             // 归档后回到会话列表：清掉当前会话并刷新侧边栏
                             state.activeSessionId = ""
-                            loadSidebar(state, state.activeWorkspaceId)
+                            loadSidebar(state)
                         } catch (e: Throwable) { slashFail(e, "归档会话") }
                     }
                     true
@@ -938,7 +2774,7 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                                 state.messages.add(
                                     ChatMessage("sys-" + System.currentTimeMillis(), "assistant", "✅ 会话已改名为「$newTitle」")
                                 )
-                                loadSidebar(state, state.activeWorkspaceId)
+                                loadSidebar(state)
                             } catch (e: Throwable) { slashFail(e, "会话改名") }
                         }
                     }
@@ -954,15 +2790,11 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                     true
                 }
                 "/new" -> {
-                    // 与侧边栏「新会话」按钮同一流程
-                    scope.launch {
-                        try {
-                            val s = withContext(Dispatchers.IO) {
-                                Api.createSession(state.server(), state.token(), state.activeWorkspace())
-                            }
-                            loadSidebar(state, state.activeWorkspaceId)
-                            state.activeSessionId = s.id
-                        } catch (e: Throwable) { slashFail(e, "新建会话") }
+                    // 与侧边栏「新会话」按钮同一流程：落到顶部「新建到」指示器显示的主机/工作区
+                    createSessionAtTarget(state, scope) { msg ->
+                        state.messages.add(
+                            ChatMessage("sys-" + System.currentTimeMillis(), "assistant", "❌ 新建会话失败：$msg")
+                        )
                     }
                     true
                 }
@@ -972,8 +2804,12 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
         }
         if (slashHelpOpen) {
             AlertDialog(
+                modifier = Modifier.dialogShadow(),
+                shape = ShapeXl,
+                containerColor = SurfaceOverlay,
+                tonalElevation = 0.dp,
                 onDismissRequest = { slashHelpOpen = false },
-                confirmButton = { TextButton(onClick = { slashHelpOpen = false }) { Text("知道了") } },
+                confirmButton = { QuietButton(onClick = { slashHelpOpen = false }, accent = true) { Text("知道了") } },
                 title = { Text("斜杠命令") },
                 text = {
                     Text(
@@ -994,60 +2830,134 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                 }
             )
         }
-        // 回车发送（Shift+Enter 换行），与发送按钮共用同一逻辑；图文一起走（图片先上传为 file_id）
-        val doSend: () -> Unit = {
-            val text = input.trim()
-            val img = pendingImage
-            if ((text.isNotEmpty() || img != null) && sessionId.isNotEmpty() && !imageUploading) {
-                input = ""
-                state.drafts.remove(sessionId)
-                // / 命令仅纯文本时拦截；带图时不解析（图片保留待发）
-                if (img == null && text.startsWith("/") && handleSlash(text)) {
-                    AppLog.log("SEND", "执行命令: $text")
-                } else {
-                pendingImage = null
-                val imgIds = if (img != null) listOf(img.fileId) else emptyList()
-                val echoId = "local-" + System.currentTimeMillis()
-                state.messages.add(ChatMessage(echoId, "user", text, timeMillis = System.currentTimeMillis(), imageFileIds = imgIds, localImageBytes = img?.bytes))
-                state.busy = true
-                AppLog.log("SEND", "发送消息 len=${text.length} image=${img?.fileId ?: "-"} session=$sessionId")
-                scope.launch {
-                    try {
-                        val status = withContext(Dispatchers.IO) {
-                            Api.sendPrompt(state.server(), state.token(), sessionId, text, state.model, state.sessionProfile, imageFileId = img?.fileId)
+        // 实际发送（漂移确认后或无需确认时走这里）：图文一起走（图片先上传为 file_id）
+        val performSend: (steer: Boolean, text: String, img: PendingImage?) -> Unit = { steer, text, img ->
+            input = ""
+            state.drafts.remove(sessionKey)
+            pendingImage = null
+            val imgIds = if (img != null) listOf(img.fileId) else emptyList()
+            val echoId = "local-" + System.currentTimeMillis()
+            // FIX-ECHO-FRAME：发送回显改走过渡帧（frameId=local-echo-*）——帧渲染通道已被用户侧验证
+            // 可靠，messages 里的执行中回显气泡存在渲染不可见病灶（多次实证）；确认进历史后由历史版本接管
+            state.frames.add(StreamFrame("local-echo-" + echoId, "text", "user", text))
+            state.busy = true
+            state.requestSidebarRefresh()  // 发送即刷徽章：本地置忙不触发 WS 转换（owner 实证）
+            state.scrollToBottomNonce++
+            AppLog.log("SEND", "发送消息 len=${text.length} image=${img?.fileId ?: "-"} session=$sessionId")
+            scope.launch {
+                try {
+                    val status = withContext(Dispatchers.IO) {
+                        Api.sendPrompt(state.server(), state.token(), sessionId, text, state.sessionModel(), state.sessionProfile, imageFileId = img?.fileId)
+                    }
+                    // 回显登记为待确认（按会话隔离）：历史刷新时按文本+图片确认移除；queued 期间头部提示"排队中"
+                    state.pendingEchoes.add(PendingEcho(echoId, sessionId, text, queued = status == "queued", imageFileIds = imgIds, localImageBytes = img?.bytes))
+                    AppLog.log("SEND", "发送成功 status=$status，等待 WS 流式回复")
+                    if (steer && status == "queued") {
+                        steerLatestQueuedPrompt(state, sessionId, text, waitMs = 300)
+                    }
+                } catch (e: ApiException) {
+                    state.busy = false
+                    state.removeEcho(echoId)
+                    AppLog.error("SEND", "发送失败", e)
+                    if (e.httpCode == 401 || e.httpCode == 403) state.onAuthFailure(e.message ?: "认证失败")
+                    else if (e.message?.contains("MODEL_NOT_ALLOWED") == true) {
+                        // 账本模型池安全口拒绝：明确提示 + 刷新池 + 回默认（不静默换模型）。
+                        // 提示带 policy_mode（allowlist=白名单收紧 / open=显式 Deny），
+                        // 随后刷池并回退池默认模型，用户需重新发送。
+                        val policyLabel = when (state.modelPoolPolicyMode) {
+                            "allowlist" -> "白名单策略（allowlist）"
+                            "open" -> "开放策略（open，显式 Deny 生效）"
+                            else -> "策略未知（旧账本未下发 policy_mode）"
                         }
-                        // 回显登记为待确认（按会话隔离）：历史刷新时按文本+图片确认移除；queued 期间头部提示"排队中"
-                        state.pendingEchoes.add(PendingEcho(echoId, sessionId, text, queued = status == "queued", imageFileIds = imgIds, localImageBytes = img?.bytes))
-                        AppLog.log("SEND", "发送成功 status=$status，等待 WS 流式回复")
-                    } catch (e: ApiException) {
-                        state.busy = false
-                        state.removeEcho(echoId)
-                        AppLog.error("SEND", "发送失败", e)
-                        if (e.httpCode == 401 || e.httpCode == 403) state.onAuthFailure(e.message ?: "认证失败")
-                        else {
-                            state.chatError = e.message
-                            // 业务错误以错误气泡形式明确告知用户
-                            state.messages.add(
-                                ChatMessage("err-" + System.currentTimeMillis(), "error", "发送失败：${e.message}")
-                            )
-                        }
-                    } catch (e: Throwable) {
-                        state.busy = false
-                        state.removeEcho(echoId)
-                        AppLog.error("SEND", "发送异常", e)
                         state.chatError = e.message
+                        state.messages.add(
+                            ChatMessage(
+                                "err-" + System.currentTimeMillis(), "error",
+                                "发送失败：当前模型不在可用模型池（MODEL_NOT_ALLOWED，$policyLabel），本次发送被账本拒绝。" +
+                                    "正在刷新模型池并回退默认模型，请确认选择器后重新发送。"
+                            )
+                        )
+                        scope.launch {
+                            loadModelList(state, force = true)
+                            val def = state.modelPoolDefaultModel
+                            if (def.isNotEmpty() && def != state.sessionModel()) {
+                                val prof = state.sessionProfile
+                                if (prof != null) {
+                                    patchProfile(state, scope, sessionId, JSONObject().put("model", def), prof.copy(model = def))
+                                    AppLog.log("SEND", "MODEL_NOT_ALLOWED 已回退默认模型 $def")
+                                }
+                            }
+                        }
+                    }
+                    else {
+                        state.chatError = e.message
+                        // 业务错误以错误气泡形式明确告知用户
                         state.messages.add(
                             ChatMessage("err-" + System.currentTimeMillis(), "error", "发送失败：${e.message}")
                         )
                     }
-                }
+                } catch (e: Throwable) {
+                    state.busy = false
+                    state.removeEcho(echoId)
+                    AppLog.error("SEND", "发送异常", e)
+                    state.chatError = e.message
+                    state.messages.add(
+                        ChatMessage("err-" + System.currentTimeMillis(), "error", "发送失败：${e.message}")
+                    )
                 }
             }
+        }
+        // 回车发送（Shift+Enter 换行），与发送按钮共用同一逻辑。
+        // 漂移确认（bridge-mode-truth）：本次将以选择器值发送、而服务端记录的上次运行档（非空）
+        // 与之不同时，先弹确认（权限/模型漂移合并同一弹窗）；旧桥无字段（空=未知）时整体回落现状、不弹
+        val doSend: (steer: Boolean) -> Unit = { steer ->
+            val text = input.trim()
+            val img = pendingImage
+            if ((text.isNotEmpty() || img != null) && sessionId.isNotEmpty() && !imageUploading) {
+                // / 命令仅纯文本时拦截（不触发漂移确认）；带图时不解析（图片保留待发）
+                if (img == null && text.startsWith("/") && handleSlash(text)) {
+                    input = ""
+                    state.drafts.remove(sessionKey)
+                    AppLog.log("SEND", "执行命令: $text")
+                } else {
+                    val profile = state.sessionProfile
+                    val drifts = profile?.let {
+                        runModeDrifts(it, it.permissionMode, state.sessionModel(), state.serverType) { m -> modelDisplayNameLabel(state, m) }
+                    }.orEmpty()
+                    if (drifts.isNotEmpty()) {
+                        runDriftConfirm = RunDriftConfirm(drifts, steer, text, img)
+                    } else {
+                        performSend(steer, text, img)
+                    }
+                }
+            }
+        }
+
+        // 运行方式漂移确认弹窗：权限/模型漂移合并展示，[仍要发送] 按当前选择器值发送，[取消] 保留输入与待发图片
+        runDriftConfirm?.let { confirm ->
+            AlertDialog(
+                modifier = Modifier.dialogShadow(),
+                shape = ShapeXl,
+                containerColor = SurfaceOverlay,
+                tonalElevation = 0.dp,
+                onDismissRequest = { runDriftConfirm = null },
+                title = { Text("运行方式有变化") },
+                text = { Text(confirm.drifts.joinToString("\n")) },
+                confirmButton = {
+                    PrimaryButton(
+                        onClick = {
+                            runDriftConfirm = null
+                            performSend(confirm.steer, confirm.text, confirm.image)
+                        }
+                    ) { Text("仍要发送") }
+                },
+                dismissButton = { QuietButton(onClick = { runDriftConfirm = null }) { Text("取消") } }
+            )
         }
         // 待发图片预览：缩略图 + 文件名 + 移除按钮
         pendingImage?.let { img ->
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 val thumb = remember(img.bytes) {
@@ -1058,20 +2968,19 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                         bitmap = thumb,
                         contentDescription = img.name,
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier.size(56.dp).clip(RoundedCornerShape(8.dp))
+                        modifier = Modifier.size(56.dp).clip(ShapeMd)
                     )
                     Spacer(Modifier.width(8.dp))
                 }
                 Text(
                     img.name,
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MetadataTextStyle,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                TextButton(onClick = { pendingImage = null }) {
-                    Text("移除", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                QuietButton(onClick = { pendingImage = null }) {
+                    Text("移除")
                 }
             }
         }
@@ -1082,33 +2991,76 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
         } else emptyList()
         if (slashSuggestions.isNotEmpty()) {
             Surface(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                shape = RoundedCornerShape(12.dp),
-                tonalElevation = 2.dp,
-                shadowElevation = 4.dp
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 8.dp).popoverShadow(),
+                color = SurfaceOverlay,
+                shape = ShapeLg,
+                tonalElevation = 0.dp,
+                shadowElevation = 0.dp
             ) {
                 Column {
                     for (cmd in slashSuggestions) {
+                        val interactionSource = remember { MutableInteractionSource() }
+                        val hovered by interactionSource.collectIsHoveredAsState()
+                        val focused by interactionSource.collectIsFocusedAsState()
                         Row(
-                            modifier = Modifier.fillMaxWidth()
-                                .clickable { input = cmd.name + " "; state.drafts[sessionId] = input }
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp)
+                                .background(if (hovered) SurfaceHover else Color.Transparent, ShapeSm)
+                                .focusRing(focused, ShapeSm)
+                                .hoverable(interactionSource)
+                                .clickable(interactionSource = interactionSource, indication = null) { input = cmd.name + " "; state.drafts[sessionKey] = input }
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(cmd.name, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
-                            Spacer(Modifier.width(10.dp))
-                            Text(cmd.desc, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(cmd.name, style = MaterialTheme.typography.labelLarge, color = InteractionAccent)
+                            Spacer(Modifier.width(12.dp))
+                            Text(cmd.desc, style = MetadataTextStyle)
                         }
                     }
                 }
             }
         }
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(12.dp),
-            verticalAlignment = Alignment.Bottom
-        ) {
+        val steerSupported = !state.steerUnsupportedByBackend
+        // 对话内搜索条（FIX-INCHAT-SEARCH）：同一对话内快速找回之前的命令/回复，
+        // ↑↓ 在匹配间跳转（滚动+高亮），定位查证后配合右下角"↓ 最新"回底
+        if (sessionId.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                QuietButton(onClick = { showSearch = !showSearch; if (!showSearch) { searchQuery = ""; searchMatchIdx = -1 } }) {
+                    Text(if (showSearch) "收起" else "🔍 对话内搜索")
+                }
+                if (showSearch) {
+                    BasicTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it; searchMatchIdx = if (searchMatches.isNotEmpty()) 0 else -1; if (searchMatches.isNotEmpty()) jumpToMatch(0) },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.labelLarge.copy(color = TextPrimary),
+                        cursorBrush = SolidColor(InteractionAccent),
+                        modifier = Modifier.weight(1f).heightIn(min = 32.dp).background(SurfaceRaised, ShapeMd)
+                            .border(1.dp, BorderDefault, ShapeMd).padding(horizontal = 10.dp, vertical = 6.dp),
+                        decorationBox = { inner -> Row(verticalAlignment = Alignment.CenterVertically) { inner() } }
+                    )
+                    Text(
+                        if (searchMatches.isEmpty() && searchQuery.isNotBlank()) "0/0" else "${(searchMatchIdx + 1).coerceAtLeast(if (searchMatches.isEmpty()) 0 else 1)}/${searchMatches.size}",
+                        style = MaterialTheme.typography.labelMedium, color = TextSecondary
+                    )
+                    QuietButton(onClick = { if (searchMatchIdx > 0) jumpToMatch(searchMatchIdx - 1) }, enabled = searchMatches.isNotEmpty()) { Text("↑") }
+                    QuietButton(onClick = { if (searchMatchIdx < searchMatches.size - 1) jumpToMatch(searchMatchIdx + 1) }, enabled = searchMatches.isNotEmpty()) { Text("↓") }
+                }
+            }
+        }
+        RunComposer(
+            input = input,
+            onInputChange = { input = it; state.drafts[sessionKey] = it },
+            enabled = sessionId.isNotEmpty(),
+            sendEnabled = sessionId.isNotEmpty() && !imageUploading && (input.isNotBlank() || pendingImage != null),
+            onSend = { doSend(false) },
+            hint = if (state.busy && !steerSupported) STEER_FAILURE else null,
+            attachmentAction = {
             // 图片按钮：AWT FileDialog 选图（Swing 线程内同步弹窗），选中后立即上传暂存
-            TextButton(
+            QuietButton(
                 onClick = {
                     val fd = java.awt.FileDialog(null as java.awt.Frame?, "选择图片", java.awt.FileDialog.LOAD)
                     fd.setFilenameFilter { _, name ->
@@ -1150,29 +3102,17 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                 },
                 enabled = sessionId.isNotEmpty() && !imageUploading
             ) {
-                Text(if (imageUploading) "上传中…" else "图片", fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
+                Text(if (imageUploading) "上传中…" else "图片")
             }
-            OutlinedTextField(
-                value = input,
-                onValueChange = { input = it; state.drafts[sessionId] = it },
-                modifier = Modifier.weight(1f).onPreviewKeyEvent { ev ->
-                    if (ev.type == KeyEventType.KeyDown && ev.key == Key.Enter && !ev.isShiftPressed) {
-                        doSend()
-                        true
-                    } else false
-                },
-                placeholder = { Text(if (sessionId.isEmpty()) "先选择会话" else "输入消息…（Enter 发送，Shift+Enter 换行）") },
-                enabled = sessionId.isNotEmpty(),
-                maxLines = 5,
-                shape = RoundedCornerShape(12.dp)
-            )
-            Spacer(Modifier.width(8.dp))
-            IconButton(
-                onClick = { doSend() },
-                enabled = sessionId.isNotEmpty() && !imageUploading && (input.isNotBlank() || pendingImage != null)
-            ) {
-                Icon(Icons.Default.Send, contentDescription = "发送", tint = MaterialTheme.colorScheme.primary)
+            },
+            steeringAction = {
+            if (state.busy) {
+                    QuietButton(
+                        onClick = { doSend(true) },
+                        enabled = steerSupported && sessionId.isNotEmpty() && !imageUploading && input.isNotBlank()
+                    ) { Text("实时注入") }
             }
-        }
+            }
+        )
     }
 }

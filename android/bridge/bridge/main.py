@@ -1,0 +1,99 @@
+"""FastAPI 装配 + Bearer 鉴权。
+
+启动：
+    cd ~/kimi-mobile-app/bridge
+    python3 -m venv .venv && .venv/bin/pip install -e .
+    .venv/bin/uvicorn bridge.main:app --host 0.0.0.0 --port 9100
+token 在 ~/.claude-bridge/token（首启自动生成，600）。
+"""
+from __future__ import annotations
+
+from fastapi import FastAPI, Request
+
+from . import api_devices, api_grants, api_interact, api_misc, api_sessions, authz, ws
+from .config import ensure_dirs, load_token
+from .mdns_discovery import advertiser
+from .registry import registry
+
+app = FastAPI(title="claude-bridge")
+
+TOKEN = load_token()
+ensure_dirs()
+
+
+def _extra_hosts() -> set[str]:
+    from . import runtime_config
+    return set(runtime_config.extra_hosts())
+
+
+# P0 安全地基：写方法 Host/Origin 校验（403 + 审计），后注册=外层先跑
+app.middleware("http")(authz.host_origin_middleware(_extra_hosts))
+
+
+@app.middleware("http")
+async def write_audit(request: Request, call_next):
+    """成功写操作落审计（actor/端点/状态码）；被 403 拒绝的写请求在 host_origin 中间件里记。"""
+    response = await call_next(request)
+    if (request.method in authz.WRITE_METHODS
+            and request.url.path.startswith("/api/") and response.status_code < 400):
+        from . import audit
+        actor, role = authz.actor_from_request(request)
+        audit.log_event(event="write", actor=actor, role=role.value,
+                        endpoint=f"{request.method} {request.url.path}",
+                        summary="", status=response.status_code)
+    return response
+
+
+@app.on_event("startup")
+async def _startup():
+    registry.start_reaper()
+    # 联邦 P4：mDNS 局域网发现广播（默认关；config 显式开启才广播，纯发现零授权权力）
+    advertiser.start()
+    # 后台预热会话扫描缓存：首次启动/大量变更后，首个 /sessions /workspaces 请求
+    # 不必等 16-31s 冷扫（app 侧 30s 超时直接报错）
+    import asyncio
+    from . import jsonl_store, worktree
+    asyncio.create_task(asyncio.to_thread(jsonl_store.list_sessions))
+    # E1：worktree 三方对账（meta × git × 文件系统），崩溃窗口恢复，报告进日志
+    def _recover():
+        report = worktree.recover()
+        if report:
+            import logging
+            logging.getLogger("uvicorn").warning(
+                "worktree recover: %s", "; ".join(report))
+    asyncio.create_task(asyncio.to_thread(_recover))
+
+
+@app.on_event("shutdown")
+async def _shutdown():
+    advertiser.stop()
+
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    """P1 三角色强制执行：X-Device-Key 设备 token 优先，Bearer 桥 token 兼容期视为 Owner。
+
+    鉴权与角色检查统一在 authz.check_permission（401 未认证 / 403 角色不足），
+    不在端点散写 if。
+    """
+    path = request.url.path
+    if path.startswith("/api/"):
+        denied = authz.check_permission(request)
+        if denied is not None:
+            if denied.status_code == 401:
+                import hashlib, logging
+                got = request.headers.get("X-Device-Key", "") or \
+                    request.headers.get("Authorization", "").removeprefix("Bearer ")
+                logging.getLogger("uvicorn").warning(
+                    "401 auth mismatch: len=%d sha256=%s",
+                    len(got), hashlib.sha256(got.encode()).hexdigest()[:12])
+            return denied
+    return await call_next(request)
+
+
+app.include_router(api_misc.router)
+app.include_router(api_devices.router)
+app.include_router(api_grants.router)
+app.include_router(api_sessions.router)
+app.include_router(api_interact.router)
+app.include_router(ws.router)

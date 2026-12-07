@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 用户消息：右头像 + 渐变不对称气泡 + 时间戳 -->
+<!-- 用户消息：SurfaceRaised 气泡 + 等宽数字时间戳 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
@@ -34,7 +34,7 @@
             android:layout_height="wrap_content"
             android:background="@drawable/bg_bubble_user"
             android:lineSpacingMultiplier="1.3"
-            android:textColor="@android:color/white"
+            android:textColor="@color/text_primary"
             android:textSize="15sp" />
 
         <TextView

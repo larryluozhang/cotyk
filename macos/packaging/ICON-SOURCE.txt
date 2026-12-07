@@ -1,0 +1,4 @@
+图标唯一权威源：/Users/cherrot/Downloads/渐变玻璃质感导航图标.png（用户提供的 C 渐变玻璃标，圆角方块）
+派生链：原图 →（去展示背景/抠图）→ COTYK.icns → icon.iconset/icon_512x512@2x.png → Android 各密度 mipmap
+历史教训（2026-11-23）：icon.icns 与 iconset 曾长期不一致（icns 是 C 标、iconset 滞留旧 K 气泡），
+导致多轮"安卓图标统一"任务误用 K 气泡主图。任何图标任务必须读本文件，禁止从其他路径猜测主图。

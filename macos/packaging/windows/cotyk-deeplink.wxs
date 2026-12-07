@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  ADR-DEVICE-ENROLLMENT-001：cotyk:// 配对深链 Windows 注册（jpackage WiX resourceDir 片段）。
+  合入 MSI 主包：HKCU\Software\Classes\cotyk → URL Protocol + shell\open\command。
+  免管理员（HKCU）；卸载随 MSI 移除（RegistryKey 挂 Component，RemoveFile 由主包负责）。
+  主 exe 路径取 jpackage 安装目录的 COTYK.exe（[INSTALLDIR] 由主包定义）。
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <ComponentGroup Id="CotykDeepLinkGroup">
+      <Component Id="CotykDeepLink" Guid="7E3A2C51-9F4B-4E1A-A6D2-3B8C5F0E9A71" Directory="INSTALLDIR">
+        <!-- ProgId：cotyk:// URL Protocol -->
+        <RegistryKey Root="HKCU" Key="Software\Classes\cotyk" Action="createAndRemoveOnUninstall">
+          <RegistryValue Type="string" Name="" Value="URL:COTYK Pairing Protocol" KeyPath="yes"/>
+          <RegistryValue Type="string" Name="URL Protocol" Value=""/>
+        </RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\cotyk\shell\open\command" Action="createAndRemoveOnUninstall">
+          <RegistryValue Type="string" Name="" Value="&quot;[INSTALLDIR]COTYK.exe&quot; &quot;%1&quot;"/>
+        </RegistryKey>
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

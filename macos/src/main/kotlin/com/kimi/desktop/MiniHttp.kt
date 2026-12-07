@@ -32,6 +32,9 @@ object MiniHttp {
     fun post(url: String, headers: Map<String, String>, body: String, timeoutMs: Long = 30_000): Response =
         request("POST", url, headers, body, timeoutMs)
 
+    fun patch(url: String, headers: Map<String, String>, body: String, timeoutMs: Long = 30_000): Response =
+        request("PATCH", url, headers, body, timeoutMs)
+
     /** 下载二进制（图片等）；无请求体 */
     fun getBytes(url: String, headers: Map<String, String> = emptyMap(), timeoutMs: Long = 30_000): BytesResponse =
         raw("GET", url, headers, null, null, timeoutMs)
@@ -55,13 +58,17 @@ object MiniHttp {
         val path = if (uri.rawQuery != null) "${uri.rawPath ?: "/"}?${uri.rawQuery}" else (uri.rawPath ?: "/")
         AppLog.log("HTTP", "-> $method $url")
 
+        // FIX-AUTH-1D 统一拦截层：账本地址（prefs_inbox_url）由 LedgerAuth 实时注入 Bearer；
+        // 调用方显式传入的同名头优先（如会话端点自带的 Authorization 不被覆盖）
+        val effectiveHeaders = LedgerAuth.headersFor(method, url) + headers
+
         val ch = SocketChannel.open()
         val killer = watchdog.schedule({ runCatching { ch.close() } }, timeoutMs, TimeUnit.MILLISECONDS)
         try {
             ch.connect(InetSocketAddress(host, port))
             val sb = StringBuilder()
             sb.append("$method $path HTTP/1.1\r\nHost: $host:$port\r\nConnection: close\r\n")
-            for ((k, v) in headers) sb.append("$k: $v\r\n")
+            for ((k, v) in effectiveHeaders) sb.append("$k: $v\r\n")
             if (bodyBytes != null) {
                 sb.append("Content-Type: $contentType\r\n")
                 sb.append("Content-Length: ${bodyBytes.size}\r\n")

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 物理 1px 行间分隔线，使用 BorderSubtle 而非 dp。 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/divider" />
+    <size android:height="1px" />
+</shape>

@@ -53,14 +53,21 @@ class WsClient(
 
     private val scheduler = Executors.newSingleThreadScheduledExecutor()
     private val client = OkHttpClient.Builder()
-        .pingInterval(0, TimeUnit.SECONDS) // 用心跳由服务端 JSON ping 承担
+        // FIX-WS-PING：30s 标准 Ping/Pong 兜底（对齐 ConnectionManager AND-RT-04）。
+        // 原配置 0=完全依赖服务端 JSON ping：蜂窝网静默杀空闲 TCP 后客户端无法探死，
+        // "连接断开，正在重连"频繁误报；双心跳并存，JSON ping 路径保留兼容
+        .pingInterval(30, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
     @Volatile private var ws: WebSocket? = null
     @Volatile private var stopped = false
     @Volatile private var reconnectDelayMs = 1000L
+    /** 最后一帧时间（服务端每 10s JSON ping 兜底）：用于无帧看门狗，
+     *  半开连接（弱网/Tailscale 抖动，无 close 帧）下 OkHttp 不会主动报错，靠它断线重连 */
+    @Volatile private var lastFrameAt = System.currentTimeMillis()
     private var reconnectTask: ScheduledFuture<*>? = null
+    private var watchdogTask: ScheduledFuture<*>? = null
     private var helloId: String? = null
     private var subId: String? = null
 
@@ -72,6 +79,8 @@ class WsClient(
     fun stop() {
         stopped = true
         reconnectTask?.cancel(false)
+        watchdogTask?.cancel(false)
+        watchdogTask = null
         ws?.close(1000, "bye")
         ws = null
     }
@@ -88,6 +97,14 @@ class WsClient(
 
     private fun connect() {
         if (stopped) return
+        // 无帧看门狗：服务端每 10s 心跳，35s 无帧判掉线，主动关连接触发重连
+        lastFrameAt = System.currentTimeMillis()
+        watchdogTask?.cancel(false)
+        watchdogTask = scheduler.scheduleWithFixedDelay({
+            if (!stopped && System.currentTimeMillis() - lastFrameAt > 35_000L) {
+                ws?.close(4000, "watchdog-timeout")
+            }
+        }, 10_000L, 10_000L, TimeUnit.MILLISECONDS)
         val req = Request.Builder()
             .url(wsUrl())
             .header("Authorization", "Bearer $token")
@@ -106,6 +123,7 @@ class WsClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                lastFrameAt = System.currentTimeMillis()
                 handle(text)
             }
 

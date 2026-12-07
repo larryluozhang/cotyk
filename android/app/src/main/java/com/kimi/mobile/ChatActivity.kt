@@ -1,9 +1,7 @@
 package com.kimi.mobile
 
-import android.Manifest
-import android.app.AlertDialog
+import androidx.appcompat.app.AlertDialog
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -11,9 +9,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.Log
@@ -35,7 +30,6 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.ListPopupWindow
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -43,18 +37,37 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import org.json.JSONObject
 
-class ChatActivity : AppCompatActivity(), WsClient.Listener {
+class ChatActivity : CotykActivity(), WsClient.Listener {
 
     companion object {
         const val EXTRA_SESSION_ID = "session_id"
         const val EXTRA_SESSION_TITLE = "session_title"
-        private const val REQ_RECORD_AUDIO = 42
+        const val EXTRA_PROFILE_ID = "profile_id"
+        const val EXTRA_SESSION_ORIGIN = "session_origin"
+        const val EXTRA_SESSION_BUSY = "session_busy"
+        /** 列表已下发的服务端会话值（bridge-mode-truth）；空串=未知，进会话后详情请求补齐 */
+        const val EXTRA_SERVER_PERMISSION_MODE = "server_permission_mode"
+        const val EXTRA_SERVER_MODEL = "server_model"
         private const val TAG = "Reconcile"
+
+        /** AND-RT-06B：兜底退避曲线参数——起点 5s、步进 3s、封顶 15s（KPI 基线调整只动这里） */
+        const val FALLBACK_POLL_START_MS = 5_000L
+        const val FALLBACK_POLL_STEP_MS = 3_000L
+        const val FALLBACK_POLL_MAX_MS = 15_000L
+        /** 息屏降级短轮询：固定 15s；每次息屏时段最多 240 次（≈1h），防止 FGS 长挂时无限耗电 */
+        const val BG_POLL_INTERVAL_MS = 15_000L
+        const val BG_POLL_MAX_RUNS = 240
+
+        /** 退避曲线提为纯函数，单测锁定；runs 从 1 计 */
+        fun fallbackDelayMs(runs: Int): Long =
+            (FALLBACK_POLL_START_MS + (runs - 1).coerceAtLeast(0) * FALLBACK_POLL_STEP_MS)
+                .coerceAtMost(FALLBACK_POLL_MAX_MS)
     }
 
     private val handler = Handler(Looper.getMainLooper())
 
     private lateinit var sessionId: String
+    private lateinit var sessionTitle: String
     private lateinit var recycler: RecyclerView
     private lateinit var adapter: MessageAdapter
     private lateinit var tvTitle: TextView
@@ -63,10 +76,11 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
     private lateinit var statusBar: View
     private lateinit var btnStop: TextView
     private lateinit var tvLoadEarlier: TextView
+    private lateinit var tvOrderBadge: TextView
     private lateinit var etInput: EditText
-    private lateinit var btnMic: ImageButton
     private lateinit var btnPick: ImageButton
     private lateinit var btnSend: Button
+    private lateinit var btnSteer: Button
 
     // ---------- 待发图片 ----------
     private lateinit var imagePreviewBar: LinearLayout
@@ -84,21 +98,25 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
             if (uri != null) onImagePicked(uri)
         }
 
-    private var ws: WsClient? = null
-    private var speechRecognizer: SpeechRecognizer? = null
-    private var speechOnnx: SpeechOnnx? = null
-    @Volatile private var onnxListening = false
-    @Volatile private var onnxInitializing = false
+    /** 向应用级 ConnectionManager 的会话订阅租约（AND-RT-02：连接所有权在管理器） */
+    private var connSub: ConnectionManager.Subscription? = null
 
     private val messages: ArrayList<ChatMsg> get() = adapter.items
     /** 当前 turn 的文本帧（frameId -> 已累积文本），保持插入顺序 */
     private val textFrames = LinkedHashMap<String, StringBuilder>()
+    /** WS 帧缓存（frameId -> 当前全量文本，到达序）：native kimi 双 404 无历史 API 时的
+     *  消息兜底源（FIX-NATIVE-WIRE-A）；与 textFrames 同步更新，但 turn 结束不清空 */
+    private val wsFrameCache = LinkedHashMap<String, String>()
     private var streamingIndex = -1
-    /** turn 进行中标志；setter 统一联动停止按钮显隐（所有赋值点免逐个处理；视图操作切主线程） */
+    /** turn 进行中标志；setter 统一联动停止/实时注入按钮显隐（所有赋值点免逐个处理；视图操作切主线程） */
     @Volatile private var turnActive = false
         set(value) {
             field = value
             if (::btnStop.isInitialized) handler.post { updateStopButton() }
+            if (value) {
+                // AND-RT-03：turn 启动即拉起前台服务——Service 持租约，Activity 退后台/锁屏连接不断
+                ConversationForegroundService.ensure(this, sessionId, sessionTitle)
+            }
         }
     /** 已发送但尚未在服务端历史中确认的乐观回显（id 以 "local-" 开头） */
     private val pendingLocal = ArrayList<ChatMsg>()
@@ -116,6 +134,31 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
     private var keepScrollOnNextRefresh = false
     /** 打开会话后的首次刷新无条件滚到底（空列表 isNearBottom=true 时首帧滚动与首布局竞态可能落空） */
     private var needInitialScrollToBottom = true
+    /** 上次 setAll 的内容指纹：本轮调和结果一致则跳过重建，避免无变化时整表重绘 */
+    private var lastHistoryFingerprint: String? = null
+    /** 进入 busy 会话后的首次调和（busy 首刷）：窗口只露尾部，滚到底展示最新内容，随后转正常逻辑 */
+    private var busyFirstRenderDone = false
+    /** history 首次到达标志：busy 保护只挡轮询轮，不得误伤首次 history 渲染（否则 busy 大会话首屏只剩回显 1-2 条） */
+    private var historyFirstLoaded = false
+    /** 「加载更早消息」翻页后的下一轮调和强制全量渲染：用户显式动作，与 busy 轮询轮无关 */
+    @Volatile private var forceFullRender = false
+
+    // ---------- 流式帧渲染节流 ----------
+    /** 连续 append 帧去抖合并的窗口：200ms 内到达的帧只在窗口尾刷新一次气泡 */
+    private val streamRefreshDebounceMs = 200L
+    private var streamRefreshPending = false
+    private var lastStreamRefreshAt = 0L
+    private val streamRefreshRunnable = Runnable {
+        streamRefreshPending = false
+        lastStreamRefreshAt = System.currentTimeMillis()
+        renderStreamingBubbleNow()
+    }
+
+    /** turn 结束/重置时撤掉未发的去抖刷新，避免气泡已被清掉后又被旧任务补一帧 */
+    private fun cancelStreamRefresh() {
+        handler.removeCallbacks(streamRefreshRunnable)
+        streamRefreshPending = false
+    }
 
     // ---------- 上下文用量 ----------
     /** 已用/上限 token（-1 表示未知）；用量以 WS 快照与 meta.merge 为优先来源，REST 仅兜底；
@@ -125,6 +168,14 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
 
     // ---------- 会话模式栏 ----------
     @Volatile private var profile: SessionProfile? = null
+    /** 服务端记录的会话权限模式（bridge-mode-truth；空串=未知：旧桥无字段或从未记录）。
+     *  列表 intent 先行带入，GET /sessions/{id} 详情到达后覆盖；本地选择不改写它——
+     *  漂移确认以它为「上次运行值」，发送成功后由下一轮刷新自然对齐 */
+    @Volatile private var serverPermissionMode = ""
+    /** 服务端记录的会话模型（同 serverPermissionMode 语义） */
+    @Volatile private var serverModel = ""
+    /** 服务端值是否已就位（详情请求成功过）：false 时概要条不标「默认」，避免旧桥误标 */
+    @Volatile private var serverTruthLoaded = false
     /** 回显 profile 期间抑制控件回调，避免触发多余的 POST */
     private var suppressProfileCallbacks = false
     private lateinit var modeBar: LinearLayout
@@ -148,34 +199,86 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
     private var modelLabels: List<String> = modelPresets.map { it.removePrefix("kimi-code/") }
     /** 服务端模型列表（含 max_context_size）；为空表示未拉取/拉取失败，回退预置 */
     @Volatile private var serverModels: List<ModelItem> = emptyList()
+    /** 当前选择器数据源是否为账本模型池（false=桥 /models 回落或 CLI 默认可用态） */
+    @Volatile private var poolSourceActive = false
+    /** 最近一次池策略模式（""=未配置/open/allowlist），供拒绝提示语携带 */
+    @Volatile private var poolPolicyMode = ""
+    /** 选择器是否被锁定（ALLOWLIST 白名单为空）；锁定时 applyProfile 不得重建/重启用 */
+    @Volatile private var modelSelectorLocked = false
+    /** 模型加载代数：每次后台加载线程启动时捕获，回主线程 post / 写池缓存前校验；
+     *  onDestroy 递增使在飞线程的迟到结果过期（丢弃过期写入，不污染本页/后续用例）。
+     *  真机行为不变——只弃掉已被销毁页面或已重置数据的异步结果。 */
+    @Volatile private var modelLoadGeneration: Long = 0L
+
+    private fun nextModelLoadGeneration(): Long {
+        modelLoadGeneration++
+        return modelLoadGeneration
+    }
+
+    /** 校验某次加载的代数仍有效（期间未 onDestroy/未重新加载） */
+    private fun isModelLoadCurrent(gen: Long): Boolean = gen == modelLoadGeneration
+    /** 当前主机后端（kimi/claude/codex，见 [hostBackend]）：池选择器只显示该后端模型；
+     *  空串 = 无桥后端（官方 kimi 主机或档案缺失），不过滤。
+     *  native 会话另有 routable_scope 过滤，见 [Api.ModelPool.forSessionOrigin]。
+     *  用计算属性而非 by lazy：serverType 默认 "kimi"（meta 未回的占位），若 lazy 在校验
+     *  （loadModels）期间先求值会缓存成 ""，meta 回到 claude 后仍不过滤（Kimi 池模型残留），
+     *  即 G0 反复抓到的 filteredOut/allowlistEmpty 随机失败。每次读都重算，meta 补刷
+     *  refreshModelChoices 时能取到已就位的 claude。 */
+    private val hostBackend: String get() = resolveHostBackend()
+    /** 已选模型被后端过滤的警示行（当前值非本后端模型时显示，不静默切换） */
+    private lateinit var tvModelWarn: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        intent.getStringExtra(EXTRA_PROFILE_ID)
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { Prefs.setActiveProfile(this, it) }
         setContentView(R.layout.activity_chat)
 
         sessionId = intent.getStringExtra(EXTRA_SESSION_ID) ?: run { finish(); return }
-        val title = intent.getStringExtra(EXTRA_SESSION_TITLE) ?: "会话"
+        sessionTitle = intent.getStringExtra(EXTRA_SESSION_TITLE) ?: "会话"
+        // native 会话（kimi 原生服务持有）：WS 对 turn 静默（外部 CLI/cron/他端
+        // 发起的 turn 无任何事件），必须保持低频轮询才能发现忙闲与回复
+        // （2026-11-28 owner 实证"打开的对话看不到回复，切走切回才有"）
+        sessionOrigin = intent.getStringExtra(EXTRA_SESSION_ORIGIN) ?: ""
+        turnActive = intent.getBooleanExtra(EXTRA_SESSION_BUSY, false)
+        // 列表已下发的服务端会话值先行就位（详情请求失败/慢时也能直接显示真值）
+        serverPermissionMode = intent.getStringExtra(EXTRA_SERVER_PERMISSION_MODE) ?: ""
+        serverModel = intent.getStringExtra(EXTRA_SERVER_MODEL) ?: ""
+        serverTruthLoaded = serverPermissionMode.isNotEmpty() || serverModel.isNotEmpty()
+        // 从未有本地档案（他端建的会话）：把列表真值种子进档案，plan/swarm 等本地字段
+        // 维持默认；已有档案不动（updateModes POST 成功才落档，档案即最近已提交的选择）
+        if (Prefs.sessionMode(this, sessionId) == null &&
+            (serverPermissionMode.isNotEmpty() || serverModel.isNotEmpty())
+        ) {
+            Prefs.saveSessionMode(
+                this, sessionId,
+                SessionProfile(false, false, serverPermissionMode.ifEmpty { "manual" }, serverModel, "", "")
+            )
+        }
 
         tvTitle = findViewById(R.id.tvChatTitle)
-        tvTitle.text = title
+        tvTitle.text = sessionTitle
         findViewById<Button>(R.id.btnBack).setOnClickListener { finish() }
         // 与 /fork 命令同一套代码路径
         findViewById<Button>(R.id.btnFork).setOnClickListener {
             runSessionAction("fork") { data -> openForkedSession(data) }
         }
         tvContext = findViewById(R.id.tvContext)
+        CotykTypography.numeric(tvContext)
         tvStatus = findViewById(R.id.tvStatus)
         statusBar = findViewById(R.id.statusBar)
         btnStop = findViewById(R.id.btnStop)
         btnStop.setOnClickListener { abortTurn() }
         tvLoadEarlier = findViewById(R.id.tvLoadEarlier)
         tvLoadEarlier.setOnClickListener { loadEarlierHistory() }
+        tvOrderBadge = findViewById(R.id.tvOrderBadge)
         etInput = findViewById(R.id.etInput)
         // 恢复本会话输入草稿（按会话持久化，见 Prefs.draft）
         etInput.setText(Prefs.draft(this, sessionId))
-        btnMic = findViewById(R.id.btnMic)
         btnPick = findViewById(R.id.btnPick)
         btnSend = findViewById(R.id.btnSend)
+        btnSteer = findViewById(R.id.btnSteer)
         imagePreviewBar = findViewById(R.id.imagePreviewBar)
         ivImagePreview = findViewById(R.id.ivImagePreview)
         tvImageState = findViewById(R.id.tvImageState)
@@ -192,33 +295,37 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
         recycler.layoutManager = LinearLayoutManager(this).apply { stackFromEnd = true }
         adapter = MessageAdapter()
         adapter.onForkFrom = { msg -> forkFromMessage(msg) }
+        adapter.onSteerPrompt = { msg -> steerQueuedPrompt(msg.queuedPromptId) }
         // 图片气泡加载所需（MessageAdapter.bindImage 子线程 GET /api/v1/files/{id}）
         adapter.serverUrl = Prefs.serverUrl(this)
         adapter.authToken = Prefs.token(this)
         recycler.adapter = adapter
 
         btnSend.setOnClickListener { sendCurrentText() }
+        btnSteer.setOnClickListener { steerCurrentText() }
+        // FIX-ENTRY-BUSY（2026-12-07 owner 实证）：进入已 busy 的会话（列表带
+        // EXTRA_SESSION_BUSY=true）时 turnActive 初值即真、不存在闲→忙跳变，
+        // 而 showStatus 此前只在跳变点调用——「工作中」状态条永不显示（实时注入
+        // 按钮由 updateStopButton 驱动反而正常）。进入即忙直接补显示。
+        if (turnActive) showStatus("工作中…")
         setupImeInsets()
         setupSlashCompletion()
-        setupVoice()
         setupModeBar()
         loadHistory()
         loadProfile()
+        loadServerTruth()
         loadServerMeta()
         loadModels()
+        connectViaManager()
     }
 
-    override fun onStart() {
-        super.onStart()
-        val w = WsClient(Prefs.serverUrl(this), Prefs.token(this), sessionId, this)
-        ws = w
-        w.start()
-    }
-
-    override fun onStop() {
-        super.onStop()
-        ws?.stop()
-        ws = null
+    // AND-RT-02：不再在 onStart/onStop 建/断 WS。onCreate 末尾向 ConnectionManager 订阅
+    // 当前会话状态流（强订阅 active_turn），连接由管理器持有，切 Activity/后台不误断。
+    private fun connectViaManager() {
+        connSub?.release()
+        connSub = (application as CotykApp).connectionManager
+            .subscribe(Prefs.serverUrl(this), Prefs.token(this), sessionId,
+                ConnectionManager.Mode.ACTIVE_TURN, this)
     }
 
     // ---------- 审批轮询 ----------
@@ -240,14 +347,17 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
         super.onResume()
         approvalsActive = true
         handler.post(approvalPoll)
-        startHistoryPoll() // 前台常驻：busy 15s / 空闲 60s，onPause 停止
+        stopBgPoll() // AND-RT-06B：回前台即停息屏短轮询（前台 5s→15s 兜底接管）
+        startHistoryPoll() // AND-RT-06：WS 健康则零轮询，断连才 5s→15s 兜底；onPause 停止
     }
 
     override fun onPause() {
         super.onPause()
         approvalsActive = false
         handler.removeCallbacks(approvalPoll)
+        cancelStreamRefresh()
         stopHistoryPoll()
+        startBgPollIfDegraded() // AND-RT-06B：Push 降级通道 + turn 进行中 → 息屏高频短轮询
         // 保存本会话输入草稿（覆盖 finish/退栈/被杀路径）
         Prefs.saveDraft(this, sessionId, etInput.text.toString())
     }
@@ -256,6 +366,8 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
         Thread {
             try {
                 val pending = Api.listPendingApprovals(server(), token(), sessionId)
+                // 系统通知去重同步（含空列表：消失的 id 从去重集合移除，再次出现重新通知）
+                ApprovalNotifier.sync(this@ChatActivity, sessionId, sessionTitle, pending.map { it.id }, emptyList())
                 if (pending.isEmpty()) return@Thread
                 handler.post {
                     if (approvalsActive && !approvalDialogShowing) {
@@ -365,6 +477,8 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
         Thread {
             try {
                 val pending = Api.listPendingQuestions(server(), token(), sessionId)
+                // 系统通知去重同步（含空列表：消失的 id 从去重集合移除，再次出现重新通知）
+                ApprovalNotifier.sync(this@ChatActivity, sessionId, sessionTitle, emptyList(), pending.map { it.questionId })
                 if (pending.isEmpty()) return@Thread
                 handler.post {
                     if (approvalsActive && !questionDialogShowing) {
@@ -495,12 +609,14 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
 
     override fun onDestroy() {
         super.onDestroy()
+        modelLoadGeneration++  // 使在飞加载线程的迟到结果过期，不污染销毁页/后续用例
+        stopBgPoll() // AND-RT-06B：页面销毁不再兜底
         slashPopup?.dismiss()
         slashPopup = null
-        speechRecognizer?.destroy()
-        speechRecognizer = null
-        speechOnnx?.release()
-        speechOnnx = null
+        // AND-RT-02：只释放本 Activity 的订阅租约；会话有活动任务时连接由管理器继续持有
+        // （busy 期间保连，空闲宽限后才收），onDestroy 不误断被活动任务持有的连接
+        connSub?.release()
+        connSub = null
     }
 
     private fun server() = Prefs.serverUrl(this)
@@ -521,6 +637,7 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
         rgPermission = findViewById(R.id.rgPermission)
         rbYolo = findViewById(R.id.rbYolo)
         spinnerModel = findViewById(R.id.spinnerModel)
+        tvModelWarn = findViewById(R.id.tvModelWarn)
         goalCreate = findViewById(R.id.goalCreate)
         goalActive = findViewById(R.id.goalActive)
         etGoal = findViewById(R.id.etGoal)
@@ -551,19 +668,42 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
             }
             if (mode == "auto") {
                 // 完全放权高危：每次选中都先弹确认（不记住选择），取消/点外部关闭则回退到原模式
-                val previous = currentModes().permissionMode
-                AlertDialog.Builder(this)
-                    .setTitle("⚠️ 完全放权")
-                    .setMessage("agent 可直接修改、删除文件并执行任意命令，不再逐条征求你的同意。确定开启？")
-                    .setPositiveButton("确定开启") { _, _ ->
-                        updateModes(
-                            JSONObject().put("permission_mode", "auto"),
-                            currentModes().copy(permissionMode = "auto")
-                        )
-                    }
-                    .setNegativeButton("取消") { _, _ -> revertPermissionRadio(previous) }
-                    .setOnCancelListener { revertPermissionRadio(previous) }
-                    .show()
+                val previous = currentModes()
+                if (previous.planMode) {
+                    AlertDialog.Builder(this)
+                        .setTitle("计划模式与完全放权")
+                        .setMessage("计划模式会盖住完全放权：Claude 每步仍需审批。是否同时关闭计划模式？")
+                        .setPositiveButton("同时关闭并放权") { _, _ ->
+                            updateModes(
+                                JSONObject()
+                                    .put("plan_mode", false)
+                                    .put("permission_mode", "auto"),
+                                previous.copy(planMode = false, permissionMode = "auto")
+                            )
+                        }
+                        .setNeutralButton("仅开启放权（保持计划模式）") { _, _ ->
+                            updateModes(
+                                JSONObject().put("permission_mode", "auto"),
+                                previous.copy(permissionMode = "auto")
+                            )
+                        }
+                        .setNegativeButton("取消") { _, _ -> revertPermissionRadio(previous.permissionMode) }
+                        .setOnCancelListener { revertPermissionRadio(previous.permissionMode) }
+                        .show()
+                } else {
+                    AlertDialog.Builder(this)
+                        .setTitle("⚠️ 完全放权")
+                        .setMessage("agent 可直接修改、删除文件并执行任意命令，不再逐条征求你的同意。确定开启？")
+                        .setPositiveButton("确定开启") { _, _ ->
+                            updateModes(
+                                JSONObject().put("permission_mode", "auto"),
+                                currentModes().copy(permissionMode = "auto")
+                            )
+                        }
+                        .setNegativeButton("取消") { _, _ -> revertPermissionRadio(previous.permissionMode) }
+                        .setOnCancelListener { revertPermissionRadio(previous.permissionMode) }
+                        .show()
+                }
                 return@setOnCheckedChangeListener
             }
             updateModes(JSONObject().put("permission_mode", mode), currentModes().copy(permissionMode = mode))
@@ -620,6 +760,18 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
         else -> "常规自动（敏感仍询问）"
     }
 
+    /** 当前主机后端：优先从主机档案 route（host:backend）取 `:` 后段解析（显式配置，
+     *  先于 type——serverType 默认 "kimi" 只是 meta 未回的未知占位）；route 无 `:` 按
+     *  type（serverType）兜底；官方 kimi 主机或无档案返回空串（不过滤）。
+     *  模型池选择器据此收敛显示（2026-12-02 立项：kimi 主机误显示 claude 池模型） */
+    private fun resolveHostBackend(): String {
+        val p = Prefs.activeProfile(this)
+        val route = p?.route?.trim().orEmpty()
+        val sep = route.lastIndexOf(':')
+        if (sep >= 0 && sep < route.length - 1) return route.substring(sep + 1).trim().lowercase()
+        return if (serverType == "kimi") "" else serverType
+    }
+
     /** 进会话一次性拉取服务端元信息（data.server 区分 kimi/claude/codex 桥），仅用于权限模式文案；
      *  失败静默保持 kimi 默认文案，不阻塞进会话 */
     private fun loadServerMeta() {
@@ -630,6 +782,19 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
                 handler.post {
                     serverType = type
                     rbYolo.text = yoloModeLabel()
+                    // 桥主机身份就位后补刷模型下拉：确保「跟随 CLI 默认」首项及时出现
+                    if (type != "kimi") {
+                        suppressProfileCallbacks = true
+                        if (modelSelectorLocked) {
+                            // 锁定态下 refreshModelChoices 会提前返回；若锁定发生在 kimi 占位阶段
+                            // （meta 未回），锁定标签被冻成 kimi 文案（空串）。到 claude 后需按
+                            // 新 serverType 重挂一次锁定标签，否则选择器永远不显示「跟随 CLI 默认」。
+                            relabelLockedSelector()
+                        } else {
+                            refreshModelChoices()
+                        }
+                        suppressProfileCallbacks = false
+                    }
                 }
             } catch (e: Exception) {
                 // 旧服务端无此接口/网络抖动：保持 kimi 默认文案
@@ -652,11 +817,12 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
         }.start()
     }
 
-    /** 进会话回显：本地持久化状态为准；本地无记录才 GET /profile 兜底（并落本地） */
+    /** 进会话回显：plan/swarm/目标维持本地持久化为准；权限/模型取服务端会话值，
+     *  服务端值空（未知）回落本机档案默认值（概要条以「默认」弱化标注） */
     private fun loadProfile() {
         val local = Prefs.sessionMode(this, sessionId)
         if (local != null) {
-            applyProfile(local)
+            applyProfile(effectiveProfile(local))
             return
         }
         Thread {
@@ -664,7 +830,7 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
                 val p = Api.getProfile(server(), token(), sessionId)
                 handler.post {
                     Prefs.saveSessionMode(this, sessionId, p)
-                    applyProfile(p)
+                    applyProfile(effectiveProfile(p))
                 }
             } catch (e: ApiException) {
                 handler.post { handleApiError(e) }
@@ -677,24 +843,82 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
         }.start()
     }
 
+    /** 本机档案 + 服务端会话值合成展示真值；服务端值非空时覆盖档案中的权限/模型 */
+    private fun effectiveProfile(local: SessionProfile): SessionProfile {
+        val eff = ModeTruth.resolve(
+            serverPermissionMode, serverModel,
+            local.permissionMode, local.model
+        )
+        return local.copy(
+            permissionMode = eff.permissionMode,
+            model = eff.model
+        )
+    }
+
+    /** 服务端会话值就位（详情/列表下发或发送后刷新）后重算显示：用户未改模式时直接覆盖；
+     *  用户已改过（与当前显示不同）保留其选择，漂移确认在发送时兜底 */
+    private fun reapplyServerTruth() {
+        val local = Prefs.sessionMode(this, sessionId) ?: return
+        val merged = effectiveProfile(local)
+        val shown = profile ?: return
+        if (shown.permissionMode == local.permissionMode && shown.model == local.model) {
+            applyProfile(merged)
+        } else {
+            updateModeSummary(shown)
+        }
+    }
+
+    /** 进会话拉一次会话详情（GET /sessions/{id}）：拿服务端 permission_mode/model。
+     *  旧桥无字段解析为空=未知 → 整体回落本地档案行为，不弹漂移确认（兼容未升级桥）；
+     *  请求失败静默，维持 intent/本地值。 */
+    private fun loadServerTruth() {
+        Thread {
+            try {
+                val s = Api.getSession(server(), token(), sessionId)
+                handler.post { onServerTruth(s.permissionMode, s.model) }
+            } catch (e: Exception) {
+                // 旧桥 404/网络抖动：静默回落本地档案行为
+            }
+        }.start()
+    }
+
+    /** 发送成功后下一轮刷新自然对齐服务端新值（无需本地手动同步） */
+    private fun refreshSessionTruth() {
+        Thread {
+            try {
+                val s = Api.getSession(server(), token(), sessionId)
+                handler.post { onServerTruth(s.permissionMode, s.model) }
+            } catch (e: Exception) {
+                // 静默：发送已成立，真值下次进会话/刷新再对齐
+            }
+        }.start()
+    }
+
+    private fun onServerTruth(permission: String, model: String) {
+        serverPermissionMode = permission
+        serverModel = model
+        serverTruthLoaded = true
+        reapplyServerTruth()
+    }
+
     /** 修改即生效：本地乐观更新+持久化，再 POST 补丁；失败回滚到旧状态 */
     private fun updateModes(patch: JSONObject, updated: SessionProfile) {
         val previous = currentModes()
-        Prefs.saveSessionMode(this, sessionId, updated)
         applyProfile(updated)
         Thread {
             try {
                 Api.updateProfile(server(), token(), sessionId, patch)
+                // POST 成功才落本地档案：permission_mode/model 已降级为「新建会话默认值」语义，
+                // 若点选即落档，误点（未发送）也会污染默认值；plan/swarm 等字段沿用档案回显，不受影响
+                Prefs.saveSessionMode(this, sessionId, updated)
             } catch (e: ApiException) {
                 handler.post {
                     handleApiError(e)
-                    Prefs.saveSessionMode(this, sessionId, previous)
                     applyProfile(previous)
                 }
             } catch (e: Exception) {
                 handler.post {
                     Toast.makeText(this, "模式设置失败：${e.message}", Toast.LENGTH_LONG).show()
-                    Prefs.saveSessionMode(this, sessionId, previous)
                     applyProfile(previous)
                 }
             }
@@ -733,18 +957,36 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
     /** 重建模型下拉：服务端列表（display_name 展示，model id 为值）优先；空则回退预置。
      *  当前会话模型不在列表时追加保留（服务端已删/自定义值） */
     private fun refreshModelChoices() {
+        // 锁定态（ALLOWLIST 白名单为空）下不得重建/重启用选择器
+        if (modelSelectorLocked) return
         val current = profile?.model.orEmpty()
-        if (serverModels.isNotEmpty()) {
-            modelChoices = serverModels.map { it.model }
-            modelLabels = serverModels.map { it.displayName }
+        // 桥主机固定首位插入「跟随 CLI 默认」（值为空串，恢复 CLI 自身默认路由）；官方 kimi 主机不受影响
+        val cliDefault = if (cliDefaultAvailable()) Api.MODEL_CLI_DEFAULT else null
+        val cliDefaultLabel = if (cliDefaultAvailable()) Api.MODEL_CLI_DEFAULT_LABEL else null
+        // 只显示当前主机后端的池模型（backend 空条目保留，旧账本兼容）；
+        // native 会话再剔网关路由别名（routable_scope=gateway 选了不生效，见 ModelPool.forSessionOrigin）；
+        // 锁定/拒绝判定用的仍是未过滤池，不受显示收敛影响
+        val pool = Api.ModelPoolCache.lastPool?.takeIf { poolSourceActive }
+            ?.forSelector(sessionOrigin, hostBackend)
+        if (pool != null) {
+            // 三态选择器（OPEN/ALLOWLIST 由 Api.poolToChoices 单一决策；调用前已排除锁定态）
+            val choices = Api.poolToChoices(pool, cliDefaultAvailable())
+            modelChoices = choices.map { it.value }
+            modelLabels = choices.map { it.label }
+        } else if (serverModels.isNotEmpty()) {
+            modelChoices = listOfNotNull(cliDefault) + serverModels.map { it.model }
+            modelLabels = listOfNotNull(cliDefaultLabel) + serverModels.map { it.displayName }
         } else {
-            modelChoices = modelPresets
-            modelLabels = modelPresets.map { it.removePrefix("kimi-code/") }
+            modelChoices = listOfNotNull(cliDefault) + modelPresets
+            modelLabels = listOfNotNull(cliDefaultLabel) + modelPresets.map { it.removePrefix("kimi-code/") }
         }
-        if (current.isNotEmpty() && current !in modelChoices) {
+        // 兜底：已选模型被后端过滤/不在列表时不静默切换——保留当前值并标「自定义」警示
+        val filteredOut = current.isNotEmpty() && current !in modelChoices
+        if (filteredOut) {
             modelChoices = modelChoices + current
-            modelLabels = modelLabels + current
+            modelLabels = modelLabels + "自定义（$current）"
         }
+        tvModelWarn.visibility = if (filteredOut && pool != null) View.VISIBLE else View.GONE
         spinnerModel.adapter = ArrayAdapter(
             this,
             android.R.layout.simple_spinner_dropdown_item,
@@ -753,24 +995,166 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
         spinnerModel.setSelection(modelChoices.indexOf(current).coerceAtLeast(0))
     }
 
-    /** 进会话拉取服务端模型列表：成功则替换模式栏模型下拉；失败/为空静默回退 4 个预置 */
+    /** 「跟随 CLI 默认」是否可用：官方 kimi 主机不提供（模型必填） */
+    private fun cliDefaultAvailable(): Boolean = serverType != "kimi"
+
+    /** 进会话拉取模型数据源：账本模型池（GET /api/v1/model-pool）优先；
+     *  池端点不可用（旧账本 404/网络）回落桥 /models；OPEN 空池同样回落。
+     *  两路皆空 → 「跟随 CLI 默认」可用态（不锁死、可发送、model 传空）。
+     *  仅 ALLOWLIST 零 enabled（白名单为空）才禁用选择器并提示锁定。 */
     private fun loadModels() {
+        val gen = nextModelLoadGeneration()
+        // 缓存代数独立于 Activity 代数：两个计数器各自递增，混用会让过期结果在数值偶然
+        // 相等时写进当前缓存（跨 Activity/跨用例污染）。入缓存必须用启动时捕获的缓存代数。
+        val cacheGen = Api.ModelPoolCache.generation
+        // 账本基址在主线程捕获后传入：Api.inboxBaseUrl 是全局可变值，后台线程排队期间可能
+        // 被别的页面/下一个用例改写，启动时读到的才是本页真正要访问的账本。
+        val poolBaseUrl = Api.inboxBaseUrl
+        Thread {
+            // 1) 账本模型池（realm 绑定过滤；revision+policy_version 缓存比对）
+            val pool = try {
+                Api.fetchModelPoolForDevice(poolBaseUrl)
+            } catch (e: Exception) {
+                null
+            }
+            if (!isModelLoadCurrent(gen)) return@Thread  // 过期：本页已销毁/已重载
+            if (pool != null) {
+                // ③ 拒绝/锁定：仅 ALLOWLIST 白名单为空才锁选择器（其余空池一律回落，不锁死）
+                if (Api.poolToChoices(pool, cliDefaultAvailable()).isEmpty() && pool.isAllowlist()) {
+                    handler.post {
+                        if (!isModelLoadCurrent(gen)) return@post
+                        poolSourceActive = false
+                        disableModelSelector("模型池已锁定（白名单为空）")
+                    }
+                    return@Thread
+                }
+                // ① OPEN 空池：无清单可展示 → 回落桥 /models（declared 池非空时直接用池）
+                if (pool.models.isEmpty() && !pool.isAllowlist()) {
+                    loadModelsFromBridge(gen)
+                    return@Thread
+                }
+                val unchanged = Api.ModelPoolCache.store(pool, cacheGen)
+                if (!isModelLoadCurrent(gen)) return@Thread  // 过期：入库结果被 reset 丢弃，不再 post
+                handler.post {
+                    if (!isModelLoadCurrent(gen)) return@post
+                    poolSourceActive = true
+                    poolPolicyMode = pool.policyMode
+                    modelSelectorLocked = false
+                    serverModels = pool.forSelector(sessionOrigin, hostBackend).toModelItems()
+                    suppressProfileCallbacks = true
+                    if (unchanged) {
+                        // revision 与 policy_version 均未变：只校准选中项，不重建下拉（保留用户当前选择）
+                        syncModelSelection()
+                    } else {
+                        refreshModelChoices()
+                    }
+                    suppressProfileCallbacks = false
+                    updateContextView()
+                }
+                return@Thread
+            }
+            loadModelsFromBridge(gen)
+        }.start()
+    }
+
+    /** 2) 回落桥 /models（旧桥/旧账本兼容、OPEN 空池回落）；两路皆空 → 「跟随 CLI 默认」可用态 */
+    private fun loadModelsFromBridge(gen: Long = nextModelLoadGeneration()) {
         Thread {
             try {
                 val models = Api.listModels(server(), token())
-                if (models.isEmpty()) return@Thread
+                if (!isModelLoadCurrent(gen)) return@Thread  // 过期：本页已销毁/已重载
                 handler.post {
-                    serverModels = models
-                    suppressProfileCallbacks = true
-                    refreshModelChoices()
-                    suppressProfileCallbacks = false
-                    // 当前模型的 max_context_size 已可用，刷新上下文上限显示
-                    updateContextView()
+                    if (!isModelLoadCurrent(gen)) return@post
+                    if (models.isEmpty()) {
+                        applyCliDefaultOnlyState()
+                    } else {
+                        poolSourceActive = false
+                        modelSelectorLocked = false
+                        serverModels = models
+                        suppressProfileCallbacks = true
+                        refreshModelChoices()
+                        suppressProfileCallbacks = false
+                        updateContextView()
+                    }
                 }
             } catch (e: Exception) {
-                // 旧服务端无此接口/网络抖动：静默回退预置
+                // 桥 /models 也失败：不锁死，回落「跟随 CLI 默认」可用态
+                handler.post {
+                    if (!isModelLoadCurrent(gen)) return@post
+                    applyCliDefaultOnlyState()
+                }
             }
         }.start()
+    }
+
+    /** 两路皆空的可用态：桥主机仅「跟随 CLI 默认」一项（model 传空、可发送、不锁死）；
+     *  官方 kimi 主机模型必填，无 CLI 默认路由可落 → 维持锁定提示 */
+    private fun applyCliDefaultOnlyState() {
+        if (!cliDefaultAvailable()) {
+            disableModelSelector("模型列表拉取失败，已锁定当前模型")
+            return
+        }
+        poolSourceActive = false
+        modelSelectorLocked = false
+        serverModels = emptyList()
+        suppressProfileCallbacks = true
+        modelChoices = listOf(Api.MODEL_CLI_DEFAULT)
+        modelLabels = listOf(Api.MODEL_CLI_DEFAULT_LABEL)
+        spinnerModel.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            modelLabels
+        )
+        spinnerModel.setSelection(0)
+        spinnerModel.isEnabled = true
+        suppressProfileCallbacks = false
+        updateContextView()
+    }
+
+    /** 选择器降级：只保留当前真值一项并禁用切换（profile.model 为空时桥主机显示「跟随 CLI 默认」） */
+    private fun disableModelSelector(reason: String) {
+        modelSelectorLocked = true
+        val current = profile?.model.orEmpty()
+        val label = current.ifEmpty {
+            if (serverType == "kimi") current else Api.MODEL_CLI_DEFAULT_LABEL
+        }
+        suppressProfileCallbacks = true
+        modelChoices = listOf(current)
+        modelLabels = listOf(label.ifEmpty { current })
+        spinnerModel.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            modelLabels
+        )
+        spinnerModel.setSelection(0)
+        spinnerModel.isEnabled = false
+        suppressProfileCallbacks = false
+        Toast.makeText(this, reason, Toast.LENGTH_LONG).show()
+    }
+
+    /** 锁定态下按当前 serverType 重挂标签（不解除锁定、不弹提示）；
+     *  用于 meta 晚到把 kimi 占位标签纠正为 claude 的「跟随 CLI 默认」。 */
+    private fun relabelLockedSelector() {
+        val current = profile?.model.orEmpty()
+        val label = current.ifEmpty {
+            if (serverType == "kimi") current else Api.MODEL_CLI_DEFAULT_LABEL
+        }
+        modelChoices = listOf(current)
+        modelLabels = listOf(label.ifEmpty { current })
+        spinnerModel.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            modelLabels
+        )
+        spinnerModel.setSelection(0)
+        spinnerModel.isEnabled = false
+    }
+
+    /** revision 未变时只校准选中项，不重建 adapter */
+    private fun syncModelSelection() {
+        val current = profile?.model.orEmpty()
+        val idx = modelChoices.indexOf(current)
+        if (idx >= 0) spinnerModel.setSelection(idx)
     }
 
     /** 常驻概要条；计划/Swarm/目标激活时高亮提示 */
@@ -778,15 +1162,30 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
         val parts = ArrayList<String>()
         if (p.planMode) parts.add("计划模式")
         if (p.swarmMode) parts.add("Swarm")
+        // 服务端值未知（旧桥无字段/从未记录）时回落本机档案默认值，并以「默认」弱化标注；
+        // 服务端值就位前（详情请求未返回）不标注，避免旧桥被误标
+        val permFromDefault = serverTruthLoaded && serverPermissionMode.isEmpty()
+        val modelFromDefault = serverTruthLoaded && serverModel.isEmpty()
         parts.add(
-            when (p.permissionMode) {
-                "auto" -> "权限·完全放权（危险）"
-                "yolo" -> "权限·常规自动"
-                "manual" -> "权限·每步确认"
-                else -> "权限·${p.permissionMode}"
-            }
+            ModeTruth.summaryWithDefault(
+                when (p.permissionMode) {
+                    "auto" -> "权限·完全放权（危险）"
+                    "yolo" -> "权限·常规自动"
+                    "manual" -> "权限·每步确认"
+                    else -> "权限·${p.permissionMode}"
+                } + if (p.planMode) "（计划接管）" else "",
+                permFromDefault
+            )
         )
-        parts.add(p.model.removePrefix("kimi-code/").ifEmpty { "默认模型" })
+        parts.add(
+            ModeTruth.summaryWithDefault(
+                p.model.removePrefix("kimi-code/").ifEmpty {
+                    // 未选模型：桥主机 CLI 走自身默认路由，如实标注（全局默认 k3 只对官方 kimi 主机生效）
+                    if (serverType == "kimi") "默认模型" else "默认（CLI 自动路由）"
+                },
+                modelFromDefault && p.model.isNotEmpty()
+            )
+        )
         if (p.goalObjective.isNotEmpty()) parts.add("目标中")
         tvModeSummary.text = parts.joinToString(" · ")
         val highlight = p.planMode || p.swarmMode || p.goalObjective.isNotEmpty()
@@ -797,6 +1196,7 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
     // ---------- 历史消息 ----------
 
     private fun loadHistory() {
+        val kpiRec = KpiRecorder.begin("poll", "history", 0L)
         Thread {
             try {
                 val page = Api.getMessages(server(), token(), sessionId)
@@ -829,16 +1229,29 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
                 }
                 handler.post {
                     Log.d(TAG, "reconcile: history=${history.size} queued=${pq?.queued?.size ?: -1} active=${pq?.active?.text?.take(30)} pendingEcho=${pendingLocal.size}")
-                    if (turnActive) {
+                    // 闲→忙对称检测（2026-11-28 owner 实证"打开的对话看不到回复"）：
+                    // 外部启动的 turn（CLI/cron/他端）无 WS 事件，靠轮询队列发现；
+                    // 本轮不 early-return，走全量刷新让已有回复立即上屏
+                    var justActivated = false
+                    if (!turnActive && pq != null && (pq.active != null || pq.queued.isNotEmpty())) {
+                        turnActive = true
+                        justActivated = true
+                        showStatus("工作中…")
+                        startHistoryPoll()
+                    }
+                    if (turnActive && !justActivated && historyFirstLoaded && !forceFullRender) {
                         // busy 轮询的 turn 完成兜底检测（v0.37.2 订阅中途加入收不到 turn.upsert）：
                         // active 消失且队列清空 → busy 已结束，落到下面统一刷新
                         if (pq != null && pq.active == null && pq.queued.isEmpty()) {
                             turnActive = false
+                            cancelStreamRefresh()
                             textFrames.clear()
                             streamingIndex = -1
                             hideStatus()
                         } else {
-                            // 流式进行中不覆盖，仅同步"执行中"标记，等 turn 结束后统一刷新
+                            // busy 轮询轮：禁止全量重渲（大会话 busy 时 setAll 全量重建 + Markwon 渲染会把
+                            // 首屏渲染饿死）。本轮不触碰列表（不 setAll/不派发通知），仅同步"执行中"标记；
+                            // turn 结束（上方分支）落到下面统一刷新一次性出屏。
                             markActiveEcho(pq?.active?.text)
                             return@post
                         }
@@ -864,6 +1277,7 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
                                     p.queued = false
                                     p.active = true
                                     p.undelivered = false
+                                    p.awaitingTurn = false
                                     Log.d(TAG, "echo ${p.id} 执行中: ${p.text.take(30)}")
                                 }
                             }
@@ -880,17 +1294,37 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
                         // 兜底（上游 bug #3127：幻影 busy 下排队 prompt 被服务端静默丢弃）：
                         // 既不在历史也不在服务端队列、且已存在超过 60s → 标记"未送达"，不再显示"排队中"；
                         // POST 在途（<60s）正常保留；active 执行中的消息不标"未送达"。
-                        // queued-* 气泡每轮按队列重建，队列与历史都没有即自然消失
+                        // queued-* 气泡每轮按队列重建，队列与历史都没有即自然消失。
+                        // 语义修正（#3127）：60s 后未确认≠真丢——服务端 turn 运行期间新 prompt 进的是
+                        // 对外不可见队列，turn 结束会自动执行。故仅当会话空闲（无 active/queued）才标
+                        // "未送达"（那才是真丢）；会话 busy 时改标"排队中（当前任务完成后自动执行）"，
+                        // 不清除该本地回显。
                         val now = System.currentTimeMillis()
+                        val sessionBusy = pq.active != null || pq.queued.isNotEmpty()
                         pendingLocal.forEach { p ->
                             if (!p.active && p.timeMillis > 0L && now - p.timeMillis > 60_000) {
-                                p.queued = false
-                                p.undelivered = true
-                                Log.d(TAG, "echo ${p.id} 未送达(>60s 不在历史/队列): ${p.text.take(30)}")
+                                if (sessionBusy) {
+                                    p.queued = false
+                                    p.awaitingTurn = true
+                                    p.undelivered = false
+                                    Log.d(TAG, "echo ${p.id} 排队中(等当前任务完成, >60s 在不可见队列): ${p.text.take(30)}")
+                                } else {
+                                    p.queued = false
+                                    p.awaitingTurn = false
+                                    p.undelivered = true
+                                    Log.d(TAG, "echo ${p.id} 未送达(>60s 不在历史/队列且会话空闲): ${p.text.take(30)}")
+                                }
                             }
                         }
                         pq.queued.forEachIndexed { i, q ->
-                            queuedMsgs.add(ChatMsg("queued-$i", "user", q.text, queued = true, timeMillis = parseIso(q.createdAt)))
+                            queuedMsgs.add(
+                                ChatMsg(
+                                    "queued-$i", "user", q.text,
+                                    queued = true,
+                                    timeMillis = parseIso(q.createdAt),
+                                    queuedPromptId = q.id
+                                )
+                            )
                         }
                     }
                     pendingLocal.forEach { p ->
@@ -902,11 +1336,43 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
                     // earlierHistory（before_id 翻页加载的更早消息）前插合并：时间戳更早，
                     // 排序后自然排在最前；与最新页按 id 去重（防 before_id 边界重叠）
                     val latestIds = history.mapTo(HashSet()) { it.id }
-                    val allHistory = earlierHistory.filter { it.id !in latestIds } + history
-                    val msgs = (allHistory.map {
+                    val latestTexts = history.mapTo(HashSet()) { it.text.trim() }
+                    // FIX-NATIVE-WIRE-A：WS 帧与历史拼接处按消息 id（及同文本）去重；
+                    // native 双 404（orderingReliable=false）时 WS 帧缓存是唯一消息来源，
+                    // 帧无时间戳 → 保留到达序（LinkedHashMap），UI 标"顺序可能不准"
+                    val wsFrameMsgs = if (!page.orderingReliable) wsFrameCache.mapNotNull { (frameId, text) ->
+                        val t = text.trim()
+                        if (t.isEmpty() || t in latestTexts) null
+                        else HistoryMessage("wsframe-$frameId", "assistant", text)
+                    } else emptyList()
+                    val allHistory = earlierHistory.filter { it.id !in latestIds } + history + wsFrameMsgs
+                    // FIX-HIST-DUP：native kimi-code wire.jsonl 中同一 user 消息落盘两次
+                    // （turn.prompt 与 append_message 各一条，同文本不同 id），id 去重拦不住。
+                    // 与桌面 WireHistory.kt dupByText 同思路：合并后列表做相邻同 role+同 trim
+                    // 文本去重（保第一条）；工具卡（role "tool"）豁免。仅作用于最终进入列表的
+                    // history，不影响 latestIds/latestTexts/wsFrameMsgs 去重与 queued/pendingLocal 回显路径。
+                    val dedupedHistory = ArrayList<HistoryMessage>(allHistory.size)
+                    for (m in allHistory) {
+                        if (m.role != "tool" && dedupedHistory.isNotEmpty()) {
+                            val prev = dedupedHistory.last()
+                            if (prev.role == m.role && prev.text.trim() == m.text.trim()) continue
+                        }
+                        dedupedHistory.add(m)
+                    }
+                    val msgs = (dedupedHistory.map {
                         ChatMsg(it.id, it.role, it.text, timeMillis = parseIso(it.createdAt), imageFileId = it.imageFileId)
                     } + queuedMsgs + pendingLocal)
                         .sortedWith(compareBy({ it.timeMillis <= 0L }, { it.timeMillis }))
+                    // 内容指纹：无变化（且非首次/非前插刷新）则跳过 setAll 与滚动逻辑，避免轮询整表重绘。
+                    // 附加 size 校验：流式/工具/错误气泡等瞬态条目在列表中时指纹不覆盖它们，尺寸不同一律照常刷新
+                    val fingerprint = msgs.joinToString("|") {
+                        "${it.id}:${it.role}:${it.text.length}:${it.text.hashCode()}:${it.imageFileId}:${it.queued}:${it.active}:${it.undelivered}:${it.awaitingTurn}"
+                    }
+                    if (!needInitialScrollToBottom && !keepScrollOnNextRefresh &&
+                        fingerprint == lastHistoryFingerprint && messages.size == msgs.size
+                    ) {
+                        return@post
+                    }
                     toolItems.clear()
                     // setAll 前记录阅读锚点：首可见项消息 id + 其 view 距列表顶偏移，
                     // 用户不在底部时刷新后据此恢复位置（前插翻页也不漂）
@@ -915,13 +1381,32 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
                     val anchorId = messages.getOrNull(anchorPos)?.id
                     val anchorOffset = if (anchorPos >= 0) lm.findViewByPosition(anchorPos)?.top ?: 0 else 0
                     val atBottom = isNearBottom()
+                    KpiRecorder.markApplied(kpiRec)
                     adapter.setAll(msgs)
+                    // 顺序诚实标注：仅 native 双 404 且确有 WS 帧兜底时显示；服务端有序（9102 桥）恒隐藏
+                    tvOrderBadge.visibility =
+                        if (!page.orderingReliable && wsFrameMsgs.isNotEmpty()) View.VISIBLE else View.GONE
+                    KpiRecorder.markRendered("poll", "history")
+                    lastHistoryFingerprint = fingerprint
+                    historyFirstLoaded = true
+                    forceFullRender = false
+                    updateLoadEarlierView() // 历史调和后 hiddenCount 可能变化（首屏窗口外仍有已加载消息）
                     when {
                         // 首次进入会话：无条件滚到底，规避首帧 scrollToPosition 与首布局竞态落空后用户被钉在顶部
                         needInitialScrollToBottom -> {
                             needInitialScrollToBottom = false
+                            busyFirstRenderDone = true
                             scrollToBottom()
                         }
+                        // busy 首刷（进入 busy 大会话/闲→忙当轮，窗口只露尾部）：滚到底展示最新内容
+                        turnActive && !busyFirstRenderDone && adapter.hiddenCount() > 0 -> {
+                            busyFirstRenderDone = true
+                            // FIX-SCROLL-ANCHOR（2026-12-07 owner 实证）：1.1.21 busy 重构引入的
+                            // 无守卫滚底点——用户上滑读历史时被 15s 轮询拉回底部打断阅读；
+                            // 补 isNearBottom 守卫，上滑阅读时不打断
+                            if (isNearBottom()) scrollToBottom()
+                        }
+                        // 闲→忙当轮（justActivated）：若用户本就在底部，跟随滚到底看最新回复
                         keepScrollOnNextRefresh -> {
                             // 「加载更早消息」触发的前插刷新：保持当前阅读位置，不跳到底部
                             keepScrollOnNextRefresh = false
@@ -955,7 +1440,9 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
         } else {
             tvLoadEarlier.text = "加载更早消息"
             tvLoadEarlier.isEnabled = true
-            tvLoadEarlier.visibility = if (hasMoreHistory) View.VISIBLE else View.GONE
+            // 有更早分页（hasMoreHistory）或已加载但未显示（首屏窗口外）的消息时都提供入口
+            tvLoadEarlier.visibility =
+                if (hasMoreHistory || adapter.hiddenCount() > 0) View.VISIBLE else View.GONE
         }
     }
 
@@ -964,6 +1451,13 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
      *  排队/执行中/未送达气泡由 loadHistory 统一调和，不受影响 */
     private fun loadEarlierHistory() {
         if (loadingEarlier) return
+        // 首屏只渲染了最近 INITIAL_WINDOW_SIZE 条：已加载但未显示的更早消息先按窗口步进展开，
+        // 不发起网络分页；窗口已全部显示后才向服务端翻页
+        if (adapter.expandWindow() > 0) {
+            keepScrollOnNextRefresh = true
+            updateLoadEarlierView()
+            return
+        }
         val before = oldestHistoryRawId ?: return
         loadingEarlier = true
         updateLoadEarlierView()
@@ -986,7 +1480,10 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
                     }
                     if (page.items.isNotEmpty()) {
                         // 统一走 loadHistory 的排序/排队气泡调和逻辑做前插刷新，保持滚动位置
+                        // 先展开窗口容纳新拉到的页，否则 setAll 仍只露尾部 INITIAL_WINDOW_SIZE 条
+                        adapter.expandWindow(page.items.size)
                         keepScrollOnNextRefresh = true
+                        forceFullRender = true
                         loadHistory()
                     }
                 }
@@ -1014,32 +1511,82 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
                 p.queued = false
                 p.active = true
                 p.undelivered = false
+                p.awaitingTurn = false
                 val idx = messages.indexOfFirst { it.id == p.id }
                 if (idx >= 0) adapter.notifyItemChanged(idx)
             }
         }
     }
 
-    // ---------- 历史轮询 ----------
+    // ---------- 历史轮询（AND-RT-06：WS 正常零轮询，断连兜底自适应退避） ----------
+    // 2026-11-28 修订：上述零轮询仅适用 bridge 会话；native 会话 WS 对 turn 静默
+    // （外部启动的 turn 无事件），保持低频轮询——忙 15s 跟进回复，闲 30s 发现外部 turn。
 
-    /** 前台常驻轮询：busy 时 15s、空闲时 60s，onPause 停止。
-     *  busy 轮询：v0.37.2 起 turn 进行中才订阅的客户端收不到 transcript.ops，
-     *  靠轮询让进行中的 turn 完成后 15s 内可见回复，不再依赖收不到的 turn.upsert；
-     *  空闲轮询：WS 稳定后徽标状态（排队/执行中/未送达）不再刷新会冻结，靠 60s 兜底调和。 */
+    /** WS 订阅健康：onOpen（subscribe_v2 ack OK）置真，onClosed 置假；degraded 由管理器探测决定 */
+    @Volatile private var wsLive = false
+    /** 兜底轮询连续次数：5s 起步自适应退避，封顶 15s；WS 恢复后归零 */
+    private var fallbackPollRuns = 0
+    /** 会话归属（"native"/"bridge"/""）：native 时 WS 健康也保持低频轮询 */
+    private var sessionOrigin: String = ""
+
+    private fun wsHealthy(): Boolean =
+        wsLive && !(application as CotykApp).connectionManager.isSessionDegraded(server(), sessionId)
+
+    /** 兜底轮询：WS 断/重连中/degraded 时启用；native 会话无视 WS 健康保持低频轮询 */
     private val historyPoll = object : Runnable {
         override fun run() {
+            KpiRecorder.onPoll(sessionId)
             loadHistory()
-            handler.postDelayed(this, if (turnActive) 15_000 else 60_000)
+            scheduleNextHistoryPoll()
         }
+    }
+
+    private fun scheduleNextHistoryPoll() {
+        if (wsHealthy()) {
+            if (sessionOrigin != "native") return // bridge 会话零轮询（AND-RT-06 原设计）
+            handler.postDelayed(historyPoll, if (turnActive) 15_000L else 30_000L)
+            return
+        }
+        fallbackPollRuns++
+        handler.postDelayed(historyPoll, fallbackDelayMs(fallbackPollRuns))
     }
 
     private fun startHistoryPoll() {
         handler.removeCallbacks(historyPoll) // 防止叠加定时器
-        handler.postDelayed(historyPoll, if (turnActive) 15_000 else 60_000)
+        scheduleNextHistoryPoll()
     }
 
     private fun stopHistoryPoll() {
         handler.removeCallbacks(historyPoll)
+    }
+
+    // ---------- 息屏降级短轮询（AND-RT-06B） ----------
+    // Push 通道裁决为 DEGRADED_POLL 且 FGS 存活（turn 进行中）时，息屏也保 15s 固定短轮询，
+    // 兜住审批/问答/工作区变更的送达；每次息屏时段封顶 BG_POLL_MAX_RUNS 次，防止无限耗电。
+
+    private var bgPollRuns = 0
+    private val bgPoll = object : Runnable {
+        override fun run() {
+            KpiRecorder.onPoll(sessionId)
+            loadHistory()
+            pollApprovals()
+            pollQuestions()
+            bgPollRuns++
+            if (bgPollRuns <= BG_POLL_MAX_RUNS) handler.postDelayed(this, BG_POLL_INTERVAL_MS)
+        }
+    }
+
+    private fun startBgPollIfDegraded() {
+        if (PushChannelManager.channel(this) != PushChannelManager.Channel.DEGRADED_POLL) return
+        if (!ConversationForegroundService.isRunning()) return // 无 turn 进行中不值得息屏轮询
+        if (wsHealthy()) return // WS 还活着，FGS 已兜住，无需短轮询
+        handler.removeCallbacks(bgPoll)
+        bgPollRuns = 0
+        handler.postDelayed(bgPoll, BG_POLL_INTERVAL_MS)
+    }
+
+    private fun stopBgPoll() {
+        handler.removeCallbacks(bgPoll)
     }
 
     // ---------- 图片选择与上传（图文消息） ----------
@@ -1133,7 +1680,7 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
 
     // ---------- 发送 ----------
 
-    private fun sendCurrentText() {
+    private fun sendCurrentText(onSent: ((String, String) -> Unit)? = null) {
         if (imageUploading) {
             Toast.makeText(this, "图片仍在上传中，请稍候", Toast.LENGTH_SHORT).show()
             return
@@ -1146,6 +1693,30 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
         Prefs.saveDraft(this, sessionId, "")
         // 斜杠命令拦截：未命中的 / 开头文本按普通 prompt 发送（与官方一致）
         if (text.startsWith("/") && handleSlash(text)) return
+        // 漂移确认（bridge-mode-truth）：选择器当前值 ≠ 服务端记录的该会话上次值（且服务端值非空）时
+        // 先确认再发；服务端值未知（旧桥无字段）不弹，整体回落现状行为
+        val current = currentModes()
+        if (ModeTruth.permissionDrift(current.permissionMode, serverPermissionMode) ||
+            ModeTruth.modelDrift(current.model, serverModel)
+        ) {
+            AlertDialog.Builder(this)
+                .setTitle("运行方式有变化")
+                .setMessage(
+                    ModeTruth.driftMessage(
+                        serverPermissionMode, current.permissionMode,
+                        serverModel, current.model
+                    )
+                )
+                .setPositiveButton("仍要发送") { _, _ -> dispatchPrompt(text, imageId, onSent) }
+                .setNegativeButton("取消", null)
+                .show()
+            return
+        }
+        dispatchPrompt(text, imageId, onSent)
+    }
+
+    /** 漂移确认通过（或无漂移）后的实际发送：乐观回显 + POST prompt + 下一轮刷新对齐服务端真值 */
+    private fun dispatchPrompt(text: String, imageId: String?, onSent: ((String, String) -> Unit)?) {
         val local = ChatMsg(
             "local-" + System.currentTimeMillis(), "user", text,
             timeMillis = System.currentTimeMillis(),
@@ -1158,17 +1729,33 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
         showStatus("正在思考…")
         Thread {
             try {
-                val status = Api.sendPrompt(server(), token(), sessionId, text, Prefs.model(this@ChatActivity), profile, imageId)
+                // 桥主机（claude/codex）无会话级模型时不下发全局默认 k3：model 留空让 bridge 省略
+                // --model 参数，CLI 走自身默认路由（auto:cc-main / auto:codex）；官方 kimi 主机维持全局默认
+                val effectiveModel = if (serverType == "kimi") Prefs.model(this@ChatActivity) else profile?.model.orEmpty()
+                val status = Api.sendPrompt(server(), token(), sessionId, text, effectiveModel, profile, imageId)
+                // 发送成功后服务端已记录本次运行值：下一轮刷新自然拿到新值（不在本地手动改写 serverXxx）
+                refreshSessionTruth()
                 handler.post {
                     if (status == "queued") {
                         showStatus("排队中，等待当前任务完成…")
                         adapter.markQueued(local.id)
                     }
+                    onSent?.invoke(status, text)
                 }
             } catch (e: ApiException) {
-                handler.post {
-                    removePendingEcho(local)
-                    handleApiError(e)
+                if (Api.isModelRejected(e)) {
+                    // 模型池拒绝（MODEL_NOT_ALLOWED/MODEL_DISABLED）：明确提示+自动刷新池
+                    // +选择器回默认；不静默换模型重发
+                    handler.post {
+                        removePendingEcho(local)
+                        hideStatus()
+                        onModelRejected()
+                    }
+                } else {
+                    handler.post {
+                        removePendingEcho(local)
+                        handleApiError(e)
+                    }
                 }
             } catch (e: Exception) {
                 handler.post {
@@ -1178,6 +1765,59 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
                 }
             }
         }.start()
+    }
+
+    /** 实时注入仍先走普通发送；确认已排队后，再按文本找到刚入队的 prompt */
+    private fun steerCurrentText() {
+        sendCurrentText { status, text ->
+            if (status == "queued") {
+                handler.postDelayed({ steerLatestQueuedPrompt(text) }, 300)
+            } else {
+                // 等待发送期间当前 turn 已结束：消息直接执行，无需再注入
+                loadHistory()
+            }
+        }
+    }
+
+    /** 同文本重复排队时取 created_at 最新的一条；查不到/无 id 统一走保留排队提示 */
+    private fun steerLatestQueuedPrompt(text: String) {
+        Thread {
+            val prompt = try {
+                Api.listQueuedPrompts(server(), token(), sessionId).queued
+                    .filter { it.text.trim() == text.trim() }
+                    .maxByOrNull { parseIso(it.createdAt) }
+            } catch (e: Exception) {
+                null
+            }
+            handler.post { steerQueuedPrompt(prompt?.id.orEmpty()) }
+        }.start()
+    }
+
+    /** 注入只移动 queued prompt，不调用 abort；失败不得删除本地或服务端排队消息 */
+    private fun steerQueuedPrompt(promptId: String) {
+        if (promptId.isEmpty()) {
+            showSteerFallback()
+            return
+        }
+        Thread {
+            val steered = try {
+                Api.steerPrompt(server(), token(), sessionId, promptId)
+            } catch (e: Exception) {
+                false
+            }
+            handler.post {
+                if (steered) {
+                    Toast.makeText(this, "已注入当前轮", Toast.LENGTH_SHORT).show()
+                    loadHistory()
+                } else {
+                    showSteerFallback()
+                }
+            }
+        }.start()
+    }
+
+    private fun showSteerFallback() {
+        Toast.makeText(this, "该后端不支持实时注入，已保留排队", Toast.LENGTH_LONG).show()
     }
 
     /** 发送失败撤回乐观回显：从 pendingLocal 与列表中移除，并修正工具条目下标 */
@@ -1281,9 +1921,7 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
                     renameSession(newTitle)
                 }
             }
-            "/abort", "/stop" -> runSessionAction("abort") {
-                Toast.makeText(this, "已发送中止指令", Toast.LENGTH_SHORT).show()
-            }
+            "/abort", "/stop" -> abortTurn() // 走 abort→cancel 回退的统一中止路径（斜杠直打 :abort 在 2.7.0 native 下 404）
             "/new" -> createSessionFromSlash()
             "/help" -> showSlashHelp()
             else -> return false
@@ -1392,15 +2030,23 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
         })
     }
 
-    /** /rename（/title）：POST /sessions/{id}/profile 顶层 title 字段改名，成功同步顶部标题 */
+    /** /rename（/title）：优先 PATCH /sessions/{id}/title（bridge-pin 显式命名=锁定，
+     *  CLI 改 native 标题后 app 不跟随）；旧桥无端点（404/unsupported action）回退
+     *  POST /sessions/{id}/profile 顶层 title。成功同步顶部标题。 */
     private fun renameSession(newTitle: String) {
         showStatus("重命名会话…")
         Thread {
             try {
-                Api.renameSession(server(), token(), sessionId, newTitle)
+                try {
+                    Api.patchSessionTitle(server(), token(), sessionId, newTitle)
+                } catch (e: ApiException) {
+                    if (!Api.isRouteUnsupported(e)) throw e
+                    Api.renameSession(server(), token(), sessionId, newTitle)
+                }
                 handler.post {
                     hideStatus()
                     tvTitle.text = newTitle
+                    sessionTitle = newTitle
                     Toast.makeText(this, "已重命名为「$newTitle」", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: ApiException) {
@@ -1475,193 +2121,32 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
             .show()
     }
 
-    // ---------- 语音输入 ----------
-
-    private fun setupVoice() {
-        if (!Prefs.voiceEnabled(this)) {
-            btnMic.visibility = View.GONE
-            return
-        }
-        val onnxOk = onnxOfflineReady()
-        val sysOk = SpeechRecognizer.isRecognitionAvailable(this)
-        val usable = when (Prefs.voiceEngine(this)) {
-            // onnx 强制模式保留入口：模型未下载时点击提示去设置页下载
-            "onnx" -> true
-            "system" -> sysOk
-            else -> onnxOk || sysOk
-        }
-        if (!usable) {
-            btnMic.visibility = View.GONE
-            return
-        }
-        btnMic.setOnClickListener {
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
-            } else {
-                toggleListening()
-            }
-        }
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_RECORD_AUDIO) {
-            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                toggleListening()
-            } else {
-                Toast.makeText(this, "没有录音权限，无法使用语音输入", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    /** 麦克风按钮入口：离线识别进行中再点一次表示说完了（冲刷出最终结果），否则按引擎设置启动 */
-    private fun toggleListening() {
-        if (onnxListening) {
-            onnxListening = false
-            btnMic.alpha = 1f
-            speechOnnx?.stop() // 剩余音频冲刷后的尾段结果仍走 onResult 回调
-            hideStatus()
-            return
-        }
-        // onnx 强制模式模型/引擎未下载：提示去设置页；auto 模式则由 useOnnxEngine 静默回退系统识别
-        if (Prefs.voiceEngine(this) == "onnx" && !onnxOfflineReady()) {
-            Toast.makeText(this, "离线模型/引擎未下载，请先到设置页下载", Toast.LENGTH_LONG).show()
-            return
-        }
-        if (useOnnxEngine()) startOnnxListening() else startListening()
-    }
-
-    /** 离线语音就绪：模型 4 件套 + 原生引擎 4 个 .so 均已下载（引擎缺失与模型缺失同等处理） */
-    private fun onnxOfflineReady(): Boolean =
-        SpeechOnnx.isModelAvailable(this) && NativeEngine.isEngineAvailable(this)
-
-    /** 引擎决策：onnx 强制离线（模型/引擎缺失返回 false）；system 强制系统；auto 离线优先 */
-    private fun useOnnxEngine(): Boolean {
-        return when (Prefs.voiceEngine(this)) {
-            "system" -> false
-            "onnx" -> onnxOfflineReady()
-            else -> onnxOfflineReady()
-        }
-    }
-
-    // ---------- 离线识别（sherpa-onnx） ----------
-
-    private fun startOnnxListening() {
-        val engine = speechOnnx ?: SpeechOnnx(this).also { speechOnnx = it }
-        if (engine.isReady) {
-            beginOnnxSession(engine)
-            return
-        }
-        if (onnxInitializing) return
-        onnxInitializing = true
-        showStatus("正在加载离线语音模型…")
-        Thread {
-            val ok = engine.init()
-            handler.post {
-                onnxInitializing = false
-                hideStatus()
-                if (ok) {
-                    beginOnnxSession(engine)
-                } else {
-                    // 初始化失败回退系统识别（onnx 强制模式除外）
-                    speechOnnx?.release()
-                    speechOnnx = null
-                    if (Prefs.voiceEngine(this) != "onnx" && SpeechRecognizer.isRecognitionAvailable(this)) {
-                        Toast.makeText(this, "离线模型不可用，已回退系统识别", Toast.LENGTH_SHORT).show()
-                        startListening()
-                    } else {
-                        Toast.makeText(this, "离线语音模型不可用", Toast.LENGTH_SHORT).show()
-                    }
-                }
-            }
-        }.start()
-    }
-
-    private fun beginOnnxSession(engine: SpeechOnnx) {
-        val ok = engine.start(object : SpeechOnnx.Callback {
-            override fun onPartial(text: String) {
-                showStatus("识别中：$text")
-            }
-
-            override fun onResult(text: String) {
-                hideStatus()
-                if (text.isNotEmpty()) appendToInput(text)
-            }
-
-            override fun onError(msg: String) {
-                onnxListening = false
-                btnMic.alpha = 1f
-                hideStatus()
-                Toast.makeText(this@ChatActivity, msg, Toast.LENGTH_SHORT).show()
-            }
-        })
-        if (ok) {
-            onnxListening = true
-            btnMic.alpha = 0.4f
-            Toast.makeText(this, "请说话…（说完再点一次麦克风）", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    // ---------- 系统识别（回退路径） ----------
-
-    private fun startListening() {
-        if (speechRecognizer == null) {
-            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
-            speechRecognizer?.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    btnMic.alpha = 0.4f
-                    Toast.makeText(this@ChatActivity, "请说话…", Toast.LENGTH_SHORT).show()
-                }
-
-                override fun onResults(results: Bundle?) {
-                    btnMic.alpha = 1f
-                    val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val text = list?.firstOrNull().orEmpty()
-                    if (text.isNotEmpty()) appendToInput(text)
-                }
-
-                override fun onPartialResults(partialResults: Bundle?) {}
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() { btnMic.alpha = 1f }
-
-                override fun onError(error: Int) {
-                    btnMic.alpha = 1f
-                    val reason = when (error) {
-                        SpeechRecognizer.ERROR_NO_MATCH -> "没听清，请再说一次"
-                        SpeechRecognizer.ERROR_NETWORK,
-                        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "语音服务网络错误"
-                        SpeechRecognizer.ERROR_AUDIO -> "录音错误"
-                        else -> "语音识别失败（$error）"
-                    }
-                    Toast.makeText(this@ChatActivity, reason, Toast.LENGTH_SHORT).show()
-                }
-            })
-        }
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-        }
-        speechRecognizer?.startListening(intent)
-    }
-
-    private fun appendToInput(text: String) {
-        val cur = etInput.text.toString()
-        etInput.setText(if (cur.isEmpty()) text else "$cur $text")
-        etInput.setSelection(etInput.text.length)
-    }
-
     // ---------- WsClient.Listener（回调在 WS 线程，统一切主线程） ----------
 
+    /** WS 断连标记：重连成功（onOpen）时据它清掉"连接断开，正在重连…"横幅——
+     *  之前 onOpen 不隐横幅，一次瞬时断网后横幅永久残留，看起来"总是断" */
+    private var wsDisconnected = false
+
     override fun onOpen() {
-        handler.post { loadHistory() }
+        handler.post {
+            wsLive = true
+            fallbackPollRuns = 0
+            if (wsDisconnected) {
+                wsDisconnected = false
+                if (!turnActive) hideStatus()
+            }
+            stopHistoryPoll() // AND-RT-06：WS 恢复即停兜底轮询
+            loadHistory()
+        }
     }
 
     override fun onClosed() {
-        handler.post { showStatus("连接断开，正在重连…") }
+        handler.post {
+            wsLive = false
+            wsDisconnected = true
+            showStatus("连接断开，正在重连…")
+            startHistoryPoll() // AND-RT-06：断连即启动兜底轮询（5s→15s 退避）
+        }
     }
 
     override fun onAuthError() {
@@ -1685,8 +2170,9 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
                 startHistoryPoll()
             } else {
                 turnActive = false
+                cancelStreamRefresh()
                 hideStatus()
-                startHistoryPoll() // 降为空闲 60s 轮询
+                startHistoryPoll() // AND-RT-06：健康则零轮询，断连才兜底
                 loadHistory() // busy 消失最后刷一次（收不到 turn.upsert 时也能看到回复）
             }
         }
@@ -1713,8 +2199,9 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
                 }
                 "ended", "interrupted" -> {
                     turnActive = false
+                    cancelStreamRefresh()
                     hideStatus()
-                    startHistoryPoll() // 降为空闲 60s 轮询
+                    startHistoryPoll() // AND-RT-06：健康则零轮询，断连才兜底
                     loadHistory()
                 }
             }
@@ -1730,7 +2217,11 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
                     if (role != "assistant") return@post
                     if (!textFrames.containsKey(frameId)) {
                         textFrames[frameId] = StringBuilder(text)
+                        wsFrameCache[frameId] = text
                         refreshStreamingBubble()
+                        KpiRecorder.markRendered("bridge", "frame.upsert")
+                    } else {
+                        wsFrameCache[frameId] = textFrames[frameId]!!.toString()
                     }
                 }
                 // thinking 帧只更新状态条，不当正文渲染
@@ -1743,7 +2234,9 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
         handler.post {
             val sb = textFrames[frameId] ?: return@post
             sb.append(text)
+            wsFrameCache[frameId] = sb.toString()
             refreshStreamingBubble()
+            KpiRecorder.markRendered("bridge", "frame.append")
         }
     }
 
@@ -1758,7 +2251,8 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
                 adapter.updateText(idx, text)
             } else {
                 toolItems[frameId] = adapter.add(ChatMsg("tool-$frameId", "tool", text, timeMillis = System.currentTimeMillis()))
-                scrollToBottom()
+                // FIX-SCROLL-ANCHOR：工具帧新增同样加位置守卫（agent 跑工具时用户上滑阅读不被打断）
+                if (isNearBottom()) scrollToBottom()
             }
             if (state == "running") showStatus("工作中：$name")
         }
@@ -1769,24 +2263,28 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
             when (state) {
                 "running" -> {
                     turnActive = true
+                    cancelStreamRefresh()
                     textFrames.clear()
                     streamingIndex = -1
                     startHistoryPoll()
                 }
                 "completed" -> {
                     turnActive = false
+                    cancelStreamRefresh()
                     textFrames.clear()
                     streamingIndex = -1
                     hideStatus()
-                    startHistoryPoll() // 降为空闲 60s 轮询
+                    startHistoryPoll() // AND-RT-06：健康则零轮询，断连才兜底
                     loadHistory()
+                    KpiRecorder.markRendered("bridge", "turn.state")
                 }
                 "failed", "cancelled" -> {
                     turnActive = false
+                    cancelStreamRefresh()
                     textFrames.clear()
                     streamingIndex = -1
                     hideStatus()
-                    startHistoryPoll() // 降为空闲 60s 轮询
+                    startHistoryPoll() // AND-RT-06：健康则零轮询，断连才兜底
                     val msg = if (error.isNullOrEmpty()) "本轮对话失败（$state）" else "出错了：$error"
                     adapter.add(ChatMsg("err-" + System.currentTimeMillis(), "assistant", msg, isError = true, timeMillis = System.currentTimeMillis()))
                     scrollToBottom()
@@ -1797,6 +2295,7 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
 
     override fun onTranscriptReset() {
         handler.post {
+            cancelStreamRefresh()
             textFrames.clear()
             streamingIndex = -1
         }
@@ -1825,7 +2324,10 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
 
     /** 当前会话模型（会话级模式档 model，空则全局设置）映射到的 max_context_size；未匹配/未拉取返回 null */
     private fun currentModelLimit(): Long? {
-        val modelId = profile?.model?.ifEmpty { null } ?: Prefs.model(this)
+        // 桥主机未选会话级模型时不映射全局默认（全局默认是 kimi 系模型，桥上 CLI 走自身路由）
+        val modelId = profile?.model?.ifEmpty { null }
+            ?: Prefs.model(this).takeIf { serverType == "kimi" }
+            ?: return null
         return serverModels.firstOrNull { it.model == modelId }?.maxContextSize?.takeIf { it > 0 }
     }
 
@@ -1838,7 +2340,22 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
 
     // ---------- 流式气泡 ----------
 
+    /** 流式帧入口：200ms 内连续到达的帧去抖合并，只在窗口尾刷新一次气泡（避免高频 notify 打断布局） */
     private fun refreshStreamingBubble() {
+        val now = System.currentTimeMillis()
+        val sinceLast = now - lastStreamRefreshAt
+        if (sinceLast >= streamRefreshDebounceMs) {
+            lastStreamRefreshAt = now
+            renderStreamingBubbleNow()
+        } else if (!streamRefreshPending) {
+            streamRefreshPending = true
+            handler.postDelayed(streamRefreshRunnable, streamRefreshDebounceMs - sinceLast)
+        }
+        // 已挂起去抖任务：后续帧只更新数据，等窗口尾统一刷新
+    }
+
+    /** 立即把 textFrames 的累积文本落到流式气泡（去抖窗口到期/新帧首刷/兜底调用） */
+    private fun renderStreamingBubbleNow() {
         val full = textFrames.values.joinToString("") { it.toString() }
         if (streamingIndex < 0) {
             streamingIndex = adapter.add(ChatMsg("stream", "assistant", full, streaming = true, timeMillis = System.currentTimeMillis()))
@@ -1875,9 +2392,12 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
         statusBar.visibility = View.GONE
     }
 
-    /** 停止按钮仅在 turn 进行中可见（与 macOS/iOS 的 busy 停止按钮对齐） */
+    /** 停止与实时注入按钮仅在 turn 进行中可见 */
     private fun updateStopButton() {
         btnStop.visibility = if (turnActive) View.VISIBLE else View.GONE
+        if (::btnSteer.isInitialized) {
+            btnSteer.visibility = if (turnActive) View.VISIBLE else View.GONE
+        }
     }
 
     /** 中止当前 turn：POST :abort；中止中临时禁用按钮防重复点击，结果由 WS turn 状态回推 */
@@ -1885,7 +2405,13 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
         btnStop.isEnabled = false
         Thread {
             try {
-                Api.sessionAction(server(), token(), sessionId, "abort")
+                try {
+                    Api.sessionAction(server(), token(), sessionId, "abort")
+                } catch (e: ApiException) {
+                    // v2.7.0 改名 :cancel（API27-A）；200+unsupported action 同视为路由不支持（桌面 isRouteUnsupported 同款）
+                    if (!Api.isRouteUnsupported(e)) throw e
+                    Api.sessionAction(server(), token(), sessionId, "cancel")
+                }
                 handler.post { Toast.makeText(this, "已发送中止指令", Toast.LENGTH_SHORT).show() }
             } catch (e: Exception) {
                 handler.post { Toast.makeText(this, "中止失败：${e.message}", Toast.LENGTH_LONG).show() }
@@ -1948,5 +2474,61 @@ class ChatActivity : AppCompatActivity(), WsClient.Listener {
         } else {
             Toast.makeText(this, "请求失败：${e.message}", Toast.LENGTH_LONG).show()
         }
+    }
+
+    /** 发送被模型池拒绝：明确提示用户重新选择；后台强制刷新池并回默认，
+     *  不静默改用其他模型重发 */
+    private fun onModelRejected() {
+        val modeHint = when (poolPolicyMode) {
+            "allowlist" -> "（白名单策略）"
+            "open" -> "（开放策略）"
+            else -> ""
+        }
+        Toast.makeText(this, "该模型已不可用$modeHint，请重新选择", Toast.LENGTH_LONG).show()
+        val gen = nextModelLoadGeneration()
+        Thread {
+            val pool = try {
+                Api.fetchModelPoolForDevice()
+            } catch (e: Exception) {
+                null
+            }
+            if (!isModelLoadCurrent(gen)) return@Thread  // 过期：本页已销毁/已重载
+            handler.post {
+                if (!isModelLoadCurrent(gen)) return@post
+                Api.ModelPoolCache.reset()
+                if (pool != null && pool.models.isNotEmpty() &&
+                    !(pool.isAllowlist() && Api.poolToChoices(pool, cliDefaultAvailable()).isEmpty())
+                ) {
+                    poolSourceActive = true
+                    poolPolicyMode = pool.policyMode
+                    modelSelectorLocked = false
+                    Api.ModelPoolCache.store(pool)
+                    serverModels = pool.forSelector(sessionOrigin, hostBackend).toModelItems()
+                    suppressProfileCallbacks = true
+                    refreshModelChoices()
+                    suppressProfileCallbacks = false
+                } else {
+                    poolSourceActive = false
+                    if (pool != null && pool.isAllowlist()) {
+                        // 白名单刷新后仍为空：锁定
+                        disableModelSelector("模型池已锁定（白名单为空）")
+                    } else {
+                        disableModelSelector("模型池刷新失败，已锁定当前模型")
+                    }
+                }
+                // 选择器回默认：池 default_model（在列时）→ 桥主机「跟随 CLI 默认」→ 首项
+                val defaultModel = pool?.defaultModel.orEmpty()
+                val target = when {
+                    defaultModel.isNotEmpty() && defaultModel in modelChoices -> defaultModel
+                    serverType != "kimi" && Api.MODEL_CLI_DEFAULT in modelChoices -> Api.MODEL_CLI_DEFAULT
+                    else -> modelChoices.firstOrNull() ?: ""
+                }
+                if (target.isNotEmpty() && target != profile?.model.orEmpty()) {
+                    updateModes(JSONObject().put("model", target), currentModes().copy(model = target))
+                } else if (target.isNotEmpty()) {
+                    spinnerModel.setSelection(modelChoices.indexOf(target).coerceAtLeast(0))
+                }
+            }
+        }.start()
     }
 }

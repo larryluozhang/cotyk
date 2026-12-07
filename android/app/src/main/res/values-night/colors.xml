@@ -1,36 +1,47 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 品牌色（日夜间一致） -->
-    <color name="brand_blue">#3D7BFA</color>
-    <color name="brand_purple">#8B5CF6</color>
+    <!-- Cotyk 1.1.3 Quiet Precision：与桌面 Theme.kt 完全一致的不透明炭黑令牌。 -->
+    <color name="background">#0D1117</color>
+    <color name="sidebar_bg">#0F151D</color>
+    <color name="surface">#131B25</color>
+    <color name="surface_variant">#19232F</color>
+    <color name="surface_overlay">#202C39</color>
+    <color name="surface_hover">#1C2733</color>
+    <color name="selected_highlight">#1B2B45</color>
 
-    <!-- 主题色（夜间提亮） -->
-    <color name="primary">#AAB4FF</color>
-    <color name="on_primary">#1A1B45</color>
-    <color name="primary_container">#4549B8</color>
-    <color name="on_primary_container">#E3E6FF</color>
+    <color name="text_primary">#E8EDF5</color>
+    <color name="text_secondary">#B7C1CF</color>
+    <color name="text_muted">#929EAE</color>
+    <color name="text_disabled">#788493</color>
 
-    <!-- 背景 / 表面 -->
-    <color name="background">#12131C</color>
-    <color name="surface">#1C1E2A</color>
-    <color name="surface_variant">#262938</color>
-    <color name="divider">#2C2F40</color>
+    <color name="divider">#202A36</color>
+    <color name="sidebar_divider">#202A36</color>
+    <color name="border_default">#293543</color>
+    <color name="border_strong">#384657</color>
+    <color name="border_focus">#7897FF</color>
 
-    <!-- 文字 -->
-    <color name="text_primary">#E8EAF2</color>
-    <color name="text_secondary">#9BA0B5</color>
+    <color name="primary">#3A62CC</color>
+    <color name="accent">#82A0FF</color>
+    <color name="on_primary">#FFFFFF</color>
+    <color name="primary_container">#1B2B45</color>
+    <color name="on_primary_container">#E8EDF5</color>
 
-    <!-- 聊天气泡 -->
-    <color name="bubble_user_start">#4E7BF5</color>
-    <color name="bubble_user_end">#7B5CF0</color>
-    <color name="bubble_assistant">#262A3C</color>
+    <color name="status_success">#52C994</color>
+    <color name="status_warning">#E6B86A</color>
+    <color name="error">#F07878</color>
+    <color name="status_info">#78A0FF</color>
+    <color name="status_bg">#131B25</color>
+    <color name="status_text">#B7C1CF</color>
 
-    <!-- 代码块 -->
-    <color name="code_bg">#0D0F1C</color>
-    <color name="code_text">#E6E9F5</color>
-
-    <!-- 状态条 / 错误 -->
-    <color name="status_bg">#3A3320</color>
-    <color name="status_text">#E8C766</color>
-    <color name="error">#FF8A80</color>
+    <!-- 兼容旧资源名；不再是透明白叠层。 -->
+    <color name="glass_card">#131B25</color>
+    <color name="glass_card_hi">#19232F</color>
+    <color name="glass_stroke">#293543</color>
+    <color name="glass_hover">#1C2733</color>
+    <color name="field_bg">#19232F</color>
+    <color name="bubble_user_start">#19232F</color>
+    <color name="bubble_user_end">#19232F</color>
+    <color name="bubble_assistant">#0D1117</color>
+    <color name="code_bg">#19232F</color>
+    <color name="code_text">#E8EDF5</color>
 </resources>

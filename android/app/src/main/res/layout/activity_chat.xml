@@ -5,7 +5,7 @@
     android:background="@color/background"
     android:orientation="vertical">
 
-    <!-- 品牌渐变顶栏 -->
+    <!-- 顶栏：深靛纯色 + 底部分隔线（bg_header） -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="?android:attr/actionBarSize"
@@ -22,7 +22,7 @@
             android:layout_height="wrap_content"
             android:minWidth="0dp"
             android:text="‹ 返回"
-            android:textColor="@android:color/white"
+            android:textColor="@color/text_primary"
             android:textSize="13sp" />
 
         <TextView
@@ -33,7 +33,7 @@
             android:layout_weight="1"
             android:ellipsize="end"
             android:maxLines="1"
-            android:textColor="@android:color/white"
+            android:textColor="@color/text_primary"
             android:textSize="18sp"
             android:textStyle="bold" />
 
@@ -44,7 +44,7 @@
             android:layout_height="wrap_content"
             android:minWidth="0dp"
             android:text="分叉"
-            android:textColor="@android:color/white"
+            android:textColor="@color/text_primary"
             android:textSize="13sp" />
     </LinearLayout>
 
@@ -165,27 +165,50 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
+                android:background="@drawable/bg_chip_toggle"
+                android:button="@null"
+                android:gravity="center"
+                android:paddingStart="12dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="12dp"
+                android:paddingBottom="8dp"
                 android:text="每步确认"
-                android:textColor="@color/text_primary"
-                android:textSize="14sp" />
+                android:textColor="@color/chip_toggle_text"
+                android:textSize="13sp" />
 
             <RadioButton
                 android:id="@+id/rbAuto"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
                 android:layout_weight="1"
+                android:background="@drawable/bg_chip_toggle"
+                android:button="@null"
+                android:gravity="center"
+                android:paddingStart="12dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="12dp"
+                android:paddingBottom="8dp"
                 android:text="完全放权（危险）"
-                android:textColor="@color/text_primary"
-                android:textSize="14sp" />
+                android:textColor="@color/chip_toggle_text"
+                android:textSize="13sp" />
 
             <RadioButton
                 android:id="@+id/rbYolo"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
                 android:layout_weight="1"
+                android:background="@drawable/bg_chip_toggle"
+                android:button="@null"
+                android:gravity="center"
+                android:paddingStart="12dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="12dp"
+                android:paddingBottom="8dp"
                 android:text="常规自动（敏感仍询问）"
-                android:textColor="@color/text_primary"
-                android:textSize="14sp" />
+                android:textColor="@color/chip_toggle_text"
+                android:textSize="13sp" />
         </RadioGroup>
 
         <LinearLayout
@@ -209,6 +232,17 @@
                 android:layout_marginStart="12dp"
                 android:layout_weight="1" />
         </LinearLayout>
+
+        <!-- 已选模型不属于当前主机后端（被池过滤）时的警示行：保留当前值不静默切换 -->
+        <TextView
+            android:id="@+id/tvModelWarn"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:text="当前模型不属于本机后端（已保留当前值，请重新选择）"
+            android:textColor="@color/status_warning"
+            android:textSize="12sp"
+            android:visibility="gone" />
 
         <View
             android:layout_width="match_parent"
@@ -350,6 +384,18 @@
         android:textSize="13sp"
         android:visibility="gone" />
 
+    <!-- 顺序不可靠角标：服务端无有序历史（双 404）时显示，诚实标注列表顺序为到达序 -->
+    <TextView
+        android:id="@+id/tvOrderBadge"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center"
+        android:padding="4dp"
+        android:text="⚠ 顺序可能不准"
+        android:textColor="@color/status_text"
+        android:textSize="12sp"
+        android:visibility="gone" />
+
     <androidx.recyclerview.widget.RecyclerView
         android:id="@+id/recyclerMessages"
         android:layout_width="match_parent"
@@ -361,7 +407,7 @@
         android:paddingEnd="12dp"
         android:paddingBottom="64dp" />
 
-    <!-- 输入栏：悬浮胶囊卡片（待发图片预览条 + 输入行） -->
+    <!-- 输入栏：SurfaceRaised + 12dp 圆角（待发图片预览条 + 输入行） -->
     <LinearLayout
         android:id="@+id/inputBar"
         android:layout_width="match_parent"
@@ -426,15 +472,6 @@
                 android:src="@android:drawable/ic_menu_gallery"
                 android:tint="@color/primary" />
 
-            <ImageButton
-                android:id="@+id/btnMic"
-                android:layout_width="44dp"
-                android:layout_height="44dp"
-                android:background="?android:attr/selectableItemBackgroundBorderless"
-                android:contentDescription="语音输入"
-                android:src="@android:drawable/ic_btn_speak_now"
-                android:tint="@color/primary" />
-
             <EditText
                 android:id="@+id/etInput"
                 android:layout_width="0dp"
@@ -455,10 +492,23 @@
                 android:textSize="15sp" />
 
             <Button
+                android:id="@+id/btnSteer"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="0dp"
+                android:text="实时注入"
+                android:textSize="12sp"
+                android:visibility="gone" />
+
+            <Button
                 android:id="@+id/btnSend"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="发送" />
+                android:background="@drawable/btn_primary_gradient"
+                android:minWidth="96dp"
+                android:text="发送"
+                android:textColor="@color/text_primary" />
         </LinearLayout>
     </LinearLayout>
 </LinearLayout>

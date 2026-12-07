@@ -1,4 +1,4 @@
-# Kimi Mobile — Android
+# COTYK — Android
 
 Native Android client for the Kimi Code local server (`kimi web`).
 
@@ -32,3 +32,4 @@ Voice input uses a sherpa-onnx streaming bilingual (zh/en) model, downloaded on 
 - `ChatActivity.kt` — chat screen: streaming rendering, tool activity, approval/question dialogs, queued/executing/undelivered reconciliation, history pagination, slash commands, voice input
 - `SessionsActivity.kt` — session list (workspace switching, auto refresh, busy badges)
 - `Prefs.kt` — host profiles and local persistence (SharedPreferences)
+- `ServerVersion.kt` — server version linkage: reads server_version / min_client_version from the Realm Manifest (preferred) or `{ledger}/api/v1/meta` (fallback), renders the settings-row and compatibility banners, session-cached

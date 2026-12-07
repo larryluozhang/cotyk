@@ -15,7 +15,14 @@ object E2e {
     fun run(idleSeconds: Int = 0): Nothing {
         AppLog.installCrashHandler()
         AppLog.log("E2E", "==== 链路自检开始 (idle=${idleSeconds}s) ====")
-        val server = Prefs.serverUrl()
+        val server = try {
+            Prefs.serverUrl()
+        } catch (e: IllegalStateException) {
+            // direct 档案缺 url 的 fail-fast 诊断（任务1）：e2e 无窗口，直接可读提示退出
+            AppLog.log("E2E", "配置错误：${e.message}")
+            println("E2E 配置错误：${e.message}")
+            exitProcess(2)
+        }
         val token = Prefs.token()
         var exitCode = 1
         try {

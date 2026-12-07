@@ -14,39 +14,32 @@ val keystoreProps = Properties().apply {
 
 android {
     namespace = "com.kimi.mobile"
-    compileSdk = 34
+    // compileSdk 35：Service.onTimeout(int)（dataSync 6h/24h 限额回调）需要 API 35 编译；targetSdk 保持 34
+    compileSdk = 35
+    buildToolsVersion = "34.0.0"  // 146 构建机已装；其他机器构建时按本地 SDK 覆盖
 
     defaultConfig {
         applicationId = "com.kimi.mobile"
         minSdk = 26
         targetSdk = 34
-        versionCode = 26
-        versionName = "0.7.4"
-        // sherpa-onnx 原生库四 ABI 约 126MB；目标设备全是 arm64，只打 arm64-v8a
-        ndk { abiFilters += listOf("arm64-v8a") }
-    }
-
-    // sherpa-onnx 的 4 个原生库（约 30MB）不打进 APK，改为运行时按需下载（见 NativeEngine.kt）
-    packagingOptions {
-        jniLibs {
-            excludes += setOf(
-                "lib/arm64-v8a/libonnxruntime.so",
-                "lib/arm64-v8a/libsherpa-onnx-c-api.so",
-                "lib/arm64-v8a/libsherpa-onnx-cxx-api.so",
-                "lib/arm64-v8a/libsherpa-onnx-jni.so",
-            )
-        }
+        versionCode = 70
+        versionName = "1.1.27"
     }
 
     buildFeatures {
         buildConfig = true
+        compose = true
+    }
+
+    composeOptions {
+        kotlinCompilerExtensionVersion = "1.5.14"
     }
 
     signingConfigs {
         create("release") {
+            // 签名只由实际 release 打包任务读取；debug 编译不应依赖私有 keystore。
             val path = keystoreProps.getProperty("storeFile")
-                ?: throw GradleException("keystore.properties 缺少 storeFile，无法签名 release 包")
-            storeFile = file(path)
+            if (path != null) storeFile = file(path)
             storePassword = keystoreProps.getProperty("storePassword")
             keyAlias = keystoreProps.getProperty("keyAlias")
             keyPassword = keystoreProps.getProperty("keyPassword")
@@ -60,13 +53,20 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
         debug {
-            signingConfig = signingConfigs.getByName("release")
+            // keystore.properties 存在时与 release 同签名（升级覆盖安装），否则回退默认调试签名
+            if (keystoreProps.getProperty("storeFile") != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
     }
 
     lint {
@@ -80,11 +80,23 @@ android {
 }
 
 dependencies {
-    // sherpa-onnx 离线语音识别（未发布到 Maven Central，用 GitHub releases 的本地 AAR）
-    implementation(files("libs/sherpa-onnx-1.13.7.aar"))
+    implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.ui:ui-tooling-preview")
+    debugImplementation("androidx.compose.ui:ui-tooling")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.google.zxing:core:3.5.4")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
+    // Markdown 富渲染：消息气泡经 Markwon 渲染（表格走 GFM 扩展）
+    implementation("io.noties.markwon:core:4.6.2")
+    implementation("io.noties.markwon:ext-tables:4.6.2")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    // G15 批2 批准回归：本地 HTTP server 捕获请求体 / 回放 409 detail
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("androidx.test:core:1.6.1")
 }

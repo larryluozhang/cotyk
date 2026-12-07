@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- CP-ANOMALY 异常确认弹窗（g15_approval 命中 anomaly_flags 时）：flags 列表（单行截断点击展开）+ 理由输入 + 409 detail 展示 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:paddingStart="24dp"
+    android:paddingTop="16dp"
+    android:paddingEnd="24dp"
+    android:paddingBottom="8dp">
+
+    <TextView
+        android:id="@+id/tvAnomalyFlags"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:lineSpacingMultiplier="1.4"
+        android:textColor="@color/text_secondary"
+        android:textSize="14sp" />
+
+    <EditText
+        android:id="@+id/etConfirmNote"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:background="@drawable/bg_chip"
+        android:gravity="top|start"
+        android:hint="@string/g15_anomaly_note_hint"
+        android:importantForAutofill="no"
+        android:minLines="3"
+        android:padding="12dp"
+        android:textColor="@color/text_primary"
+        android:textColorHint="@color/text_muted"
+        android:textSize="14sp" />
+
+    <!-- 理由不足提示（提交校验，点击「确认合并」且理由 <10 字时显示） -->
+    <TextView
+        android:id="@+id/tvNoteError"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:text="@string/g15_anomaly_note_short"
+        android:textColor="@color/error"
+        android:textSize="12sp"
+        android:visibility="gone" />
+
+    <!-- 服务端 409 detail 原样展示（服务端提示即用户指引），无 409 时隐藏 -->
+    <TextView
+        android:id="@+id/tvServerDetail"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:lineSpacingMultiplier="1.35"
+        android:textColor="@color/error"
+        android:textSize="13sp"
+        android:visibility="gone" />
+</LinearLayout>

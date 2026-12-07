@@ -1,7 +1,7 @@
 #!/bin/bash
 # release_latest.sh — 发布应用到 app-latest 更新通道（GitHub Releases）
 # 用法: release_latest.sh <apk路径> <dmg路径> <windows-zip路径> <android_version_name> <android_version_code> <macos_semver> <ios_version> <ios_build> [notes文件]
-# 例:  tools/release_latest.sh ~/Downloads/kimi-mobile.apk "./Kimi Mobile.dmg" ~/Downloads/Kimi-Mobile-windows.zip 0.7.4 26 0.7.4 0.7.4 11 /tmp/notes.txt
+# 例:  tools/release_latest.sh ~/Downloads/kimi-mobile.apk "/Users/cherrot/kimi-desktop/build/compose/binaries/main/dmg/Kimi Mobile-1.0.23.dmg" ~/Downloads/Kimi-Mobile-windows.zip 0.7.4 26 0.7.4 0.7.4 11 /tmp/notes.txt
 # 注意：macos_semver 必须与 build.gradle.kts 的 project version（AppVersion.CURRENT）同轴（如 0.7.4），不要填 packageVersion
 set -euo pipefail
 

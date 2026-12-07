@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 启动门控页：窗口背景即品牌渐变 splash，根布局透明 -->
+<!-- 启动门控页：固定 Canvas 背景 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
@@ -11,14 +11,14 @@
         android:layout_width="104dp"
         android:layout_height="104dp"
         android:contentDescription="@string/app_name"
-        android:src="@drawable/ic_launcher_foreground" />
+        android:src="@mipmap/ic_launcher_foreground" />
 
     <TextView
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="24dp"
         android:text="@string/app_name"
-        android:textColor="@android:color/white"
+        android:textColor="@color/text_primary"
         android:textSize="28sp"
         android:textStyle="bold" />
 
@@ -26,8 +26,17 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
-        android:text="连接你的 Kimi Code 服务端"
-        android:textColor="#CCFFFFFF"
+        android:text="@string/app_slogan"
+        android:textColor="@color/text_primary"
+        android:textSize="14sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="@string/app_slogan_zh"
+        android:textColor="@color/text_secondary"
         android:textSize="14sp" />
 
     <ProgressBar
@@ -35,7 +44,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="32dp"
-        android:indeterminateTint="@android:color/white" />
+        android:indeterminateTint="@color/accent" />
 
     <TextView
         android:id="@+id/gateStatus"
@@ -44,7 +53,7 @@
         android:layout_marginTop="16dp"
         android:gravity="center"
         android:text="正在连接服务器…"
-        android:textColor="@android:color/white"
+        android:textColor="@color/text_primary"
         android:textSize="15sp" />
 
     <TextView
@@ -54,7 +63,7 @@
         android:layout_marginTop="16dp"
         android:gravity="center"
         android:text="服务器在 Tailscale 内网中。请确认 Tailscale 已连接。\n建议在系统设置中为 Tailscale 开启「始终开启的 VPN」。"
-        android:textColor="#CCFFFFFF"
+        android:textColor="@color/text_secondary"
         android:textSize="14sp"
         android:visibility="gone" />
 
@@ -65,8 +74,19 @@
         android:layout_height="wrap_content"
         android:layout_marginTop="24dp"
         android:text="打开 Tailscale"
-        android:textColor="@android:color/white"
+        android:textColor="@color/text_primary"
         android:visibility="gone" />
+
+    <!-- 首次启动/未配对时引导配对 -->
+    <Button
+        android:id="@+id/btnGatePairing"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="24dp"
+        android:background="@drawable/btn_primary_gradient"
+        android:text="配对设备"
+        android:textColor="@color/on_primary"
+        android:textSize="16sp" />
 
     <!-- 始终可见：连不上时也能进设置改服务器/token，防止被门控页困死 -->
     <Button
@@ -76,5 +96,5 @@
         android:layout_height="wrap_content"
         android:layout_marginTop="12dp"
         android:text="服务器设置"
-        android:textColor="@android:color/white" />
+        android:textColor="@color/text_primary" />
 </LinearLayout>

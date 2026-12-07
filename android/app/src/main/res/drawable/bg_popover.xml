@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 仅浮层/对话框允许投影；投影由 popupElevation 控制。 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/surface_overlay" />
+    <stroke android:width="1px" android:color="@color/divider" />
+    <corners android:radius="10dp" />
+</shape>

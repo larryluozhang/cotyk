@@ -119,6 +119,19 @@ CLASSPATH=$APP_HOME/gradle/wrapper/gradle-wrapper.jar
 
 
 # Determine the Java command to use to start the JVM.
+# Project-local toolchain fallback (G0 gate runs ./gradlew with no JAVA_HOME and
+# only the macOS /usr/bin/java stub on PATH): the stub passes `command -v` but
+# fails `java -version`, so probe with an actual run before trusting PATH.
+if [ -z "$JAVA_HOME" ] && ! java -version >/dev/null 2>&1; then
+    for candidate in \
+        "$APP_HOME/../kimi-desktop-toolchain/jdk"
+    do
+        if [ -x "$candidate/bin/java" ]; then
+            JAVA_HOME=$candidate
+            break
+        fi
+    done
+fi
 if [ -n "$JAVA_HOME" ] ; then
     if [ -x "$JAVA_HOME/jre/sh/java" ] ; then
         # IBM's JDK on AIX uses strange locations for the executables

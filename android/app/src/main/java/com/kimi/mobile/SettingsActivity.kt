@@ -1,235 +1,365 @@
 package com.kimi.mobile
 
+import android.content.Context
+import android.content.Intent
 import android.graphics.Typeface
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
+import android.app.NotificationManager
 import android.os.Bundle
-import android.speech.SpeechRecognizer
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
-import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
-import androidx.appcompat.app.AppCompatActivity
-import org.json.JSONObject
 import java.util.UUID
 
-class SettingsActivity : AppCompatActivity() {
+class SettingsActivity : CotykActivity() {
 
     private lateinit var profileList: LinearLayout
-    private lateinit var spinnerModel: Spinner
-    private lateinit var cbVoice: CheckBox
-    private lateinit var tvVoiceHint: TextView
-    private lateinit var rgVoiceEngine: RadioGroup
-    private lateinit var etVoiceModelUrl: EditText
-    private lateinit var btnDownloadModel: Button
-    private lateinit var tvModelDownload: TextView
-    private lateinit var etVoiceEngineUrl: EditText
-    private lateinit var btnDownloadEngine: Button
-    private lateinit var tvEngineDownload: TextView
+    private lateinit var rgRefreshInterval: RadioGroup
+    private lateinit var spinnerDefaultPermission: android.widget.Spinner
+    private lateinit var spinnerDefaultModel: android.widget.Spinner
+    /** 默认值模型下拉的完整 model id（与 spinnerDefaultModel 位置一一对应） */
+    private var defaultModelChoices: List<String> = emptyList()
+    private lateinit var etLedgerToken: EditText
+    private lateinit var btnAddProfile: Button
+    private lateinit var btnPairing: Button
+    private lateinit var btnAddDevice: Button
+    private lateinit var tvHostGateHint: TextView
     private lateinit var tvUpdateDownload: TextView
+    private lateinit var tvServerVersion: TextView
 
-    @Volatile private var modelDownloading = false
-    @Volatile private var engineDownloading = false
+    /** 版本号连点计数（7 次出现实时性调试入口）；间隔超 2s 重新计数 */
+    private var versionTapCount = 0
+    private var lastVersionTapAt = 0L
 
-    /** 全局模型 Spinner 选项值（完整 model id）与展示名（服务端 display_name；预置去 provider 前缀） */
-    private var modelChoices: List<String> = Api.MODEL_PRESETS
-    private var modelLabels: List<String> = Api.MODEL_PRESETS.map { it.removePrefix("kimi-code/") }
+    /** CP-SLIM-V2-AND 门禁状态：清单内主机可选；fellBack/清单缺失时手填保持可用 */
+    private var gate = DevicePairing.GateResult(emptyList(), constrained = false, fellBack = false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_settings)
 
         profileList = findViewById(R.id.profileList)
-        spinnerModel = findViewById(R.id.spinnerModel)
-        cbVoice = findViewById(R.id.cbVoice)
-        tvVoiceHint = findViewById(R.id.tvVoiceHint)
-        rgVoiceEngine = findViewById(R.id.rgVoiceEngine)
-        etVoiceModelUrl = findViewById(R.id.etVoiceModelUrl)
-        btnDownloadModel = findViewById(R.id.btnDownloadModel)
-        tvModelDownload = findViewById(R.id.tvModelDownload)
-        etVoiceEngineUrl = findViewById(R.id.etVoiceEngineUrl)
-        btnDownloadEngine = findViewById(R.id.btnDownloadEngine)
-        tvEngineDownload = findViewById(R.id.tvEngineDownload)
+        rgRefreshInterval = findViewById(R.id.rgRefreshInterval)
+        spinnerDefaultPermission = findViewById(R.id.spinnerDefaultPermission)
+        spinnerDefaultModel = findViewById(R.id.spinnerDefaultModel)
+        etLedgerToken = findViewById(R.id.etLedgerToken)
+        btnAddProfile = findViewById(R.id.btnAddProfile)
+        btnPairing = findViewById(R.id.btnPairing)
+        btnAddDevice = findViewById(R.id.btnAddDevice)
+        tvHostGateHint = findViewById(R.id.tvHostGateHint)
         tvUpdateDownload = findViewById(R.id.tvUpdateDownload)
+        tvServerVersion = findViewById(R.id.tvServerVersion)
 
         findViewById<TextView>(R.id.tvVersion).text =
             "版本 ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
 
+        // 服务端版本行：Realm Manifest / {账本}/api/v1/meta 两处都没有时隐藏
+        renderServerVersion()
+        ServerVersion.refreshAsync(this) { runOnUiThread { if (!isDestroyed) renderServerVersion() } }
+
+        renderRealmCaps()
         findViewById<Button>(R.id.btnCheckUpdate).setOnClickListener { checkUpdate() }
+        findViewById<Button>(R.id.btnBgCapability).setOnClickListener { showBgCapabilityDiagnostics() }
+        findViewById<Button>(R.id.btnDebug).setOnClickListener { startActivity(Intent(this, DebugActivity::class.java)) }
+        findViewById<Button>(R.id.btnConsole).setOnClickListener { openConsole() }
 
         findViewById<Button>(R.id.btnBack).setOnClickListener { finish() }
 
-        refreshModelChoices()
-        loadModels()
-        cbVoice.isChecked = Prefs.voiceEnabled(this)
+        // 版本号连点 7 次出现实时性调试入口（Android 开发者模式惯例）
+        findViewById<TextView>(R.id.tvVersion).setOnClickListener { onVersionTapped() }
 
-        val onnxReady = SpeechOnnx.isModelAvailable(this)
-        val sysAvailable = SpeechRecognizer.isRecognitionAvailable(this)
-        rgVoiceEngine.check(
-            when (Prefs.voiceEngine(this)) {
-                "onnx" -> R.id.rbEngineOnnx
-                "system" -> R.id.rbEngineSystem
-                else -> R.id.rbEngineAuto
+        initAdvancedSection()
+
+        rgRefreshInterval.check(
+            when (Prefs.refreshIntervalSec(this)) {
+                0 -> R.id.rbRefreshOff
+                30 -> R.id.rbRefresh30
+                300 -> R.id.rbRefresh300
+                else -> R.id.rbRefresh60
             }
         )
-        tvVoiceHint.text = buildString {
-            append(if (onnxReady) "离线模型已下载（sherpa-onnx 中英双语）。" else "离线模型未下载，可点击下方按钮下载；未下载时将使用系统识别。")
-            if (!sysAvailable) append("本机没有系统语音识别服务（无 GMS 的 ROM 常见）。")
-            append("需授予录音权限。")
-        }
 
-        etVoiceModelUrl.setText(Prefs.voiceModelUrl(this))
-        tvModelDownload.text = if (onnxReady) "模型已就位" else ""
-        btnDownloadModel.setOnClickListener { startModelDownload() }
+        // 新会话默认值（bridge-mode-truth 后本机 permission_mode/model 的唯一语义）：
+        // 权限/模型合并为一行两个下拉；模型先用预置回显，当前主机模型列表拉到后替换
+        initDefaultPermissionSpinner()
+        refreshDefaultModelChoices(emptyList())
+        loadDefaultModels()
 
-        etVoiceEngineUrl.setText(Prefs.voiceEngineUrl(this))
-        tvEngineDownload.text = if (NativeEngine.isEngineAvailable(this)) "引擎已就位" else ""
-        btnDownloadEngine.setOnClickListener { startEngineDownload() }
+        // FIX-AUTH-2B：账本写 token 输入（保留）；账本地址不再手填——跟随配对 Manifest 发现
+        etLedgerToken.setText(Prefs.ledgerToken(this))
 
-        findViewById<Button>(R.id.btnAddProfile).setOnClickListener {
+        btnAddProfile.setOnClickListener {
             editProfile(null)
         }
 
-        findViewById<Button>(R.id.btnImportProfile).setOnClickListener {
-            showImportDialog()
+        // 配对设备入口（新设备扫码/短码配对）
+        btnPairing.setOnClickListener {
+            startActivity(Intent(this, PairingActivity::class.java))
+        }
+
+        // 添加设备入口（已配对设备生成二维码/短码）
+        btnAddDevice.setOnClickListener {
+            startActivity(Intent(this, AddDeviceActivity::class.java))
         }
 
         findViewById<Button>(R.id.btnSave).setOnClickListener {
-            Prefs.setModel(
+            Api.inboxBaseUrl = Prefs.inboxUrl(this)
+            Prefs.setLedgerToken(this, etLedgerToken.text.toString())
+            Prefs.setDefaultPermissionMode(
                 this,
-                modelChoices.getOrNull(spinnerModel.selectedItemPosition) ?: Prefs.DEFAULT_MODEL
-            )
-            Prefs.setVoiceEnabled(this, cbVoice.isChecked)
-            Prefs.setVoiceEngine(
-                this,
-                when (rgVoiceEngine.checkedRadioButtonId) {
-                    R.id.rbEngineOnnx -> "onnx"
-                    R.id.rbEngineSystem -> "system"
-                    else -> "auto"
+                when (spinnerDefaultPermission.selectedItemPosition) {
+                    1 -> "yolo"
+                    2 -> "auto"
+                    else -> "manual"
                 }
             )
-            Prefs.setVoiceModelUrl(this, etVoiceModelUrl.text.toString())
-            Prefs.setVoiceEngineUrl(this, etVoiceEngineUrl.text.toString())
+            defaultModelChoices.getOrNull(spinnerDefaultModel.selectedItemPosition)?.let {
+                Prefs.setDefaultModel(this, it)
+            }
+            Prefs.setRefreshIntervalSec(
+                this,
+                when (rgRefreshInterval.checkedRadioButtonId) {
+                    R.id.rbRefreshOff -> 0
+                    R.id.rbRefresh30 -> 30
+                    R.id.rbRefresh300 -> 300
+                    else -> 60
+                }
+            )
             Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show()
             finish()
         }
 
         renderProfiles()
+        refreshVisibleHostsGate()
+    }
 
-        // 从 kimi-mobile://connect deeplink 启动时直接弹出导入对话框（预填链接）
-        intent?.data?.let { uri ->
-            if (uri.scheme == "kimi-mobile" && uri.host == "connect") {
-                showImportDialog(uri.toString())
+    /** 高级设置折叠组：展开状态持久记忆（Prefs.advancedSettingsExpanded） */
+    private fun initAdvancedSection() {
+        val container = findViewById<LinearLayout>(R.id.containerAdvanced)
+        val toggle = findViewById<TextView>(R.id.tvAdvancedToggle)
+        fun apply(expanded: Boolean) {
+            container.visibility = if (expanded) View.VISIBLE else View.GONE
+            toggle.text = if (expanded) "收起 ▴" else "展开 ▾"
+        }
+        apply(Prefs.advancedSettingsExpanded(this))
+        findViewById<View>(R.id.headerAdvanced).setOnClickListener {
+            val next = container.visibility != View.VISIBLE
+            Prefs.setAdvancedSettingsExpanded(this, next)
+            apply(next)
+        }
+    }
+
+    /** 新会话默认权限模式下拉：manual/yolo/auto 顺序与保存分支一一对应 */
+    private fun initDefaultPermissionSpinner() {
+        ArrayAdapter.createFromResource(
+            this,
+            R.array.default_permission_modes,
+            android.R.layout.simple_spinner_item
+        ).also { adapter ->
+            adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            spinnerDefaultPermission.adapter = adapter
+        }
+        spinnerDefaultPermission.setSelection(
+            when (Prefs.defaultPermissionMode(this)) {
+                "yolo" -> 1
+                "auto" -> 2
+                else -> 0
             }
+        )
+    }
+
+    /** 连点版本号 7 次出现实时性调试入口（AND-RT-06 开发者模式惯例；入口出现一次后常驻） */
+    private fun onVersionTapped() {
+        val now = SystemClock.elapsedRealtime()
+        versionTapCount = if (now - lastVersionTapAt > 2000) 1 else versionTapCount + 1
+        lastVersionTapAt = now
+        val btn = findViewById<Button>(R.id.btnDebug)
+        if (btn.visibility == View.VISIBLE) return
+        if (versionTapCount >= 7) {
+            btn.visibility = View.VISIBLE
+            Toast.makeText(this, "已开启实时性调试入口", Toast.LENGTH_SHORT).show()
+        } else if (versionTapCount >= 4) {
+            Toast.makeText(this, "再点 ${7 - versionTapCount} 次开启实时性调试", Toast.LENGTH_SHORT).show()
         }
     }
 
-    /** 下载离线模型：地址先落 Prefs，子线程下载+解压，进度显示在按钮旁 */
-    private fun startModelDownload() {
-        if (modelDownloading) return
-        val url = etVoiceModelUrl.text.toString().trim()
-        if (url.isEmpty()) {
-            Toast.makeText(this, "请先填写下载地址", Toast.LENGTH_SHORT).show()
+    /** 服务端已独立：管理台是账本的 Web 控制台（{账本}/admin），无账本地址时入口隐藏 */
+    private fun openConsole() {
+        val ledger = RealmStore.profile(this)
+            ?.takeIf { it.verified }
+            ?.let { RealmStore.ledgerUrl(this, it.realmId) }
+            ?.takeIf { it.isNotEmpty() }
+            ?: Prefs.inboxUrlOverride(this).takeIf { it.isNotEmpty() }
+        if (ledger == null) {
+            Toast.makeText(this, "尚未获取到账本地址，请先完成配对", Toast.LENGTH_LONG).show()
             return
         }
-        Prefs.setVoiceModelUrl(this, url)
-        modelDownloading = true
-        btnDownloadModel.isEnabled = false
-        tvModelDownload.text = "准备下载…"
-        Thread {
-            ModelDownloader.download(this, url, object : ModelDownloader.Callback {
-                override fun onProgress(downloaded: Long, total: Long) {
-                    val dl = downloaded / 1024.0 / 1024.0
-                    val text = if (total > 0) {
-                        "%.1f MB / %.1f MB".format(dl, total / 1024.0 / 1024.0)
-                    } else {
-                        "%.1f MB".format(dl)
-                    }
-                    runOnUiThread { tvModelDownload.text = text }
-                }
-
-                override fun onDone() {
-                    runOnUiThread {
-                        modelDownloading = false
-                        btnDownloadModel.isEnabled = true
-                        tvModelDownload.text = "模型已就位"
-                        tvVoiceHint.text = buildString {
-                            append("离线模型已下载（sherpa-onnx 中英双语）。")
-                            if (!SpeechRecognizer.isRecognitionAvailable(this@SettingsActivity)) {
-                                append("本机没有系统语音识别服务（无 GMS 的 ROM 常见）。")
-                            }
-                            append("需授予录音权限。")
-                        }
-                        Toast.makeText(this@SettingsActivity, "离线模型下载完成", Toast.LENGTH_LONG).show()
-                    }
-                }
-
-                override fun onError(msg: String) {
-                    runOnUiThread {
-                        modelDownloading = false
-                        btnDownloadModel.isEnabled = true
-                        tvModelDownload.text = msg
-                        Toast.makeText(this@SettingsActivity, msg, Toast.LENGTH_LONG).show()
-                    }
-                }
-            })
-        }.start()
-    }
-
-    /** 下载离线引擎：地址先落 Prefs，子线程下载+解压，进度显示在按钮旁 */
-    private fun startEngineDownload() {
-        if (engineDownloading) return
-        val url = etVoiceEngineUrl.text.toString().trim()
-        if (url.isEmpty()) {
-            Toast.makeText(this, "请先填写下载地址", Toast.LENGTH_SHORT).show()
-            return
+        val url = "${ledger.trimEnd('/')}/admin"
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (e: Exception) {
+            Toast.makeText(this, "无法打开管理台（$url）", Toast.LENGTH_LONG).show()
         }
-        Prefs.setVoiceEngineUrl(this, url)
-        engineDownloading = true
-        btnDownloadEngine.isEnabled = false
-        tvEngineDownload.text = "准备下载…"
-        Thread {
-            ModelDownloader.downloadEngine(this, url, object : ModelDownloader.Callback {
-                override fun onProgress(downloaded: Long, total: Long) {
-                    val dl = downloaded / 1024.0 / 1024.0
-                    val text = if (total > 0) {
-                        "%.1f MB / %.1f MB".format(dl, total / 1024.0 / 1024.0)
-                    } else {
-                        "%.1f MB".format(dl)
-                    }
-                    runOnUiThread { tvEngineDownload.text = text }
-                }
-
-                override fun onDone() {
-                    runOnUiThread {
-                        engineDownloading = false
-                        btnDownloadEngine.isEnabled = true
-                        tvEngineDownload.text = "引擎已就位"
-                        Toast.makeText(this@SettingsActivity, "离线引擎下载完成", Toast.LENGTH_LONG).show()
-                    }
-                }
-
-                override fun onError(msg: String) {
-                    runOnUiThread {
-                        engineDownloading = false
-                        btnDownloadEngine.isEnabled = true
-                        tvEngineDownload.text = msg
-                        Toast.makeText(this@SettingsActivity, msg, Toast.LENGTH_LONG).show()
-                    }
-                }
-            })
-        }.start()
     }
 
     /** 手动检查更新：结果 Toast/弹窗提示；有新版复用启动自动检查的更新对话框 */
+    /** AND-RT-03：后台实时能力诊断——五项检测；厂商 ROM 无法程序化检测的项标注"需手动设置引导" */
+    private fun showBgCapabilityDiagnostics() {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val batteryOk = Build.VERSION.SDK_INT < 23 ||
+            pm.isIgnoringBatteryOptimizations(applicationContext.packageName)
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notifOk = nm.areNotificationsEnabled()
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+        val netOk = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        val fgsDeclared = try {
+            val info = packageManager.getServiceInfo(
+                android.content.ComponentName(this, ConversationForegroundService::class.java), 0)
+            info.isEnabled && Build.VERSION.SDK_INT >= 26
+        } catch (e: Exception) { false }
+        val lines = listOf(
+            "① Android 版本：API ${Build.VERSION.SDK_INT}（Android ${Build.VERSION.RELEASE}）" +
+                if (Build.VERSION.SDK_INT >= 34) " — 前台服务 dataSync 类型受 6h/24h 系统限额，超时自动收口" else "",
+            "② 电池优化：" + if (batteryOk) "已忽略（不受限）" else "被优化 — 长任务可能被冻结",
+            "③ 通知权限：" + if (notifOk) "已授予" else "未授予 — 常驻通知不可见（连接仍工作）",
+            "④ 前台服务可用性：" + if (fgsDeclared) "已声明（dataSync）" else "不可用" +
+                " — 厂商 ROM（自启动/后台运行）无法程序化检测，需手动设置引导",
+            "⑤ 网络状态：" + if (netOk) "有可用网络" else "无可用网络"
+        ).joinToString("\n")
+        AlertDialog.Builder(this)
+            .setTitle("后台实时能力")
+            .setMessage(lines + "\n\n提示：有待审批/待回答时会发出系统通知；通知仅在 app 运行期间送达。\n部分厂商 ROM 需在系统设置中手动允许「自启动」与「后台运行」，并将本应用电池策略设为「不限制」。")
+            .setPositiveButton("去设置") { _, _ -> showGoSettingsSheet() }
+            .setNegativeButton("知道了", null)
+            .show()
+    }
+
+    /** AND-RT-06：厂商权限引导——电池优化 / 自启动 / 通知权限三个 ACTION 直达 */
+    private fun showGoSettingsSheet() {
+        val items = arrayOf("电池优化（设为不限制）", "自启动 / 后台运行（厂商 ROM）", "通知权限")
+        AlertDialog.Builder(this)
+            .setTitle("去设置")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> openSafely(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS), "电池优化设置")
+                    1 -> openAutostartSettings()
+                    2 -> {
+                        val intent = if (Build.VERSION.SDK_INT >= 26)
+                            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                        else
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                        openSafely(intent, "通知设置")
+                    }
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** 厂商自启动页直达：常见 ROM 组件逐个尝试，全失败回退应用详情页 */
+    private fun openAutostartSettings() {
+        val candidates = listOf(
+            // MIUI
+            Intent().setComponent(android.content.ComponentName.unflattenFromString(
+                "com.miui.securitycenter/com.miui.permcenter.autostart.AutoStartManagementActivity")),
+            // 华为/EMUI
+            Intent().setComponent(android.content.ComponentName.unflattenFromString(
+                "com.huawei.systemmanager/com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity")),
+            Intent().setComponent(android.content.ComponentName.unflattenFromString(
+                "com.huawei.systemmanager/com.huawei.systemmanager.optimize.process.ProtectActivity")),
+            // OPPO/ColorOS
+            Intent().setComponent(android.content.ComponentName.unflattenFromString(
+                "com.coloros.safecenter/com.coloros.safecenter.permission.startup.StartupAppListActivity")),
+            Intent().setComponent(android.content.ComponentName.unflattenFromString(
+                "com.oppo.safe/com.oppo.safe.permission.startup.StartupAppListActivity")),
+            // vivo/FuntouchOS
+            Intent().setComponent(android.content.ComponentName.unflattenFromString(
+                "com.vivo.permissionmanager/com.vivo.permissionmanager.activity.BgStartUpManagerActivity")),
+            // 一加/氢氧 OS
+            Intent().setComponent(android.content.ComponentName.unflattenFromString(
+                "com.oneplus.security/com.oneplus.security.chainlaunch.view.ChainLaunchAppListActivity")),
+            // 三星
+            Intent().setComponent(android.content.ComponentName.unflattenFromString(
+                "com.samsung.android.lool/com.samsung.android.sm.battery.ui.BatteryActivity")),
+            // 兜底：应用详情页（自启动开关多数在 ROM 的应用详情内）
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+        )
+        for (intent in candidates) {
+            try {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(intent)
+                return
+            } catch (e: Exception) { /* 该 ROM 无此组件，试下一个 */ }
+        }
+        Toast.makeText(this, "无法打开自启动设置", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun openSafely(intent: Intent, label: String) {
+        try { startActivity(intent) } catch (e: Exception) {
+            Toast.makeText(this, "无法打开$label", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** 新会话默认值模型下拉：服务端列表（display_name）优先，回退预置；当前已存值不在列表时追加保留。
+     *  未显式设置（跟随 CLI 默认）时首项插入「跟随 CLI 默认」（值为空串）并默认选中。 */
+    private fun refreshDefaultModelChoices(serverModels: List<ModelItem>) {
+        val current = Prefs.defaultModel(this)
+        val baseChoices: List<String>
+        val baseLabels: List<String>
+        if (serverModels.isNotEmpty()) {
+            baseChoices = serverModels.map { it.model }
+            baseLabels = serverModels.map { it.displayName }
+        } else {
+            baseChoices = Api.MODEL_PRESETS
+            baseLabels = Api.MODEL_PRESETS.map { it.removePrefix("kimi-code/") }
+        }
+        // 未显式设置：首项为「跟随 CLI 默认」（空串），默认选中
+        val (choices, labels) = if (current.isEmpty()) {
+            listOf(Api.MODEL_CLI_DEFAULT) + baseChoices to
+                listOf(Api.MODEL_CLI_DEFAULT_LABEL) + baseLabels
+        } else {
+            baseChoices to baseLabels
+        }
+        defaultModelChoices = if (current.isNotEmpty() && current !in choices) choices + current else choices
+        val allLabels = if (current.isNotEmpty() && current !in choices) labels + current else labels
+        spinnerDefaultModel.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            allLabels
+        )
+        spinnerDefaultModel.setSelection(defaultModelChoices.indexOf(current).coerceAtLeast(0))
+    }
+
+    /** 拉当前主机模型列表刷新默认值下拉；失败/为空静默保持预置 */
+    private fun loadDefaultModels() {
+        Thread {
+            try {
+                val models = Api.listModels(Prefs.serverUrl(this), Prefs.token(this))
+                if (models.isEmpty()) return@Thread
+                runOnUiThread {
+                    if (!isDestroyed) refreshDefaultModelChoices(models)
+                }
+            } catch (e: Exception) {
+                // 旧服务端无此接口/网络抖动：静默回退预置
+            }
+        }.start()
+    }
+
     private fun checkUpdate() {
         tvUpdateDownload.text = "正在检查更新…"
         AppUpdater.checkLatest(this) { result ->
@@ -250,42 +380,42 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
-    /** 重建全局模型下拉：当前已存模型不在列表时追加保留（服务端已删/自定义值） */
-    private fun refreshModelChoices() {
-        val current = Prefs.model(this)
-        if (current.isNotEmpty() && current !in modelChoices) {
-            modelChoices = modelChoices + current
-            modelLabels = modelLabels + current
-        }
-        spinnerModel.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
-            modelLabels
-        )
-        spinnerModel.setSelection(modelChoices.indexOf(current).coerceAtLeast(0))
-    }
-
-    /** 拉取服务端模型列表填充全局模型下拉（display_name 展示，model id 为值）；失败/为空静默回退预置 */
-    private fun loadModels() {
+    /** CP-SLIM-V2-AND：后台拉取服务端可见主机清单并应用门禁；
+     *  清单缺失（null/空）或 fellBack 时保持现有手填可用（不锁死老用户）。 */
+    private fun refreshVisibleHostsGate() {
+        val app = applicationContext
         Thread {
-            try {
-                val models = Api.listModels(Prefs.serverUrl(this), Prefs.token(this))
-                if (models.isEmpty()) return@Thread
-                runOnUiThread {
-                    modelChoices = models.map { it.model }
-                    modelLabels = models.map { it.displayName }
-                    refreshModelChoices()
-                }
-            } catch (e: Exception) {
-                // 旧服务端无此接口/网络抖动：静默回退预置
+            val visible = try { DevicePairing.fetchVisibleHosts(app) } catch (e: Exception) { null }
+            val result = DevicePairing.selectorGate(Prefs.profiles(app), visible)
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                gate = result
+                renderProfiles()
             }
         }.start()
     }
 
-    private fun renderProfiles() {        profileList.removeAllViews()
+    private fun renderProfiles() {
+        profileList.removeAllViews()
         val active = Prefs.activeProfile(this)
-        for (p in Prefs.profiles(this)) {
+        val profiles = gate.profiles.ifEmpty { Prefs.profiles(this) }
+        for (p in profiles) {
             profileList.addView(profileRow(p, active?.id == p.id))
+        }
+        // 已配对且清单收敛时：手填入口隐藏（新增/编辑/删除）；回退路径手填保持可用
+        val manualAllowed = !gate.constrained
+        btnAddProfile.visibility = if (manualAllowed) View.VISIBLE else View.GONE
+        tvHostGateHint.visibility = View.GONE
+        if (gate.constrained) {
+            tvHostGateHint.text = "主机列表由服务端下发（${gate.profiles.size} 台）"
+            tvHostGateHint.visibility = View.VISIBLE
+        } else if (Prefs.token(this).isEmpty()) {
+            // 未配对：空态引导去「配对设备」（扫码/短码配对）
+            tvHostGateHint.text = "尚未配对设备：点下方「配对设备」扫码或输入短码完成配对"
+            tvHostGateHint.visibility = View.VISIBLE
+        } else if (gate.fellBack) {
+            tvHostGateHint.text = "服务端清单与本机档案不匹配，已回退本地列表"
+            tvHostGateHint.visibility = View.VISIBLE
         }
     }
 
@@ -308,17 +438,22 @@ class SettingsActivity : AppCompatActivity() {
             text = "${p.name}\n${p.url}${if (p.token.isEmpty()) "（未填 Token）" else ""}"
             textSize = 14f
             setTextColor(getColor(R.color.text_primary))
-            setTypeface(typeface, if (isActive) Typeface.BOLD else Typeface.NORMAL)
+            // 只用系统真实字重；不对 CJK 合成伪粗体。
+            typeface = Typeface.create("sans", Typeface.NORMAL)
             setOnClickListener { radio.performClick() }
         }
+        // CP-SLIM-V2-AND：清单收敛时存量档案只读展示（编辑/删除隐藏，下版删数据）
+        val showActions = !gate.constrained
         val btnEdit = Button(this).apply {
             text = "编辑"
             textSize = 12f
+            visibility = if (showActions) View.VISIBLE else View.GONE
             setOnClickListener { editProfile(p) }
         }
         val btnDelete = Button(this).apply {
             text = "删除"
             textSize = 12f
+            visibility = if (showActions) View.VISIBLE else View.GONE
             setOnClickListener { confirmDelete(p) }
         }
         row.addView(radio)
@@ -352,7 +487,7 @@ class SettingsActivity : AppCompatActivity() {
             .setPositiveButton("保存") { _, _ ->
                 val name = etName.text.toString().trim()
                 val url = etUrl.text.toString().trim().trimEnd('/')
-                val token = etToken.text.toString().trim()
+                val token = Prefs.sanitizeToken(etToken.text.toString())
                 if (name.isEmpty() || url.isEmpty()) {
                     Toast.makeText(this, "名称和地址不能为空", Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
@@ -373,91 +508,6 @@ class SettingsActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun showImportDialog(prefill: String = "") {
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 24, 48, 0)
-        }
-        val etImport = EditText(this).apply {
-            hint = "粘贴 kimi-mobile://connect 链接或 JSON 卡片"
-            minLines = 4
-            gravity = Gravity.TOP
-            setText(prefill)
-            if (prefill.isNotEmpty()) setSelection(prefill.length)
-        }
-        container.addView(etImport)
-
-        AlertDialog.Builder(this)
-            .setTitle("导入服务器")
-            .setView(container)
-            .setPositiveButton("导入") { _, _ -> importProfile(etImport.text.toString()) }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
-    /** 解析 deeplink / JSON 卡片并落为档案；同 url 已存在时仅更新 token，否则新建并置为当前主机 */
-    private fun importProfile(raw: String) {
-        val text = raw.trim()
-        if (text.isEmpty()) {
-            Toast.makeText(this, "请先粘贴链接或 JSON 卡片", Toast.LENGTH_SHORT).show()
-            return
-        }
-        var name = ""
-        var url = ""
-        var token = ""
-        when {
-            text.startsWith("{") -> {
-                val o = try {
-                    JSONObject(text)
-                } catch (e: Exception) {
-                    Toast.makeText(this, "JSON 解析失败：${e.message}", Toast.LENGTH_LONG).show()
-                    return
-                }
-                name = o.optString("name").trim()
-                url = o.optString("url").trim()
-                token = o.optString("token").trim()
-            }
-            text.startsWith("kimi-mobile://connect") -> {
-                val uri = Uri.parse(text)
-                name = uri.getQueryParameter("name")?.trim().orEmpty()
-                url = uri.getQueryParameter("url")?.trim().orEmpty()
-                token = uri.getQueryParameter("token")?.trim().orEmpty()
-            }
-            else -> {
-                Toast.makeText(this, "无法识别：需以 kimi-mobile://connect 开头，或为 JSON 卡片", Toast.LENGTH_LONG).show()
-                return
-            }
-        }
-        url = url.trimEnd('/')
-        if (!url.startsWith("http://") && !url.startsWith("https://")) {
-            Toast.makeText(this, "url 无效：需以 http:// 或 https:// 开头", Toast.LENGTH_LONG).show()
-            return
-        }
-        if (token.isEmpty()) {
-            Toast.makeText(this, "缺少 token", Toast.LENGTH_LONG).show()
-            return
-        }
-        if (name.isEmpty()) {
-            name = Uri.parse(url).host?.takeIf { it.isNotEmpty() } ?: url
-        }
-
-        val existing = Prefs.profiles(this).firstOrNull { it.url.trimEnd('/') == url }
-        val profile = if (existing != null) {
-            existing.copy(token = token)
-        } else {
-            HostProfile(
-                id = "import-${System.currentTimeMillis()}",
-                name = name,
-                url = url,
-                token = token
-            )
-        }
-        Prefs.upsertProfile(this, profile)
-        Prefs.setActiveProfile(this, profile.id)
-        renderProfiles()
-        Toast.makeText(this, "已导入：${profile.name}", Toast.LENGTH_SHORT).show()
-    }
-
     private fun confirmDelete(p: HostProfile) {
         AlertDialog.Builder(this)
             .setTitle("删除主机")
@@ -468,5 +518,36 @@ class SettingsActivity : AppCompatActivity() {
             }
             .setNegativeButton("取消", null)
             .show()
+    }
+
+    /** ADR-REALM-v1 D3：展示服务端下发的角色/能力（last-known-good；无则不显示，不报错）。 */
+    private fun renderRealmCaps() {
+        val tv = findViewById<TextView>(R.id.tvRealmCaps)
+        val profile = RealmStore.profile(this)
+        val caps = RealmCapabilitiesFetcher.cached(this)
+        if (caps == null) {
+            tv.visibility = View.GONE
+            return
+        }
+        tv.visibility = View.VISIBLE
+        tv.text = buildString {
+            append("Realm ${profile?.realmId?.take(8).orEmpty()} · 角色 ${caps.role.ifEmpty { "未授权" }}")
+            if (caps.capabilities.isNotEmpty()) append(" · 能力 ${caps.capabilities.joinToString()}")
+        }
+        RealmCapabilitiesFetcher.refreshAsync(this) { runOnUiThread { if (!isDestroyed) renderRealmCaps() } }
+    }
+
+    /** 服务端版本联动：优先 Realm Manifest，回落 {账本}/api/v1/meta；两处都没有 → 隐藏该行。 */
+    private fun renderServerVersion() {
+        if (isDestroyed) return
+        val label = ServerVersion.cachedInfo()?.takeIf { it.serverVersion.isNotEmpty() }?.let {
+            "服务端版本 ${it.serverVersion}（${if (it.source == "manifest") "Realm Manifest" else "meta"}）"
+        }
+        if (label == null) {
+            tvServerVersion.visibility = View.GONE
+            return
+        }
+        tvServerVersion.visibility = View.VISIBLE
+        tvServerVersion.text = label
     }
 }

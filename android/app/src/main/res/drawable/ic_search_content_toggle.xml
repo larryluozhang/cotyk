@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 关闭：消息轮廓；开启：消息内多一枚勾，不只靠颜色表示选中。 -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_checked="true" android:drawable="@drawable/ic_search_content_on" />
+    <item android:drawable="@drawable/ic_search_content_off" />
+</selector>

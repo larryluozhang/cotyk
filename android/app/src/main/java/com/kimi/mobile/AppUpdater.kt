@@ -27,7 +27,7 @@ import java.security.MessageDigest
 object AppUpdater {
 
     private const val MANIFEST_URL =
-        "https://github.com/larryluozhang/kimi-mobile/releases/download/app-latest/latest.json"
+        "https://github.com/larryluozhang/cotyk/releases/download/app-latest/latest.json"
     private const val FILE_PROVIDER_AUTHORITY = "com.kimi.mobile.fileprovider"
 
     data class UpdateInfo(

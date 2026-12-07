@@ -9,13 +9,14 @@
     android:paddingTop="6dp"
     android:paddingBottom="6dp">
 
-    <TextView
+    <!-- 正文行距固定1.0：Markwon TableRowSpan 行高不含倍率，>1 表格多行单元格逐行叠字（2026-11-30实证）；段落间距由 markwon blockSpacing 承担 -->
+            <TextView
         android:layout_width="32dp"
         android:layout_height="32dp"
         android:background="@drawable/bg_avatar_ai"
         android:gravity="center"
         android:text="K"
-        android:textColor="@android:color/white"
+        android:textColor="@color/text_primary"
         android:textSize="14sp"
         android:textStyle="bold" />
 
@@ -42,7 +43,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:background="@drawable/bg_bubble_assistant"
-            android:lineSpacingMultiplier="1.3"
+            android:lineSpacingMultiplier="1.0"
             android:textColor="@color/text_primary"
             android:textSize="15sp" />
 

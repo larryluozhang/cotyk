@@ -1,6 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Kimi Mobile</string>
+    <string name="app_name">COTYK</string>
+    <string name="app_slogan">One Human. Many Agents.</string>
+    <string name="app_slogan_zh">人类主控的 AI Agent 协作工作台</string>
     <string name="copied">已复制到剪贴板</string>
-    <string name="empty_sessions">该工作区暂无会话\n点上方「新建会话」开始</string>
+    <string name="empty_sessions">暂无会话\n点上方「新建会话」开始</string>
+    <string name="dispatch_section_title">🤖 调度任务</string>
+    <string name="empty_dispatch_sessions">暂无调度会话</string>
+    <string name="search_sessions_hint_title">搜索全部主机的会话标题</string>
+    <string name="search_sessions_hint_content">搜索全部主机的标题和消息</string>
+    <string name="search_content_hint">同时搜索消息内容</string>
+    <string name="search_content_off">消息内容搜索：关闭；点按开启</string>
+    <string name="search_content_on">消息内容搜索：开启；点按关闭</string>
+    <string name="evidence_fallback">该条目缺少会话信息，请前往飞书查看完整证据</string>
+    <string name="g15_anomaly_note_hint">为什么仍要合并（≥10字）</string>
+    <string name="g15_anomaly_note_short">请填写理由（至少 10 个字），服务端需要确认这是有意合并</string>
+    <!-- 设置页「新会话默认值」权限模式下拉：顺序与 SettingsActivity 保存分支（manual/yolo/auto）一一对应 -->
+    <string-array name="default_permission_modes">
+        <item>每步确认</item>
+        <item>常规自动</item>
+        <item>完全放权（危险）</item>
+    </string-array>
 </resources>
