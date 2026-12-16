@@ -436,27 +436,36 @@ def overview(principal: dict = Depends(require_caps('admin.ops'))) -> dict:
         },
     }
 
-@router.get("/registry/bridges")
-def registry_bridges(principal: dict = Depends(require_caps('admin.ops'))) -> dict:
-    """主机目录代理：服务端代取注册表桥清单——绕开浏览器 CORS 与 realm 键不一致
-    （FIX-REGISTRY-PROXY：页面直连 :9400 从 mac 浏览器不可达+无 CORS 头+realms/default 404 三连）"""
-    import urllib.request
-    registry = os.environ.get("LEDGER_REGISTRY_URL", "http://localhost:9400")
-    realm = "realm-6b1f2a5e-8c4d-4f9e-9a7b-2d3c4e5f6a7b"
+def _current_realm_id() -> str:
+    """当前账本库的 realm_id（realm_state 真源；读不到回落 default）。"""
     try:
         from ledger.core import Ledger
         row = Ledger(_db_path()).conn.execute(
             "SELECT realm_id FROM realm_state LIMIT 1").fetchone()
         if row and row["realm_id"]:
-            realm = row["realm_id"]
+            return row["realm_id"]
     except Exception:
         pass
-    url = registry.rstrip("/") + "/api/v1/realms/" + realm + "/bridges"
+    return "default"
+
+
+@router.get("/registry/bridges")
+def registry_bridges(principal: dict = Depends(require_caps('admin.ops'))) -> dict:
+    """主机目录代理：服务端代取注册表桥清单——绕开浏览器 CORS 与 realm 键不一致
+    （FIX-REGISTRY-PROXY：页面直连 :9400 从 mac 浏览器不可达+无 CORS 头+realms/default 404 三连）"""
+    from ledger import registry_directory as _regdir
+    realm = _regdir.normalize_realm(_current_realm_id())
     try:
-        with urllib.request.urlopen(url, timeout=8) as r:
-            return json.loads(r.read().decode())
+        data = _regdir.fetch_directory(realm, timeout=8)
+    except RuntimeError as e:
+        # 凭证未配置：明确报配置缺失，不伪装成网络 401
+        raise HTTPException(status_code=503, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"注册表不可达: {e}")
+    # 前端消费 {items:[...]}（admin_static/index.html:3233/3688）；
+    # 注册表原响应是 {realm_id, bridges}——统一成 items，并保留原键。
+    items = data.get("items") or data.get("bridges") or []
+    return {**data, "items": items}
 
 
 @router.post("/bridge-install-token")
@@ -1029,16 +1038,11 @@ class BridgeInstallRemoteBody(BaseModel):
 
 def _install_defaults(body: BridgeInstallRemoteBody) -> tuple[str, str, str]:
     """registry/realm/endpoint 的服务端默认（与向导 JS 同源逻辑）。"""
-    registry = os.environ.get("LEDGER_REGISTRY_URL", "http://localhost:9400")
-    realm = "realm-6b1f2a5e-8c4d-4f9e-9a7b-2d3c4e5f6a7b"
-    try:
-        from ledger.core import Ledger
-        row = Ledger(_db_path()).conn.execute(
-            "SELECT realm_id FROM realm_state LIMIT 1").fetchone()
-        if row and row["realm_id"]:
-            realm = row["realm_id"]
-    except Exception:
-        pass
+    from ledger import registry_directory as _regdir
+    registry = _regdir.registry_url()
+    # 注册表侧 realm 键用字面 "default"（账本 realm_state 是 M0 UUID），
+    # 不归一会把新装的桥注册成第二个 realm，目录永远搜不到它。
+    realm = _regdir.normalize_realm(_current_realm_id())
     endpoint = body.endpoint or f"http://{body.ssh_host}:{body.port}"
     return registry, realm, endpoint
 

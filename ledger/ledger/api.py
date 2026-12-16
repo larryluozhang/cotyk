@@ -1690,6 +1690,10 @@ class ApproveBody(BaseModel):
 
 class ActionBody(BaseModel):
     action: str
+    # FIX-NOTE-REPLAY：人工重派常带一句「请 rebase 到当前 main」这类指令。
+    # 原实现直接丢弃，工人只看到原合同，于是盲目重放同一错误（bf501895
+    # 2026-12-08 实证：连续 redispatch 三次都没人告诉它要先 rebase）。
+    note: Optional[str] = None
 
 
 class RecoveryApprovalBody(BaseModel):
@@ -2211,11 +2215,12 @@ def task_action(prefix: str, body: ActionBody,
                     detail=f"任务状态为 {task['status']}，不可 {action}"
                            f"（支持：{ '/'.join(allowed_from) }；"
                            f"merged/运行中请走正常流程或先取消）")
+            note = (body.note or "").strip()
             ledger.transition_task(
                 task_id, "pending", actor_type="human", actor_id="app",
                 event_type="task.redispatched" if action == "redispatch"
                 else "task.takeover",
-                payload={"action": action})
+                payload={"action": action, **({"note": note} if note else {})})
             # 连带把该任务 lost/suspected 的 attempt 标 stale（不再等待确认）
             for a in ledger.conn.execute(
                     "SELECT attempt_id FROM attempts WHERE task_id=? AND"

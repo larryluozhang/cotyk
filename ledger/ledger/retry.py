@@ -21,6 +21,14 @@ from datetime import datetime, timezone
 RETRYABLE_REASONS = {"bridge_error", "dispatch_failed_retryable", "attempt_orphan",
                      "attempt_timeout", "attempt_silent"}
 
+# 返工意见投递上限（字符）。
+# - owner_reject / task_reject：owner 亲手写的返工指令，全文投递。人类很难在
+#   一次打回里写超过这个量级；设护栏只为挡住程序误写（整段日志/堆栈）把
+#   prompt 撑爆。桥侧投递走 stdin / JSON，本身无长度限制。
+# - llm_g15_judge：模型输出，无固定结构，维持小上限省 token。
+REASON_HARD_LIMIT = 60000
+LLM_JUDGE_REASON_LIMIT = 1200
+
 # 终态 attempt：返工不依赖其旧会话仍活着——G 失败后旧会话探活返回
 # BLOCK/RECONCILE（桥重启/QUARANTINE/STALE_SCHEDULER 等）只影响旧会话，
 # 新 attempt 派单时会重新 ensure_session。曾因对终态 attempt 也探活并静默
@@ -124,12 +132,19 @@ class RetryManager:
         # 2026-12-04：基础设施故障（额度耗尽/网关限流/桥不可达）的 attempt
         # 同样不计入上限——否则网关 429 一轮就能把 3 次预算烧光，任务永远
         # blocked，而"修额度分类"的任务本身也烧在其中（死锁实证）。
-        from .recovery import infra_attempt_ids
+        from .recovery import infra_attempt_ids, execution_direction_attempt_ids
         _infra = infra_attempt_ids(self.L.conn)
+        # DRIFT-CLASS-20261215：合同执行方向错误（dir_drift/origin_drift）不算
+        # 能力/环境失败——烧 attempt 预算会形成「返工→又扣满→blocked」死循环。
+        # 与 INFRA_CLASSES 语义不同：不进挂起/退避，只从 max_attempts 封顶排除；
+        # reworks 上限（空交付返工次数）另行计算，仍封顶防无限循环。
+        _exec_dir = execution_direction_attempt_ids(self.L.conn)
         _rows = self.L.conn.execute(
             "SELECT attempt_id FROM attempts WHERE task_id=? AND status != 'stale'",
             (task_id,)).fetchall()
-        n_attempts = sum(1 for r in _rows if r["attempt_id"] not in _infra)
+        n_attempts = sum(1 for r in _rows
+                         if r["attempt_id"] not in _infra
+                         and r["attempt_id"] not in _exec_dir)
         max_attempts = int(contract.get("max_attempts", 3))
         if n_attempts >= max_attempts:
             self.session_allocator.transition_task_guarded(task_id, "blocked", actor_type="dispatcher",
@@ -137,7 +152,16 @@ class RetryManager:
             self.notify(f"⛔ 任务 {task_id[:8]} attempt 达上限 {max_attempts}，"
                         f"转 blocked 等人工")
             return
-        if task["status"] == "changes_requested":
+        from .recovery import EXECUTION_DIRECTION_CLASSES
+        _latest_att = self.L.latest_attempt(task_id)
+        _latest_is_exec_dir = bool(_latest_att and self.L.conn.execute(
+            "SELECT 1 FROM failure_records WHERE attempt_id=? AND failure_class IN"
+            " (?,?)", (_latest_att["attempt_id"],) + EXECUTION_DIRECTION_CLASSES)
+            .fetchone())
+        # 返工上限：changes_requested（门禁/人工返工）与 dir_drift/origin_drift
+        # （方向错返工）都计入 reworks 并封顶——方向错不烧 attempt 预算但返工
+        # 次数仍封顶，防空交付死循环。
+        if task["status"] == "changes_requested" or _latest_is_exec_dir:
             reworks = self.L.conn.execute(
                 "SELECT COUNT(*) c FROM attempts WHERE task_id=? AND"
                 " supersedes_attempt_id IS NOT NULL", (task_id,)).fetchone()["c"]
@@ -210,7 +234,19 @@ class RetryManager:
                 continue
             reason = (ev.get("reason") or "").strip()
             if reason:
-                comments.append(f"[{d['decision']}] " + reason[-1200:])
+                # REWORK-REASON-FULL（2026-12-10，owner 要求）：owner 的打回理由
+                # 全文投递给工人，不再做 4000 字压缩。原 `reason[-1200:]` 只留尾部
+                # （MR 8557eb5b 实测 3195 字理由里结论在头、返工路径在中段全丢）；
+                # 改头尾保留后仍要截 4000，owner 明确反对。桥侧投递走 stdin/JSON，
+                # 无长度限制，长理由只是多花 token——正确性优先。
+                # 仅保留病态输入护栏：超过 REASON_HARD_LIMIT 才截断并显式标注。
+                limit = (REASON_HARD_LIMIT if d["decision"] == "owner_reject"
+                         else LLM_JUDGE_REASON_LIMIT)
+                if len(reason) > limit:
+                    reason = (reason[:limit]
+                              + f"\n\n……（理由超过 {limit} 字符护栏，已截断；"
+                              "完整版在 merge_decisions.decision=owner_reject）")
+                comments.append(f"[{d['decision']}] " + reason)
         row = self.L.conn.execute(
             "SELECT payload_json FROM events WHERE aggregate_type='task'"
             " AND aggregate_id=? AND event_type='task.changes_requested'"
@@ -219,7 +255,13 @@ class RetryManager:
             reason = (json.loads(row["payload_json"] or "{}").get("reason")
                       or "").strip()
             if reason:
-                comments.append("[task_reject] " + reason[-1200:])
+                # task.changes_requested 事件里的 reason 与 owner_reject 同源
+                # （人工/接口写下的整段返工指令），同样全文投递。
+                if len(reason) > REASON_HARD_LIMIT:
+                    reason = reason[:REASON_HARD_LIMIT] + (
+                        f"\n\n……（理由超过 {REASON_HARD_LIMIT} 字符护栏，"
+                        "已截断）……")
+                comments.append("[task_reject] " + reason)
         if not comments:
             return
         self.L.conn.execute(
@@ -233,11 +275,31 @@ class RetryManager:
             "SELECT meta_json FROM artifacts WHERE task_id=? AND"
             " kind='rework_feedback' ORDER BY created_at DESC LIMIT 1",
             (task_id,)).fetchone()
-        if not row:
+        parts = []
+        if row:
+            comments = json.loads(row["meta_json"]).get("comments", [])
+            parts.append("\n\n上轮验收未过，请按以下意见返工"
+                         "（不要重复已通过的改动）：\n" + "\n".join(comments))
+        # FIX-NOTE-REPLAY：把最近一次人工重派附言带回工人 prompt。
+        # 只取最近一条：旧 note 描述的现场可能早已不成立，堆叠会误导。
+        note = self.last_redispatch_note(task_id)
+        if note:
+            parts.append("\n\n【人工重派指令·优先执行】\n" + note)
+        return "".join(parts)
+
+    def last_redispatch_note(self, task_id: str) -> str:
+        """最近一次人工 redispatch/takeover 附带的操作指令（无则空串）。"""
+        row = self.L.conn.execute(
+            "SELECT payload_json FROM events WHERE aggregate_id=? AND"
+            " event_type IN ('task.redispatched','task.takeover')"
+            " ORDER BY occurred_at DESC, rowid DESC LIMIT 1",
+            (task_id,)).fetchone()
+        if row is None:
             return ""
-        comments = json.loads(row["meta_json"]).get("comments", [])
-        return ("\n\n上轮验收未过，请按以下意见返工（不要重复已通过的改动）：\n"
-                + "\n".join(comments))
+        try:
+            return (json.loads(row["payload_json"] or "{}").get("note") or "").strip()
+        except (json.JSONDecodeError, TypeError):
+            return ""
 
     # ---------- Cancel 协议 ----------
     def cancel_task(self, task_id: str, *, reason: str = "user_request",

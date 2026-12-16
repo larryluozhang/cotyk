@@ -307,6 +307,8 @@ def start_g3_canary(conn, ledger, bridge_id: str, *, repo: str,
     if row["status"] == "registered":
         _br.transition_status(conn, bridge_id, "validating", actor=actor)
     contract = build_canary_contract(bridge_id, repo)
+    # DEP-GATE-EXEMPT: 桥 G3 canary 验收任务——系统内部基建验收（force_dup
+    # 合法重复+审计），非用户派单，不挂同仓依赖闸门。
     task_id = ledger.create_task(
         title=f"{CANARY_CONTRACT_MARKER}: {bridge_id} G3 调度验收",
         contract=json.dumps(contract, ensure_ascii=False), actor=actor,

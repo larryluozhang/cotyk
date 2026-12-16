@@ -1,0 +1,26 @@
+# task-ledger G15 异步二审 worker（python3 -m ledger.g15_worker）
+# 常驻循环：每 G15_WORKER_POLL_S（默认 2 秒）轮询一次，单轮异常不退出。
+# LEDGER_DB 必须显式指向 default realm 库（缺省是 ~/.task-ledger/ledger.db，错库）。
+# 安装（146，见 deploy/README.md「G15 二审 Worker」一节）：
+#   cp deploy/task-ledger-g15-worker.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now task-ledger-g15-worker
+[Unit]
+Description=task-ledger G15 async review worker (default realm)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/task-ledger
+Environment=LEDGER_DB=%h/task-ledger/data/realms/default/task-ledger.db
+# 「-」前缀：文件缺失时不阻塞启动（其他客户主机可能没有这个 env 文件），
+# worker 会在日志里报配置缺失；FREELLMAPI_API_KEY 即来自该文件。
+EnvironmentFile=-%h/.openclaw/gateway.systemd.env
+# 二审默认档（auto:review01），客户主机可在 .service.d drop-in 里覆盖。
+Environment=RECOVERY_LLM_LADDER=auto:review01
+ExecStart=/usr/bin/python3 -m ledger.g15_worker
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

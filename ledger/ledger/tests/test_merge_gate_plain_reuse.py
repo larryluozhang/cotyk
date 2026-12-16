@@ -155,12 +155,16 @@ def test_plain_reuse_meta_cwd():
         g.tick()
         mr = L.conn.execute("SELECT * FROM merge_requests").fetchone()
         assert mr is not None, f"未建 MR，notes={notes}"
-        # head 树非空：指纹 = commit sha | 工作区指纹，两段都非空
+        # head 树非空（DESK-5/6 事故本体）：MR 绑定的 head 必须是真实提交
+        # sha，且该 sha 的 tree 非空树（e69de29 = 空树，曾是"全删式"假冲突
+        # 的根因）。MRG-LOOP-20261208-1 起 head 口径统一为纯 commit sha
+        # （不再拼工作区指纹），故此处直接从 git 侧核验 tree。
         head = mr["head_sha"]
-        assert "|" in head and len(head.split("|")) == 2
-        sha, fp = head.split("|")
-        assert sha and fp, f"head 指纹空段: {head!r}"
-        assert fp != "", "工作区指纹为空 = 空树误判复发"
+        assert head and "|" not in head, f"head 应为纯 commit sha: {head!r}"
+        rc_t, out_t = g.ssh("local", f"git -C {wt} rev-parse {head}^{{tree}}")
+        assert rc_t == 0 and out_t.strip(), f"head tree 取不到: {out_t!r}"
+        assert out_t.strip() != "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", \
+            "head 树为空 = DESK-5/6 空树误判复发"
         # diff 与实际 worktree 一致：能看到未跟踪交付文件
         rc, out = g.ssh("local", g._diff_cmd(str(wt), names_only=True))
         assert rc == 0 and "feature.txt" in out

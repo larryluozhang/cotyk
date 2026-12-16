@@ -124,10 +124,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"note: {note}")
 
     reg_cfg = runner.get("registry") or {}
-    url = reg_cfg.get("url", DEFAULT_REGISTRY_URL)
-    realm = reg_cfg.get("realm", DEFAULT_REALM)
+    from ledger import registry_directory as _regdir
+    url = reg_cfg.get("url") or _regdir.registry_url()
+    # realm 归一：账本 realm_state 是 M0 UUID，注册表侧键是字面 default
+    realm = _regdir.normalize_realm(reg_cfg.get("realm") or DEFAULT_REALM)
+    # token 顺序：runner.json.registry.token → 服务端注入的环境凭证
+    # （LEDGER_REGISTRY_TOKEN / REGISTRY_REALM_TOKENS）——此前环境里没配、
+    # runner.json 又无 registry 段，对账巡逻每次都 401。
+    token = reg_cfg.get("token") or _regdir.service_token(realm)
     try:
-        registry_bridges = fetch_registry_bridges(url, realm, reg_cfg.get("token"))
+        registry_bridges = fetch_registry_bridges(url, realm, token)
     except Exception as exc:
         print(f"registry 查询失败：{exc}")
         return 1

@@ -7,7 +7,7 @@ from collections import Counter
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
 from . import authz, backend, jsonl_store
@@ -144,25 +144,65 @@ def _mark_restart_pending():
 
 
 @router.get("/cli-config")
-def get_cli_config(backend_name: str = "codex"):
-    """CLI 配置字段树（脱敏）。Operator/Viewer 只读放行；暂只支持 codex。"""
-    if backend_name != "codex":
-        return envelope({}, code=40001, msg=f"unsupported backend: {backend_name}")
+def get_cli_config(
+    backend: str | None = Query(None, description="后端名（推荐）"),
+    backend_name: str | None = Query(None, description="后端名别名"),
+):
+    """CLI 配置字段树（脱敏）。Operator/Viewer 只读放行。
+
+    E2-B1：按后端分派（codex / kimi / claude），并同时认 `backend` 与
+    `backend_name`——此前只声明 `backend_name`，桌面端传 `backend` 被
+    FastAPI 静默忽略，恒回落 codex（选 mac:kimi 看到 codex 的字段与取值）。
+    """
     from . import cli_config
-    return envelope({"backend": backend_name, "config": cli_config.get_masked()})
+    name, err = cli_config.resolve_backend(backend, backend_name)
+    if err:
+        return JSONResponse(envelope({}, code=40001, msg=err), 400)
+    if not cli_config.supported(name):
+        return envelope({}, code=40001,
+                        msg=f"unsupported backend: {name} "
+                            f"(bridge backend={backend_build()})")
+    # 本桥只服务自己那条后端：146:claude 桥读 ~/.codex/config.toml 是跨后端
+    # 串台（9100 实测 ?backend=codex 返回了 codex 配置）。请求方与桥实际
+    # 后端不一致时明确报错，由客户端按主机档案改派，绝不返回别人的配置。
+    if name != backend_build():
+        return envelope({}, code=40001,
+                        msg=f"backend mismatch: requested={name} "
+                            f"bridge backend={backend_build()}")
+    return envelope({"backend": name, "config": cli_config.get_masked(name)})
+
+
+def backend_build() -> str:
+    from .backend import BACKEND
+    return BACKEND
 
 
 @router.patch("/cli-config")
-def patch_cli_config(body: dict, request: Request, backend_name: str = "codex"):
+def patch_cli_config(
+    body: dict,
+    request: Request,
+    backend: str | None = Query(None, description="后端名（推荐）"),
+    backend_name: str | None = Query(None, description="后端名别名"),
+):
     """白名单 PATCH：含 key/token/secret 的路径 403；写前备份、原子替换、记审计。"""
     endpoint = "PATCH /api/v1/cli-config"
-    if backend_name != "codex":
-        return envelope({}, code=40001, msg=f"unsupported backend: {backend_name}")
+    from . import cli_config
+    name, err = cli_config.resolve_backend(backend, backend_name)
+    if err:
+        return JSONResponse(envelope({}, code=40001, msg=err), 400)
+    if not cli_config.supported(name):
+        return envelope({}, code=40001,
+                        msg=f"unsupported backend: {name} "
+                            f"(bridge backend={backend_build()})")
+    if name != backend_build():
+        return envelope({}, code=40001,
+                        msg=f"backend mismatch: requested={name} "
+                            f"bridge backend={backend_build()}")
     deny, actor = _cli_config_write_guard(request, endpoint)
     if deny:
         return deny
-    from . import audit, cli_config
-    new_cfg, err = cli_config.patch(dict(body or {}))
+    from . import audit
+    new_cfg, err = cli_config.patch(dict(body or {}), name)
     if err.startswith("sensitive:") or err.startswith("not_allowed:"):
         audit.log_event(event="cli_config_patch_rejected", actor=actor,
                         role="owner", endpoint=endpoint, summary=err, status=403)
@@ -173,7 +213,7 @@ def patch_cli_config(body: dict, request: Request, backend_name: str = "codex"):
     audit.log_event(event="cli_config_patch", actor=actor, role="owner",
                     endpoint=endpoint, summary=f"updated: {changed}", status=200)
     _mark_restart_pending()
-    return envelope({"backend": backend_name, "config": new_cfg})
+    return envelope({"backend": name, "config": new_cfg})
 
 
 @router.put("/cli-config/secrets/{key}")
@@ -209,8 +249,10 @@ def _settings_env() -> dict:
 
 
 def _cli_native_models() -> list[dict]:
-    """CLI 原生回落清单：claude/kimi 从 settings.json env 还原
-    （codex 原生清单走 async model/list，见 list_models）。"""
+    """claude 后端 CLI 原生回落清单：从 settings.json env 还原（ANTHROPIC_*）。
+
+    返回空列表代表「配置里没有可还原的模型」——对 claude 而言这是
+    **清单为空但合法**（settings 可读只是没配模型键），不是后端不可用。"""
     env = _settings_env()
     base = urlparse(env.get("ANTHROPIC_BASE_URL", "")).hostname or "anthropic"
     provider = base.split(".")[1] if base.count(".") >= 2 else base  # api.kimi.com → kimi
@@ -241,6 +283,62 @@ def _cli_native_models() -> list[dict]:
     return list(seen.values())
 
 
+def _kimi_native_models() -> list[dict]:
+    """kimi 后端 CLI 原生回落清单：kimi-code config.toml 的 [models] 键全量。
+
+    键原文即 CLI 原生 model_id（含 kimi-code/ 前缀，如 kimi-code/k3、第三方
+    unwalled/auto:kimi）——**不做裸名归一化**（与 CLI 原生字符串一致是产品
+    硬要求，见 canonical_model_key 同源口径）。
+
+    provider 取 model_id 的 `前缀/`（斜杠前段），无斜杠回落 `kimi`；
+    max_context_size 用 jsonl_store.context_limit()；附 display_name。
+    default_model 若在清单内置顶并标 display_name=「默认」（与 claude 主模型
+    置顶口径一致）。清单为空但 [models] 表存在 → 空但合法。"""
+    from . import kimi_sdk_config
+    keys = kimi_sdk_config.kimi_declared_model_keys()
+    if keys is None:
+        # 不可用（文件缺失/解析失败/无 models 表）→ 后端没有原生清单能力
+        return []
+    limit = jsonl_store.context_limit()
+    items: list[dict] = []
+    seen: set[str] = set()
+
+    def add(model: str, display: str = ""):
+        if model and model not in seen:
+            provider = model.partition("/")[0] if "/" in model else "kimi"
+            seen.add(model)
+            items.append({
+                "provider": provider,
+                "model": model,
+                "display_name": display or model,
+                "max_context_size": limit,
+            })
+
+    # 默认模型置顶（native config default_model；仅当它在声明键内才有意义）
+    default = kimi_sdk_config.default_sdk_model(keys)
+    if default:
+        add(default, "默认")
+    for k in keys:
+        add(k)
+    return items
+
+
+async def _native_models_for(backend_name: str) -> list[dict]:
+    """按当前后端分派 CLI 原生回落清单。list_models() 只调本函数。
+
+    codex 走 async model/list；kimi 走 config.toml [models]；claude 及其他
+    走 settings.json env 还原。
+
+    空清单是合法结果，不代表「后端不可用」：kimi 配置缺失、claude 未配模型键
+    都会得到空列表。**只在确实拿到清单且值不在其中时**才提示不可用——响应结构
+    维持 `{"items": [...]}` 不变，判定交给消费方（客户端已按此口径处理）。"""
+    if backend_name == "codex":
+        return await backend.list_models()
+    if backend_name == "kimi":
+        return _kimi_native_models()
+    return _cli_native_models()
+
+
 @router.get("/models")
 async def list_models():
     """合并清单（v1.6.0）：池（policy_mode 标注）+ 桥自报能力 + CLI 原生回落。
@@ -255,10 +353,7 @@ async def list_models():
     import asyncio
     from . import model_pool_cache
     pol = await asyncio.to_thread(model_pool_cache.pool_policy)
-    if backend.is_codex():
-        native = await backend.list_models()
-    else:
-        native = _cli_native_models()
+    native = await _native_models_for(backend.provider_cls().name)
 
     if pol is None:
         # 池不可得：纯 CLI 原生清单（v1.5.1 之前现状）
@@ -268,13 +363,18 @@ async def list_models():
     allowed_set = set(pol["allowed"])
     denied_set = set(pol["denied"])
     limit = jsonl_store.context_limit()
+    # 池条目展示名（catalog display_name；为空则回落模型名）。此前一律用
+    # 模型名，账本里「Auto Kimi」这类人工别名到不了客户端下拉。
+    names = {m.get("model_id"): m.get("display_name") or m.get("model_id")
+             for m in (pol.get("models") or []) if isinstance(m, dict)}
     items: list[dict] = []
     seen: set[str] = set()
     # 1) 池 allow 清单（policy_mode 标注；Deny 名单不下发——app 无可选项）
     for model in pol["allowed"]:
         seen.add(model)
         items.append({"provider": backend.BACKEND, "model": model,
-                      "display_name": model, "max_context_size": limit,
+                      "display_name": names.get(model) or model,
+                      "max_context_size": limit,
                       "policy_mode": mode, "pool": "allow"})
     # 2) 桥自报能力 + CLI 原生回落：OPEN 全并入（除 Deny）；
     #    ALLOWLIST 只并入已在 allow 集内的（池外模型不显示为可选项）。

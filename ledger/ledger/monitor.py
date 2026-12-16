@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 import uuid
 from datetime import datetime, timezone
@@ -23,6 +24,8 @@ LEASE_TTL = 120                # 租约 TTL（秒）
 RECOVERY_WINDOW_S = 600        # 唤醒后观察窗口（10 分钟有进展则续命）
 RECOVERY_MAX_ATTEMPTS = 2      # 连续唤醒无果次数上限，超过才走原判死
 ROLLOUT_ACTIVITY_WINDOW_S = 600  # 交付协议交付活性窗：rollout/转录 mtime 10 分钟内算活跃
+ZOMBIE_CREATED_GRACE = 600       # created/launching 无会话超过此秒数即回收（10 分钟）
+BINDING_STALL_GRACE = 600       # binding 停在 UNKNOWN/ALLOCATING 超此秒数即告警（10 分钟）
 SEEN_BUSY_META_KEY = "dispatcher_seen_busy"  # dispatcher_meta 持久化键（重启不失明）
 
 
@@ -59,6 +62,7 @@ class Monitor:
         self._snap_key: dict[str, str] = {}       # attempt → 上次快照指纹
         self._snap_at: dict[str, float] = {}      # attempt → 上次快照变化时间
         self._flagged: set[str] = set()           # 已通知/已落点的 attempt（防重复）
+        self._stalled_reported: set[str] = set()  # 已报过 binding 长期未就绪的 attempt
         # FIX-SILENT-DISCIPLINE（2026-11-24）：silent 判死前先做恢复诊断。
         # P2 收敛：steering 唤醒与意图续接统一走 RecoveryController 单一出口
         # （互斥/幂等/预算/wait_kind 策略全在 Controller）；本类保留窗口观察
@@ -147,7 +151,179 @@ class Monitor:
                 return max(float(m) for m in mtimes)
         except Exception:
             pass
+        # FIX-LIVENESS-CODE (2026-12-07 allocator-hang): the 146 codex
+        # bridge get_session does not return updated_at/last_active_at, and
+        # worktree file mtime only covers write paths -- read-heavy, low-write
+        # tasks were mis-killed by attempt_silent. Third fallback: read the
+        # host-side codex rollout transcript mtime (honest liveness signal).
+        # Conservative: any lookup failure returns None (no guessing, no
+        # hardcoding).
+        try:
+            ts = self._rollout_activity_at(att)
+            if ts is not None:
+                return ts
+        except Exception:
+            pass
         return None
+
+    def _rollout_activity_at(self, att: dict) -> float | None:
+        """host-side codex rollout transcript mtime (epoch sec).
+        Only applies to the codex backend; any lookup failure returns None.
+        """
+        import subprocess
+        host_id = att.get("host_id") or ""
+        host = host_id.split(":")[0]
+        if not host:
+            try:
+                host = ((json.loads(self.L.get_task(att["task_id"])["contract"])
+                         or {}).get("host") or "").split(":")[0]
+            except Exception:
+                host = ""
+        if not host:
+            return None
+        codex_home = os.environ.get("CODEX_HOME") or "/mnt/存储/codex/home"
+        sid = att.get("session_key") or ""
+        cmd = ("find " + codex_home + "/sessions -name 'rollout-*-" + sid
+               + ".jsonl' 2>/dev/null | head -1 | xargs -r stat -c '%Y'")
+        try:
+            if self._ssh is not None:
+                rc, out = self._ssh(host, cmd)
+            else:
+                r = subprocess.run(["ssh", "-o", "BatchMode=yes", host, cmd],
+                                   capture_output=True, text=True, timeout=30)
+                rc, out = r.returncode, r.stdout + r.stderr
+            if rc != 0:
+                return None
+            lines = out.strip().splitlines()
+            if not lines or not lines[0].strip().isdigit():
+                return None
+            return float(lines[0].strip())
+        except Exception:
+            return None
+
+    def _reap_sessionless_attempts(self, now: float) -> int:
+        """回收从未拿到会话的 created/launching 僵尸 attempt。
+
+        判据（任一即回收，宁可让任务重派也不永久占锁）：
+        - 有 lease_until 且已过期；
+        - 无租约，但 updated_at 早于 now - ZOMBIE_CREATED_GRACE。
+
+        只动 session_key 为空的行——有会话的交给主循环按 busy 判定。
+        """
+        reaped = 0
+        rows = self.L.conn.execute(
+            "SELECT attempt_id, status, session_key, updated_at,"
+            "       lease_until FROM attempts"
+            " WHERE status IN ('created','launching')"
+            "   AND (session_key IS NULL OR session_key='')").fetchall()
+        for r in rows:
+            aid = r["attempt_id"]
+            if aid in self._flagged:
+                continue
+            lease = parse_iso_ts(r["lease_until"])
+            if lease is not None:
+                expired = lease <= now
+            else:
+                ts = parse_iso_ts(r["updated_at"])
+                expired = ts is not None and (now - ts) > ZOMBIE_CREATED_GRACE
+            if not expired:
+                continue
+            try:
+                self.L.transition_attempt(
+                    aid, "stale", actor_type="system", actor_id="monitor",
+                    payload={"reason": "ZOMBIE_CREATED_NO_SESSION",
+                             "prev_status": r["status"],
+                             "updated_at": r["updated_at"]})
+                self._flagged.add(aid)
+                reaped += 1
+            except Exception as error:
+                # 并发/非法迁移（已 running 或已终态）不打断整个 tick
+                print(f"[monitor] reap sessionless attempt {aid[:8]} skipped:"
+                      f" {error}", flush=True)
+        if reaped:
+            print(f"[monitor] reaped {reaped} sessionless attempt(s)", flush=True)
+        return reaped
+
+    def _flag_stalled_bindings(self, now: float) -> int:
+        """binding 长期未就绪的 attempt 必须留下可消费信号（DISP-OBS）。
+
+        派单侧 `_report_binding_deferred` 覆盖"当轮延后"，但那只在派单被调用时
+        发生。若 attempt 已经建好、binding 停在 UNKNOWN/ALLOCATING，之后调度器
+        再没走到那一支（或者进程重启丢了内存态），就会重新变成"零可观测悬挂"
+        （cc11327e 实证 6.5h）。这里按 updated_at 超期兜底扫一遍：
+        - attempt 状态 created/launching/running；
+        - task_sessions.state 为 UNKNOWN 或 ALLOCATING；
+        - updated_at 早于 now - BINDING_STALL_GRACE。
+
+        只落事件 + 告警，不改状态、不动预算（是否判死仍由租约/静默超时链路决定）。
+        同一 attempt 只报一次（self._stalled_reported），恢复后清标记。
+        """
+        import logging
+        log = logging.getLogger("ledger.monitor")
+        try:
+            rows = self.L.conn.execute(
+                "SELECT a.attempt_id, a.status, a.updated_at, a.task_id,"
+                "       b.state AS binding_state, b.resolved_target_json"
+                "  FROM attempts a"
+                "  LEFT JOIN task_sessions b"
+                "    ON b.id = a.session_binding_id"
+                " WHERE a.status IN ('created','launching','running')"
+                "   AND (b.state IN ('UNKNOWN','ALLOCATING'))").fetchall()
+        except Exception:
+            log.warning("[monitor] stalled-binding 扫描失败", exc_info=True)
+            return 0
+
+        flagged = 0
+        live: set[str] = set()
+        for r in rows:
+            aid = r["attempt_id"]
+            ts = parse_iso_ts(r["updated_at"])
+            if ts is None or (now - ts) <= BINDING_STALL_GRACE:
+                live.add(aid)
+                continue
+            live.add(aid)
+            if aid in self._stalled_reported:
+                continue
+            route = ""
+            try:
+                route = json.loads(r["resolved_target_json"] or "{}"
+                                   ).get("route_key") or ""
+            except Exception:
+                route = ""
+            log.warning(
+                "[monitor] binding 长期未就绪：task=%s attempt=%s state=%s "
+                "route=%s stalled_for=%.0fs",
+                (r["task_id"] or "")[:8], aid[:8], r["binding_state"],
+                route or "-", now - ts)
+            try:
+                from .observability import write_event
+                write_event(
+                    self.L.conn,
+                    event_type="attempt.binding_stalled",
+                    aggregate_type="attempt",
+                    aggregate_id=aid,
+                    correlation_id=r["task_id"],
+                    actor_type="system", actor_id="monitor",
+                    host=route.partition(":")[0] or None,
+                    payload={
+                        "task_id": r["task_id"], "attempt_id": aid,
+                        "binding_state": r["binding_state"],
+                        "route": route, "status": r["status"],
+                        "stalled_seconds": int(now - ts),
+                    },
+                    idempotency_key=f"binding_stalled:{aid}")
+            except Exception:
+                log.warning("[monitor] binding_stalled 事件落库失败 attempt=%s",
+                            aid[:8], exc_info=True)
+            self._stalled_reported.add(aid)
+            flagged += 1
+            self.notify(
+                f"⏳ attempt {aid[:8]} binding 长期未就绪"
+                f"（{r['binding_state']}，已 {(now - ts) / 60:.0f} 分钟），请检查桥与路由")
+        # 恢复正常的 attempt 清标记，下次再卡可以重新报
+        self._stalled_reported &= live
+        return flagged
+
 
     def _recently_active(self, att: dict, bridge, now: float,
                          window: float = ROLLOUT_ACTIVITY_WINDOW_S) -> bool:
@@ -157,6 +333,16 @@ class Monitor:
 
     def tick(self, now: float | None = None) -> None:
         now = now or _now()
+        # ZOMBIE-CREATED（2026-12-11 实证：TASK 39c40fe1 / attempt c719f11b）：
+        # 主循环只扫 running 且 session_key 非空，于是 `created`/`launching`
+        # 但从未拿到会话的 attempt 落在所有清扫路径之外——既不走硬截止、也不
+        # 走静默超时，永久占着 uq_task_active_attempt 活跃位。retry 见 latest
+        # 非终态即 return，任务于是永远 blocked，且桥侧早已 busy:false。
+        # 这里补一道租约回收：无会话的 created/launching 超过 ZOMBIE_CREATED_GRACE
+        # 仍未被派发，判 stale（attempt 层终态，不算 attempts 预算），让 reclaim
+        # 与重派继续推进。
+        self._reap_sessionless_attempts(now)
+        self._flag_stalled_bindings(now)
         for r in self.L.conn.execute(
                 "SELECT attempt_id, session_key, host_id, deadline_at,"
                 " started_at FROM attempts WHERE status='running'"
@@ -365,6 +551,12 @@ class Monitor:
                 return result["outcome"] == "budget_exhausted"
             if result["outcome"] in ("inflight_duplicate", "mutex_held"):
                 # 已有恢复在途（意图续接等）：窗口观察交给在途动作，本路径让行
+                self._snap_key.pop(baseline_key, None)
+                return True
+            if result["outcome"] == "turn_completed":
+                # P2 steer 仅用于进行中 turn：当前 turn 已闭卷（COMPLETED/
+                # ABANDONED）→ 不再 re-steer 注入已完成会话；让行给
+                # _watch/_complete_attempt 的收卷流程，本轮不判死不唤醒。
                 self._snap_key.pop(baseline_key, None)
                 return True
             self._recovery_inflight.add(aid)

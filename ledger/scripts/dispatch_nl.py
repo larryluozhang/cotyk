@@ -219,6 +219,9 @@ def main() -> int:
     p.add_argument("--title", default="", help="强制标题")
     p.add_argument("--force-dup", action="store_true",
                    help="H7 查重旁路：确认需并行重复执行，留审计后入账")
+    p.add_argument("--deps", default="", help="DEP-GATE-01 依赖任务 id 前缀，逗号分隔")
+    p.add_argument("--parallel-confirm", action="store_true",
+                   help="DEP-GATE-01：确认无内容依赖、接受冲突风险并行（服务端记审计留痕）")
     args = p.parse_args()
 
     load_gateway_key()
@@ -254,8 +257,27 @@ def main() -> int:
     import json
     db = REPO_ROOT / "data" / "task-ledger.db"
     L = Ledger(db)
+
+    # DEP-GATE-01：派单入口同仓依赖强制闸门——入账前（create_task 前置）执行。
+    from ledger.dep_gate import (DepGateRejected, find_inflight_same_repo,
+                                 record_parallel_confirm)
+    deps_prefixes = [d.strip() for d in (args.deps or "").split(",") if d.strip()]
+    inflight = find_inflight_same_repo(L.conn, contract)
+    if inflight and not deps_prefixes and not args.parallel_confirm:
+        print(str(DepGateRejected(inflight)), file=sys.stderr)
+        return 1
+
     tid = L.create_task(title, json.dumps(contract, ensure_ascii=False),
                         actor="dispatch_nl", force_dup=args.force_dup)
+    if inflight and args.parallel_confirm:
+        # DEP-GATE-01 parallel-confirm 审计：独立写事务落 events。
+        L.conn.execute("BEGIN IMMEDIATE")
+        try:
+            record_parallel_confirm(L.conn, tid, inflight, actor="dispatch_nl")
+            L.conn.execute("COMMIT")
+        except BaseException:
+            L.conn.execute("ROLLBACK")
+            raise
     L.transition_task(tid, "pending", actor_type="system", actor_id="dispatch_nl")
     print(f"✅ 已派 T-{tid[:8]}（{contract['backend']}@{contract['host']}）：{title}")
     print(f"   查看进度：app「待处理」区；取消："

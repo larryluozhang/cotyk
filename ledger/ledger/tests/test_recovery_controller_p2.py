@@ -339,5 +339,154 @@ class TestTickPolicies(unittest.TestCase):
         self.assertEqual(bridge.sent, [])
 
 
+class TestSteerInProgressTurn(unittest.TestCase):
+    """steer 仅用于进行中 turn：已完成 turn 只能 turn/start 新开。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.L = make_ledger(self.tmp)
+        self.bridge = FakeBridge(busy=False)
+        self.ctl = make_controller(self.L, self.bridge)
+        self.tid = make_task(self.L)
+        self.aid = make_attempt(self.L, self.tid)
+
+    def _insert_turn(self, state: str, seq: int = 1) -> str:
+        import uuid as _u
+        key = _u.uuid4().hex
+        binding_id = f"binding-{self.tid}-{seq}"
+        # task_sessions FK：先建会话绑定行（幂等，同 binding 不重建）
+        self.L.conn.execute(
+            "INSERT OR IGNORE INTO task_sessions"
+            " (id, task_id, session_id, generation, state, backend, host_id,"
+            "  idempotency_key, create_reason_code, create_evidence_json,"
+            "  resolved_target_json, target_fingerprint, request_hash,"
+            "  create_fencing_token, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'),"
+            "         datetime('now'))",
+            (binding_id, self.tid, f"sess-{seq}", seq, "ACTIVE", "claude",
+             "mac", f"{self.tid}:{seq}", "FIRST_SESSION", "{}", "{}",
+             "{}", "hash", 1))
+        self.L.conn.execute(
+            "INSERT INTO session_turns (idempotency_key, binding_id,"
+            " attempt_id, delivery_id, turn_sequence, request_hash, state,"
+            " fencing_token, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,datetime('now'),datetime('now'))",
+            (key, binding_id, self.aid, f"{self.aid}:d{seq}", seq,
+             "hash", state, 1))
+        return key
+
+    def test_steer_blocked_on_completed_turn(self):
+        """当前 turn 已 COMPLETED → steering 唤醒不再直接 re-steer 同一会话，
+        返回 turn_completed（续接须 turn/start 新开）。"""
+        self._insert_turn("COMPLETED")
+        r = self.ctl.recover(self.aid, TRIGGER_STEERING_WAKE, prompt="wake")
+        self.assertEqual(r["outcome"], "turn_completed")
+        self.assertEqual(r["turn_state"], "COMPLETED")
+        self.assertEqual(self.bridge.sent, [])   # 不注入已完成会话
+
+    def test_steer_allowed_on_in_progress_turn(self):
+        """当前 turn SUBMITTED（进行中）→ steering 可正常唤醒。"""
+        self._insert_turn("SUBMITTED")
+        r = self.ctl.recover(self.aid, TRIGGER_STEERING_WAKE, prompt="wake")
+        self.assertEqual(r["outcome"], "started")
+        self.assertEqual(len(self.bridge.sent), 1)
+
+    def test_continue_nudge_not_blocked_by_completed_turn(self):
+        """已完成 turn 的意图续接不被 steer 闸挡住：continue_nudge 走
+        turn/start 新开（submit_turn 建新 turn），符合"只能新开"语义。"""
+        self._insert_turn("COMPLETED")
+        r = self.ctl.recover(self.aid, TRIGGER_CONTINUE_NUDGE, prompt="go")
+        self.assertEqual(r["outcome"], "started")
+        self.assertEqual(len(self.bridge.sent), 1)
+
+
+class TestMonitorDefersSteeringOnCompletedTurn(unittest.TestCase):
+    """monitor 静默唤醒遇已完成 turn：turn_completed 让行收卷，不判死不崩。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.L = make_ledger(self.tmp)
+        self.bridge = FakeBridge(busy=False)   # _try_recovery 要求会话空闲可唤醒
+        from ledger.monitor import Monitor
+        self.mon = Monitor(self.L, {"mac": self.bridge}, notify=lambda t: None)
+        self.tid = make_task(self.L)
+        self.aid = make_attempt(self.L, self.tid)
+
+    def _insert_turn(self, state: str, seq: int = 1) -> str:
+        import uuid as _u
+        key = _u.uuid4().hex
+        binding_id = f"mb-{self.tid}-{seq}"
+        self.L.conn.execute(
+            "INSERT OR IGNORE INTO task_sessions"
+            " (id, task_id, session_id, generation, state, backend, host_id,"
+            "  idempotency_key, create_reason_code, create_evidence_json,"
+            "  resolved_target_json, target_fingerprint, request_hash,"
+            "  create_fencing_token, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'),"
+            "         datetime('now'))",
+            (binding_id, self.tid, "sess-1", seq, "ACTIVE", "claude",
+             "mac", f"{self.tid}:{seq}", "FIRST_SESSION", "{}", "{}",
+             "{}", "hash", 1))
+        self.L.conn.execute(
+            "INSERT INTO session_turns (idempotency_key, binding_id,"
+            " attempt_id, delivery_id, turn_sequence, request_hash, state,"
+            " fencing_token, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,datetime('now'),datetime('now'))",
+            (key, binding_id, self.aid, f"{self.aid}:d{seq}", seq,
+             "hash", state, 1))
+        return key
+
+    def test_try_recovery_defers_when_turn_completed(self):
+        """steering 唤醒遇 COMPLETED turn → _try_recovery 返回 True（让行
+        收卷流程），不抛 KeyError、不发唤醒 prompt、不判死。"""
+        self._insert_turn("COMPLETED")
+        out = self.mon._try_recovery(
+            self.aid, self.bridge, "sess-1", now=100.0,
+            silent_for=999.0, limit=30.0)
+        self.assertTrue(out)                       # 让行，不判死
+        self.assertEqual(self.bridge.sent, [])     # 不 re-steer 已完成会话
+        self.assertEqual(self.L.get_attempt(self.aid)["status"], "running")
+
+    def test_try_recovery_wakes_when_turn_in_progress(self):
+        """steering 唤醒遇 SUBMITTED turn（进行中）→ 正常发起唤醒。"""
+        self._insert_turn("SUBMITTED")
+        out = self.mon._try_recovery(
+            self.aid, self.bridge, "sess-1", now=100.0,
+            silent_for=999.0, limit=30.0)
+        self.assertTrue(out)
+        self.assertEqual(len(self.bridge.sent), 1)
+
+
+class TestLeftoverDevServerNotBlockCompletion(unittest.TestCase):
+    """反向验收：残留 dev server（会话忙但不产交付）不得阻止完成。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.L = make_ledger(self.tmp)
+        self.bridge = FakeBridge(busy=True)   # dev server 挂住会话，busy 恒 True
+        self.tid = make_task(self.L)
+        self.aid = make_attempt(self.L, self.tid)
+
+    def test_busy_session_with_committed_delivery_taken_over(self):
+        """会话忙（残留 dev server）但分支已有交付事实 → 接管重建结果转
+        completed，不判死、不阻塞完成；residual busy 不得卡住交付。"""
+        completed = []
+        ctl = make_controller(
+            self.L, self.bridge,
+            has_commits=lambda att: True,     # 分支已有新提交（交付事实）
+            session_allocator=None)
+        ctl.session_allocator = _FakeAllocator(self.L)
+        result = ctl.takeover_and_rehydrate(
+            self.aid, complete_attempt=lambda a: completed.append(a))
+        self.assertTrue(result["taken_over"])
+        self.assertEqual(completed, [self.aid])   # 完成不被 busy 阻塞
+        self.assertEqual(self.bridge.sent, [])    # 不重发 prompt（非 steer）
+        row = self.L.conn.execute(
+            "SELECT trigger_kind, status FROM recovery_attempt_actions"
+            " WHERE attempt_id=?", (self.aid,)).fetchone()
+        self.assertEqual(row["trigger_kind"], TRIGGER_TAKEOVER)
+        self.assertEqual(row["status"], "done")
+
+
 if __name__ == "__main__":
     unittest.main()

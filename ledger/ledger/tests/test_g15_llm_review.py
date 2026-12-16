@@ -236,6 +236,18 @@ class G15LlmReviewE2E(unittest.TestCase):
              "approved", "2026-01-01T00:00:00+00:00",
              "2026-01-01T00:00:00+00:00"))
         self.L.conn.commit()
+        # G15-REGRESSION-FIX：授权门第 3 条要求任务持有 G0/G1 通过证据，
+        # 第 4 条要求 worker 侧覆盖核验能拿到 git tree 清单。原夹具两者
+        # 都没造（`_SSH_FN` 更是从未注入），导致「high approve → 委托批准」
+        # 这条主路径恒失败——测的是一条从未接通的路。这里补齐真实前提。
+        for gate_name in ("G0", "G1"):
+            self.L.record_validation(
+                attempt_id=aid, gate=gate_name, status="passed",
+                subject_sha=head, evaluator_type="command",
+                idempotency_key=f"{aid}:{gate_name}:fixture",
+                evidence={"by": "test-fixture"})
+        self.L.conn.commit()
+        gj.configure_ssh(_Local(self.diff_cwd).ssh)
         return t, aid, mr_id
 
     def _gate(self):

@@ -486,6 +486,7 @@
       </div>
       <p class="muted">勾选即保存：勾上的主机可以拉取这个提供方的 Token，取消勾选立即收回。</p>
       <div id="cred-grants-count" class="muted"></div>
+      <div id="cred-grants-hint" class="muted" style="display:none"></div>
       <div id="cred-grants-list"><span class="muted">加载中…</span></div>
     </div>
   </section>
@@ -4238,10 +4239,12 @@ async function allowAllDiscovered(){
 let credState = {items: [], grants: {}};
 let credEditing = null;
 let credGrantsOpen = null;
-// 注册表桥清单（/api/v1/admin/registry/bridges）；授权键取 route——桥拉取
-// /bridges/{route}/llm-credentials 按 route 比对 llm_cred_grants.bridge_id。
+// 授权主机清单 = 账本规范桥列表（/api/v1/admin/bridges-lifecycle，已过滤 retired）。
+// 授权键取 bridge_id（= 桥拉取 /bridges/{route}/llm-credentials 比对的 route）；
+// 不再直接消费注册表原始 bridge_id，避免出现 "mac"/"146" 裸名或 t:idem 等
+// 不在 bridge_registry 的陈旧条目。
 let credBridges = [];
-function credBridgeKey(b){ return b.route || b.bridge_id || ''; }
+function credBridgeKey(b){ return b.bridge_id || b.route || ''; }
 
 function credEl(id){ return document.getElementById(id); }
 function credApiBase(){ return '/api/v1/admin/llm-credentials'; }
@@ -4363,15 +4366,18 @@ function renderCredGrants(){
   const grants = credState.grants[cred.cred_id];
   const allowed = new Set((grants || []).filter(g => g.decision === 'allow').map(g => g.bridge_id));
   credEl('cred-grants-title').textContent = '授权主机 · ' + cred.name;
-  credEl('cred-grants-count').textContent = '已授权 ' + allowed.size + ' / ' + credBridges.length + ' 台';
+  const bridges = credBridges.filter(b => b.status === undefined || b.status !== 'retired');
+  credEl('cred-grants-count').textContent = '已授权 ' + allowed.size + ' / ' + bridges.length + ' 台';
   if (grants === null) { box.innerHTML = '<span class="muted">授权列表加载失败，请收起后重试</span>'; return; }
-  if (!credBridges.length) { box.innerHTML = '<span class="muted">主机目录为空：请先在「添加设备」接入主机</span>'; return; }
-  box.innerHTML = '<div class="host-checks">' + credBridges.map(b => {
+  if (!bridges.length) { box.innerHTML = '<span class="muted">主机目录为空：请先在「添加设备」接入主机</span>'; return; }
+  box.innerHTML = '<div class="host-checks">' + bridges.map(b => {
     const bid = credBridgeKey(b);
     if (!bid) return '';
+    const host = b.host || bid;
+    const label = host + (b.backend ? ' · ' + b.backend : '');
     return '<label><input type="checkbox" data-cred-grant="' + esc(bid) + '"' +
-      (allowed.has(bid) ? ' checked' : '') + '> ' + esc(bid) +
-      (b.host || b.host_id ? ' <span class="backend-tag">（' + esc(b.host || b.host_id) + '）</span>' : '') +
+      (allowed.has(bid) ? ' checked' : '') + '> ' + esc(label) +
+      ' <span class="backend-tag">（' + esc(bid) + '）</span>' +
       '</label>';
   }).join('') + '</div>';
 }
@@ -4429,13 +4435,14 @@ async function loadCreds(force){
 }
 async function loadCredBridges(force){
   if (credBridges.length && !force) return;
-  const data = await api('/api/v1/admin/registry/bridges');
-  credBridges = data.items || data.bridges || [];
+  const data = await api('/api/v1/admin/bridges-lifecycle?include_retired=false');
+  credBridges = (data.items || []).filter(b => !b.status || b.status !== 'retired');
 }
 async function toggleCredGrants(cred){
   if (credGrantsOpen && credGrantsOpen.cred_id === cred.cred_id) { closeCredGrants(); return; }
   credGrantsOpen = cred;
   credEl('cred-grants-card').classList.remove('hidden');
+  credEl('cred-grants-hint').style.display = 'none';
   credEl('cred-grants-list').innerHTML = '<span class="muted">加载中…</span>';
   try { await loadCredBridges(true); renderCredGrants(); }
   catch(e) { credEl('cred-grants-list').innerHTML = '<span class="muted">主机目录加载失败：' + esc(credErrText(e)) + '</span>'; }
@@ -4460,6 +4467,9 @@ credEl('cred-grants-list').addEventListener('change', async event => {
     credState.grants[cred.cred_id] = (await api(credApiBase() + '/' + encodeURIComponent(cred.cred_id) + '/grants')).grants || [];
     renderCreds();
     renderCredGrants();
+    const hint = credEl('cred-grants-hint');
+    hint.textContent = '已保存：授权更新已落入账本；该桥下一次轮询（≤5 分钟）且空闲后生效。';
+    hint.style.display = 'block';
   } catch(e) {
     toast('授权保存失败：' + credErrText(e), true);
     input.checked = decision !== 'allow';

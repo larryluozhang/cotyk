@@ -16,3 +16,16 @@
 - 多维度心跳：agent_last_event/turn_progress/execution_output/execution_started/wait_entered/recovery_last_attempt
 
 ## 验收测试矩阵（13 场景见评审原文；含反向测试：残留 dev server 不得阻止完成）
+
+## 交付记录（2026-12-08）
+- P2 核心已并入主干（commit d6f3c25）：单一 RecoveryController 出口、双恢复互斥/
+  recovery_id 幂等、等待四分类、恢复预算、死会话接管重水合。
+- 本单补强（v0.11.2）：
+  1. **steer 仅用于进行中 turn**：`recover(steering_wake)` 增 turn 状态闸
+     （`_turn_is_terminal`，COMPLETED/ABANDONED 不 re-steer，返回 turn_completed），
+     续接走 turn/start 新开（continue_nudge 经 submit_turn 建新 turn 不受闸）；
+     `monitor._try_recovery` 对 turn_completed 让行收卷（不判死不唤醒）。
+  2. **反向验收：残留 dev server 不得阻止完成**——busy 会话+已交付 → 接管重建
+     结果转 completed，不判死不阻塞完成；补单测覆盖。
+- 验收测试：ledger/tests/test_recovery_controller_p2.py（原 13 + 新增 6 = 19 全绿）；
+  tests/ 门禁 647 全绿。

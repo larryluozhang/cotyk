@@ -604,13 +604,14 @@ def _default_online_check(bridge_id: str, *, registry: str, realm: str) -> bool:
     """上线判定：轮询注册表心跳（与向导「等待上线」同一事实源）。
 
     任何异常一律视作未上线，绝不把网络抖动误报成桥已就绪。
+    E2-REG-DIR（2026-12-15）：注册表 GET 目录要求 realm 绑定服务凭证
+    （ADR-REALM-v1 §7-4 T4）；此前这里裸 urlopen 不带 Authorization，
+    恒 401 → bridge_online 恒 false（装桥向导永远等不到上线）。
+    凭证走 ledger.registry_directory，与其他调用点同源。
     """
-    import urllib.request
-    url = registry.rstrip("/") + "/api/v1/realms/" + realm + "/bridges"
+    from ledger import registry_directory as _regdir
     try:
-        with urllib.request.urlopen(url, timeout=5) as r:
-            data = json.loads(r.read().decode())
-        items = data.get("items") or data.get("bridges") or []
+        items = _regdir.fetch_bridges(realm, timeout=5, url=registry)
         return any((b.get("bridge_id") or "") == bridge_id for b in items)
     except Exception:
         return False

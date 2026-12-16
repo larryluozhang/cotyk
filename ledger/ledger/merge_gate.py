@@ -16,6 +16,7 @@ import hashlib
 import json
 import re
 import secrets
+import shlex
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -48,6 +49,26 @@ MERGE_STALL_THRESHOLD_S = 120.0
 # 该状态下绝不调 run_llm_judge——LLM 永远不见"未提供"案
 # （2026-11-24 MR 6a334d50 实证：22KB 干净 diff 因一次 ssh 瞬断被误拒）。
 EVIDENCE_DEGRADE_RETRY_S = 60
+# G15-STALE-RESET（2026-12-10 实证，MR 8557eb5b）：stale 拒收后原本没有复位
+# 路径——_execute_approved 见 g15_status='blocked' 直接 continue，而通知却说
+# "下一 tick 按新证据重审"，于是 MR 永久卡在 approved+blocked、任务永久
+# awaiting_merge。复位 = 把 g15_status 清 NULL，让下一 tick 重走 _run_g15
+# 全管道（重采证据、重发批2 卡）。必须有界 + 节流，否则每 tick 空转。
+G15_STALE_RESET_MAX = 3           # 同一 MR 同一 head 最多复位次数
+G15_STALE_RESET_INTERVAL_S = 300  # 两次复位最小间隔（秒）
+DECISION_STALE_RESET = "g15_stale_reset"                 # 复位审计决策
+DECISION_STALE_RESET_EXHAUSTED = "g15_stale_reset_exhausted"  # 耗尽转人工
+DECISION_CARD_REISSUED = "g15_card_reissued"             # 批2 卡过期后重发
+DECISION_CARD_REISSUED_EXHAUSTED = "g15_card_reissued_exhausted"
+
+
+def _evidence_head(row) -> str:
+    """从 merge_decisions.evidence 里取规范化 head（取不到返回空串）。"""
+    try:
+        ev = json.loads(row["evidence"] or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return ""
+    return norm_sha(str(ev.get("head_sha") or ""))
 # 校验仍漂移时唯一的重试路径是 merge origin/{tgt}（会自动产生 merge
 # commit 污染历史，仅在校验失败时兜底一次）；其失败一律显式上抛等人工，
 # 绝不再静默跳过（2026-11-23 MR f188a732 实证静默失败致假 merge_conflict）。
@@ -211,7 +232,16 @@ class MergeGate:
                     if not self._retry_evidence_degraded(mr):
                         continue
                 elif g15 == "blocked":
-                    continue                      # 等待 app 二次批准
+                    # 等待 app 二次批准——但只在批2 卡仍然可点时才算「等待」。
+                    # G15-CARD-EXPIRED（2026-12-10 实证，MR 8557eb5b）：卡一
+                    # 过期就再没人能批，而这里有是一个无条件 continue——MR
+                    # 永久停在 approved+blocked，与 stale 死锁同样结局。卡过
+                    # 期即重走 _run_g15（重采证据、发新卡），并同样受
+                    # G15_STALE_RESET_MAX 约束，避免无限重发。
+                    if self._g15_card_live(mr):
+                        continue
+                    if not self._reissue_expired_g15_card(mr):
+                        continue
                 self._stage_probe(STAGE_MERGE)    # FIX-TICK-HB：进入慢阶段
                 try:
                     self._run_candidate_pipeline(mr)
@@ -226,13 +256,20 @@ class MergeGate:
 
         背景（2026-11-21 MR 84ed765e 实证）：合并管道判定冲突那一刻用的是
         判定时刻的基线；之后 main 又前进（基线漂移），旧的冲突结论可能已
-        过期（当时内容实际可合）。这里只在基线又变化时才重验：
+        过期（当时内容实际可合）。
 
-        - 触发：merge-base(head, origin/{tgt}) != MR 记录的 target_base_sha
-          （说明判定后基线又前移）；基线未再变化不干跑，避免每 tick 浪费。
+        MRG-LOOP-20261208-1 修正（2026-12-08 DEP-GATE-01 实证）：原触发条件
+        比的是 `merge-base(head, origin/{tgt})` 与记录的 base——可当分支**没有
+        rebase** 时，merge-base 恒等于 fork 点（也就是记录值），于是 main 明明
+        前进过却永远「基线未变化」，重验一次都不跑，死循环没人破。正确口径是
+        看 `origin/{tgt}` 的 tip 是否已离开记录 base。
+
+        - 触发：WRITE origin/{tgt} tip != MR 记录的 target_base_sha
+          （说明判定后基线已前移）；未前移不干跑，避免每 tick 浪费。
         - 重验：git merge-tree --write-tree origin/{tgt} {head}（无写工作区
           干跑）；rc=0 内容可合 → 假冲突自动解除；rc!=0 真冲突或命令失败
-          → 保持 merge_conflict 不动（真冲突路径行为完全不变，不 panic）。
+          → 先试「采用分支上已 rebase 的成果」；仍不成则保持 merge_conflict
+          不动（真冲突路径行为完全不变，不 panic）。
         - 解除去向选 approved 而非 open：approved 重走 candidate 管道时
           G1.5/S0 会对新基线全量重跑，比 open（只重走验收）覆盖更全、更稳。
         - 限流：同一 MR 重验间隔 >=5 分钟（内存态；重验本身幂等且被基线
@@ -262,16 +299,28 @@ class MergeGate:
             head = norm_sha(mr["head_sha"])
             rc, out = self.ssh(
                 host, f"cd {repo} && git fetch origin {tgt} >/dev/null 2>&1"
-                      f" && git merge-base {head} origin/{tgt}")
+                      f" && git rev-parse origin/{tgt}")
             if rc != 0 or not out.strip():
                 continue                      # 重验失败：保持原状态
-            main_base = out.strip().splitlines()[-1]
-            if main_base == norm_sha(mr["target_base_sha"]):
-                continue                      # 基线未再变化：不干跑
+            main_tip = norm_sha(out.strip().splitlines()[-1])
+            if main_tip == norm_sha(mr["target_base_sha"]):
+                continue                      # 基线未前移：不干跑
+            rc, out = self.ssh(
+                host, f"cd {repo} && git merge-base {head} origin/{tgt}")
+            main_base = (norm_sha(out.strip().splitlines()[-1])
+                         if rc == 0 and out.strip() else main_tip)
             rc, _ = self.ssh(
                 host, f"cd {repo} && git merge-tree --write-tree"
                       f" origin/{tgt} {head}")
             if rc != 0:
+                # MRG-LOOP-20261208-1：旧 head 真冲突时，先看候选/工人分支上
+                # 是否已有「基于当前 origin/{tgt} 的 rebase 成果」——同一份
+                # 交付 rebase 过后 tree 等价，直接采用即可解除，不必打回工人
+                # 重走一轮（此前主控手动改 head 会被 _revoke_stale_approvals
+                # 判漂移撤销，人工抢修路不通）。
+                adopt = self._adopt_rebased_head(mr, contract, host, repo, tgt)
+                if adopt:
+                    continue                  # 已采用并落 approved，下个 tick 走管道
                 continue                      # 真冲突/干跑失败：保持原状态
             # 假冲突自动解除：MR 回 approved 走正常候选管道
             self._mr_status(mr_id, "approved")
@@ -290,6 +339,120 @@ class MergeGate:
                         f"（基线漂移、内容可合），已解除回 approved 管道")
 
     # ---------- 4a) G1.5 确定性变更风险分析 ----------
+    def _adopt_rebased_head(self, mr, contract: dict, host: str, repo: str,
+                            tgt: str) -> bool:
+        """旧 head 冲突时，采用分支上已完成 rebase 的成果（MRG-LOOP-20261208-1）。
+
+        背景：冲突后工人/主控把交付 rebase 到当前 main 并解决冲突，成果在
+        工人分支或 candidate/* 分支上；但 MR 仍记旧 head → 每 tick 拿旧 head
+        重撞 main，死循环。主控手动改 MR head 会被 _revoke_stale_approvals
+        判漂移撤销，抢修路不通。
+
+        探测来源（DEP-GATE-01 bf501895 实证：rebase 成果曾推到
+        candidate/1609959d 而工人分支未更新）：
+          1. 工人会话分支（_branch_of）；
+          2. 仓库里存在的 candidate/* ref（管道/人工派生快照）——tip 若已是
+             基于当前 origin/{tgt} 的 rebase 产物则直接采用。
+
+        采用判据（每条都成立；缺一不动，保持真冲突人工路径）：
+          1. 候选 tip 与 MR head 不同（确有新提交）；
+          2. 候选 tip 已基于当前 origin/{tgt}（merge-base == origin/{tgt}）
+             —— 即它是 rebase 产物，不是随便一条前进的分支；
+          3. 候选 tip 相对 origin/{tgt} 可干净合并。
+
+        **安全性**：采用时清空 g15_status/risk_*，MR 回 approved 重走完整管道
+        （G1.5 风险分析 → candidate → S0 → main），rebase 时解决的冲突内容
+        会进入新 base 的 diff 被重新审查——不是借道绕过审查。
+        """
+        mr_head = norm_sha(mr["head_sha"])
+        # 探测顺序：工人分支优先，其次仓库里全部 candidate/* ref。
+        refs = []
+        worker_branch = self._branch_of(mr["attempt_id"], host)
+        if worker_branch:
+            refs.append(("branch", worker_branch))
+        for cand in self._candidate_refs(host, repo):
+            refs.append(("candidate", cand))
+        for source, ref in refs:
+            if self._try_adopt_ref(mr, host, repo, tgt, ref, source,
+                                   mr_head=mr_head):
+                return True
+        return False
+
+    def _candidate_refs(self, host: str, repo: str) -> list:
+        """仓库里现存的 candidate/* ref 名称（无则空列表）。"""
+        rc, out = self.ssh(host, f"cd {repo} && git for-each-ref"
+                                 f" --format='%(refname:short)' refs/heads/candidate/"
+                                 f" 2>/dev/null")
+        if rc != 0:
+            return []
+        refs = []
+        for line in out.strip().splitlines():
+            name = line.strip()
+            if name and name.startswith("candidate/"):
+                refs.append(name)
+        return refs
+
+    def _try_adopt_ref(self, mr, host: str, repo: str, tgt: str, ref: str,
+                       source: str, *, mr_head: str) -> bool:
+        """对单个 ref 执行三条判据；成立则采用并返回 True。"""
+        rc, out = self.ssh(host, f"cd {repo} && git rev-parse {shlex.quote(ref)}")
+        if rc != 0 or not out.strip():
+            return False
+        ref_tip = norm_sha(out.strip().splitlines()[-1])
+        if not ref_tip or ref_tip == mr_head:
+            return False                      # 与 MR head 相同：无新进展
+        rc, out = self.ssh(host, f"cd {repo} && git fetch origin {tgt}"
+                                 f" >/dev/null 2>&1 && git rev-parse origin/{tgt}")
+        if rc != 0 or not out.strip():
+            return False
+        main_tip = norm_sha(out.strip().splitlines()[-1])
+        rc, out = self.ssh(host, f"cd {repo} && git merge-base"
+                                 f" {ref_tip} origin/{tgt}")
+        if rc != 0 or not out.strip():
+            return False
+        fork = norm_sha(out.strip().splitlines()[-1])
+        if not main_tip or fork != main_tip:
+            return False                      # 未基于当前 main：不是 rebase 产物
+        rc, _ = self.ssh(host, f"cd {repo} && git merge-tree --write-tree"
+                               f" origin/{tgt} {ref_tip}")
+        if rc != 0:
+            return False                      # 该 ref tip 也冲突：真冲突
+        _, t1 = self.ssh(host, f"cd {repo} && git rev-parse {mr_head}^{{tree}}")
+        _, t2 = self.ssh(host, f"cd {repo} && git rev-parse"
+                               f" {ref_tip}^{{tree}}")
+        tree_head = t1.strip().splitlines()[-1] if t1.strip() else ""
+        tree_branch = t2.strip().splitlines()[-1] if t2.strip() else ""
+        self.L.conn.execute(
+            "UPDATE merge_requests SET head_sha=?, target_base_sha=?,"
+            " g15_status=NULL, risk_tier=NULL, risk_report=NULL, updated_at=?"
+            " WHERE merge_request_id=?",
+            (ref_tip, fork, _iso(), mr["merge_request_id"]))
+        self._record_decision(mr, "head_adopted_rebased", mr["risk_tier"],
+                              {"old_head": mr_head, "new_head": ref_tip,
+                               "new_base": fork, "branch": ref,
+                               "tree_changed": tree_head != tree_branch,
+                               "note": f"{source} ref tip 为基于当前 main 的 "
+                                       "rebase 成果，采用后重走 G1.5/S0 全管道"})
+        write_event(
+            self.L.conn, event_type="merge_head_adopted",
+            aggregate_type="merge_request", aggregate_id=mr["merge_request_id"],
+            actor_type="dispatcher",
+            payload={"old_head": mr_head, "new_head": ref_tip,
+                     "new_base": fork,
+                     "source": ("candidate_rebased" if source == "candidate"
+                                else "branch_rebased"),
+                     "ref": ref,
+                     "tree_changed": tree_head != tree_branch})
+        self._mr_status(mr["merge_request_id"], "approved")
+        if self.L.get_task(mr["task_id"])["status"] == "blocked":
+            self.session_allocator.transition_task_guarded(
+                mr["task_id"], "awaiting_merge", actor_type="dispatcher",
+                payload={"unblocked_reason": "head_adopted_rebased"})
+        self.notify(f"🔧 MR {mr['merge_request_id'][:8]} 采用 {source} 分支上的 "
+                    f"rebase 成果：{mr_head[:8]} → {ref_tip[:8]}"
+                    f"（base={fork[:8]}），解除 merge_conflict 并重走审查")
+        return True
+
     def _refresh_base(self, mr):
         """FIX-22：管道起点重算 merge-base(head, target)。
 
@@ -310,14 +473,31 @@ class MergeGate:
         rc, out = self.ssh(contract["host"], f"cd {contract['repo']}"
                            f" && git fetch origin {tgt} >/dev/null 2>&1"
                            f" && git merge-base {head} origin/{tgt}")
+        old_base = norm_sha(mr["target_base_sha"])
         mb = out.strip().splitlines()[-1] if rc == 0 and out.strip() else ""
-        if mb and mb != norm_sha(mr["target_base_sha"]):
+        if mb and mb != old_base:
             self.L.conn.execute(
                 "UPDATE merge_requests SET target_base_sha=?, updated_at=?"
                 " WHERE merge_request_id=?",
                 (mb, _iso(), mr["merge_request_id"]))
             mr = dict(mr)
             mr["target_base_sha"] = mb
+            # MRG-LOOP-20261208-2：批2 批准后 main 前进（base 漂移）→ 自动
+            # 续批的审计事件。base 在批准后、合并前漂移时不直接冲突打回，
+            # 先重算 merge-base 让管道在新基线上续走；这里把「漂移检测 + 自动
+            # 续批」落成显式审计，事件流可回溯（验收要求：任务不 blocked、
+            # 自动续走合并、事件流可见续批审计）。
+            if rc == 0:
+                write_event(
+                    self.L.conn,
+                    event_type="merge_base_drift_refreshed",
+                    aggregate_type="merge_request",
+                    aggregate_id=mr["merge_request_id"],
+                    actor_type="dispatcher",
+                    payload={"old_base": old_base, "new_base": mb,
+                             "head_sha": head, "target_branch": tgt,
+                             "note": "合并前检测到目标基线漂移，自动续批："
+                                     "按新 merge-base 重算，不冲突打回"})
         return mr
 
     def _run_g15(self, mr) -> bool:
@@ -492,6 +672,15 @@ class MergeGate:
                         return True
                 except json.JSONDecodeError:
                     continue
+            # G15-CARD-EXPIRED 配套（2026-12-10 实证）：重发卡路径靠清
+            # g15_status 重走 _run_g15，但一审结论已幂等落库 → 上面直接
+            # return False，新卡永远发不出来（8557eb5b 三次重发全落空）。
+            # 走到这里说明本轮是「重发」而非重复 tick：按已有一审结论补发卡。
+            # 只在卡确实已过期（或没卡）时补，避免覆盖 owner 手中有效的卡。
+            if not self._g15_card_live(mr):
+                self._send_g15_card(mr, "批2 卡过期后重发（沿用已有一审结论）")
+                self.notify(f"🔁 MR {short} 批2 卡重发（沿用已有一审结论），"
+                            f"等人工批准")
             return False              # 已复核但未自动批：维持 blocked 等人工
         # FIX-TICK-HB：LLM 评判（curl 子进程 90s 超时）是 tick 内已知慢点，
         # 进入/退出打 watchdog 探测，阻塞超阈值可被外部观测
@@ -647,7 +836,18 @@ class MergeGate:
                                       {"note": "hard deadline in collect"})
                 continue
             # ELIGIBILITY_CHECK：stale 全量重验（INV-04 七元组）
-            live = gj.revalidate_job(self.L.conn, job)
+            # 采集必须与 G1.5 同 cwd（worktree），否则主克隆不可达 head 时
+            # 重验会假 stale——与 _run_g15 同一解析链。
+            mr_row = self.L.conn.execute(
+                "SELECT * FROM merge_requests WHERE merge_request_id=?",
+                (job["merge_request_id"],)).fetchone()
+            cwd = ""
+            if mr_row is not None:
+                try:
+                    cwd = self._wt_path(self.L.get_attempt(mr_row["attempt_id"]))
+                except Exception:
+                    cwd = ""
+            live = gj.revalidate_job(self.L.conn, job, cwd=cwd)
             if live["terminal_stale"]:
                 gj._mark_terminal(self.L.conn, job, gj.JOB_REJECTED,
                                   gj._job_stale_result(job, live))
@@ -658,8 +858,7 @@ class MergeGate:
                     gj.DECISION_STALE, job["risk_tier"],
                     {"job_id": job["g15_job_id"], "reason": live["reason"],
                      "checks": live["checks"]})
-                self.notify(f"🧹 job {job['g15_job_id'][:12]} stale 拒收"
-                            f"（{live['reason']}），下一 tick 按新证据重审")
+                self._reset_stale_review(job, live)
                 continue
             # 硬拒绝不可解除（INV-03 prompt 侧）：一审硬拒绝后二审 APPROVE 仍转人工
             if gj.hard_rejection_recorded(self.L.conn, job["merge_request_id"]):
@@ -672,6 +871,162 @@ class MergeGate:
             checker = gj.EligibilityChecker(self.L.conn)
             result = checker.check(job)
             self._g15_finalize_job(job, result["verdict"], result)
+
+    def _g15_card_live(self, mr) -> bool:
+        """批2 卡是否还能被人点（未过期、未批、已发卡）。"""
+        if not mr["g15_token"]:
+            return False
+        expires = mr["g15_expires_at"]
+        if not expires:
+            return False
+        try:
+            exp = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+        except (AttributeError, ValueError):
+            return False
+        return exp > datetime.now(timezone.utc)
+
+    def _reissue_expired_g15_card(self, mr) -> bool:
+        """批2 卡过期后重新发一轮 G1.5（G15-CARD-EXPIRED）。
+
+        返回 True 表示已重走管道、调用方可继续；False 表示放弃（达上限）。
+        计数口径与 stale 复位共用 `g15_card_reissued` 决策 + 同一上限常量，
+        保证「卡过期 → 重发」不会变成每 tick 空转。
+        """
+        from ledger import g15_jobs as gj
+        mr_id, head = mr["merge_request_id"], norm_sha(mr["head_sha"])
+        short = mr_id[:8]
+        rows = self.L.conn.execute(
+            "SELECT evidence FROM merge_decisions WHERE merge_request_id=?"
+            " AND decision=?", (mr_id, DECISION_CARD_REISSUED)).fetchall()
+        count = len([r for r in rows if _evidence_head(r) == head])
+        if count >= G15_STALE_RESET_MAX:
+            # 幂等：耗尽只记一次。原实现每 tick 都写一条，实测 8557eb5b 在
+            # 4 分钟内写了 9 条重复决策，污染审计表。
+            done = self.L.conn.execute(
+                "SELECT 1 FROM merge_decisions WHERE merge_request_id=?"
+                " AND decision=? AND created_at > ?",
+                (mr_id, DECISION_CARD_REISSUED_EXHAUSTED,
+                 _iso(self._now() - 3600))
+            ).fetchone()
+            if done:
+                return False
+            self._record_decision(mr, DECISION_CARD_REISSUED_EXHAUSTED,
+                                  mr["risk_tier"],
+                                  {"head_sha": head, "reissue_count": count,
+                                   "note": "批2 卡过期重发次数耗尽，保持 "
+                                           "blocked 转人工"})
+            self.notify(f"🛑 MR {short} 批2 卡已过期且重发次数达上限"
+                        f"（{count} 次），保持 blocked 转人工")
+            return False
+        self._record_decision(mr, DECISION_CARD_REISSUED, mr["risk_tier"],
+                              {"head_sha": head, "reissue_count": count + 1,
+                               "note": "批2 卡过期未处理，重走 G1.5 重发卡"})
+        self.L.conn.execute(
+            "UPDATE merge_requests SET g15_status=NULL, updated_at=?"
+            " WHERE merge_request_id=? AND status='approved'"
+            " AND g15_status='blocked'", (_iso(), mr_id))
+        self.notify(f"🔁 MR {short} 批2 卡过期（{count + 1}/"
+                    f"{G15_STALE_RESET_MAX}），重走 G1.5 重发审批卡")
+        fresh = self.L.conn.execute(
+            "SELECT * FROM merge_requests WHERE merge_request_id=?",
+            (mr_id,)).fetchone()
+        try:
+            gj.ensure_g15_jobs_schema(self.L.conn)
+        except Exception:
+            pass
+        self._stage_probe(STAGE_MERGE)
+        try:
+            return bool(self._run_g15(fresh))
+        finally:
+            self._stage_probe(None)
+
+    def _reset_stale_review(self, job: dict, live: dict) -> None:
+        """G15-STALE-RESET：stale 拒收后把 MR 复位，让下一 tick 重走全管道。
+
+        只在**刚判 stale 的这一个 job** 上动作，绝不扫描所有 blocked MR——
+        真正的「等人工批2」也满足 approved+blocked，扫表会误伤（把已经发出
+        的批2 卡作废、token 换新）。判据靠 job 自己证明它刚被 stale 拒收。
+
+        有界：同一 (MR, head) 复位次数 >= G15_STALE_RESET_MAX 即停手，保持
+        blocked 并出终态决策转人工——旧实现没有上界，三处口径缺陷会让它
+        每 tick 空转烧预算。
+        节流：距上次复位 < G15_STALE_RESET_INTERVAL_S 不动。
+        """
+        from ledger import g15_jobs as gj
+        mr_id = job["merge_request_id"]
+        head = norm_sha(job["mr_head_sha"])
+        mr = self.L.conn.execute(
+            "SELECT * FROM merge_requests WHERE merge_request_id=?",
+            (mr_id,)).fetchone()
+        if mr is None:
+            return
+        short = mr_id[:8]
+        if mr["status"] != "approved" or mr["g15_status"] != "blocked":
+            # 已经不是「等二审」的状态（被人工批过 / 撤销 / 合并了）：
+            # 复位没有意义，也不该改任何东西。
+            self.notify(f"🧹 job {job['g15_job_id'][:12]} stale 拒收"
+                        f"（{live['reason']}）；MR {short} 当前 "
+                        f"{mr['status']}/{mr['g15_status']}，不复位")
+            return
+        if norm_sha(mr["head_sha"]) != head:
+            # MR 已被新 head 取代：旧 job 的 stale 结论与当前 head 无关。
+            self.notify(f"🧹 job {job['g15_job_id'][:12]} stale 拒收"
+                        f"（{live['reason']}）；MR {short} head 已更新"
+                        f"（{norm_sha(mr['head_sha'])[:8]}），不复位")
+            return
+        if self._g15_card_live(mr):
+            # 批2 卡仍有效 = 人还能点，不是死锁。复位会换 token 把 owner
+            # 手上正在看的卡作废，故只在「无有效批2 卡」时才自动复位。
+            self.notify(f"🧹 job {job['g15_job_id'][:12]} stale 拒收"
+                        f"（{live['reason']}）；MR {short} 批2 卡仍有效，"
+                        f"不复位（等人工审批）")
+            return
+        # 复位次数 / 上次复位时刻都从决策记录里取（重启不丢）。
+        rows = self.L.conn.execute(
+            "SELECT decision, evidence, created_at FROM merge_decisions"
+            " WHERE merge_request_id=? AND decision=?"
+            " ORDER BY created_at", (mr_id, DECISION_STALE_RESET)).fetchall()
+        head_resets = [r for r in rows if _evidence_head(r) == head]
+        if len(head_resets) >= G15_STALE_RESET_MAX:
+            self._record_decision(mr, DECISION_STALE_RESET_EXHAUSTED,
+                                  job["risk_tier"],
+                                  {"job_id": job["g15_job_id"],
+                                   "reason": live["reason"],
+                                   "head_sha": head,
+                                   "reset_count": len(head_resets),
+                                   "note": "复位次数耗尽，保持 blocked 转人工"})
+            self.notify(f"🛑 MR {short} 二审 stale 复位已达上限"
+                        f"（{len(head_resets)} 次，head {head[:8]}），"
+                        f"保持 blocked 转人工——最后一次原因：{live['reason']}")
+            return
+        if head_resets:
+            try:
+                last = datetime.fromisoformat(head_resets[-1]["created_at"])
+                if last.tzinfo is None:
+                    last = last.replace(tzinfo=timezone.utc)
+                if (datetime.now(timezone.utc) - last).total_seconds() \
+                        < G15_STALE_RESET_INTERVAL_S:
+                    return                      # 节流：等下一轮
+            except (ValueError, TypeError):
+                pass
+        # 复位：只清 g15_status，不动 status/head/审批凭证。审批 token 由
+        # 下一次 _send_g15_card 重新生成（旧卡随之失效，属预期）。
+        self.L.conn.execute(
+            "UPDATE merge_requests SET g15_status=NULL, updated_at=?"
+            " WHERE merge_request_id=? AND status='approved'"
+            " AND g15_status='blocked'", (_iso(), mr_id))
+        self._record_decision(mr, DECISION_STALE_RESET, job["risk_tier"],
+                              {"job_id": job["g15_job_id"],
+                               "reason": live["reason"],
+                               "head_sha": head,
+                               "reset_count": len(head_resets) + 1,
+                               "note": "stale 拒收后复位 g15_status，"
+                                       "下一 tick 按新证据重走全管道"})
+        self.notify(f"♻️ MR {short} 二审 stale 复位"
+                    f"（{len(head_resets) + 1}/{G15_STALE_RESET_MAX}，"
+                    f"{live['reason']}），下一 tick 重采证据重走 G1.5")
 
     def _g15_finalize_job(self, job: dict, verdict: str, result: dict) -> None:
         """job 终态落账 + MR 状态联动（worker 禁改历史，此处 merge_gate 独占）。"""
@@ -935,15 +1290,18 @@ class MergeGate:
                                     f" {mr['target_branch']}..{branch}")
         if rc0 != 0 or ahead.strip() == "0":
             self._mr_status(mr["merge_request_id"], "merge_conflict")
-            self.session_allocator.transition_task_guarded(mr["task_id"], "blocked",
-                                   actor_type="dispatcher",
-                                   payload={"blocked_reason": "empty_delivery"})
+            self._block_task(mr["task_id"], "empty_delivery")
             self.notify(f"🔴 MR {mr['merge_request_id'][:8]} 空交付"
                         f"（分支无新提交），拒绝合并，任务 blocked 等人工")
             return
-        # candidate 推送：sha 固定（管道起点，规格 §4）
+        # candidate 推送：sha 固定（管道起点，规格 §4）。
+        # MRG-LOOP-20261208-1：candidate/* 是**管道自有的派生快照 ref**，
+        # 每次管道起点都要对齐到当前工人分支 tip。工人分支被 rebase 后新 tip
+        # 不再是旧 candidate tip 的后代，普通 push 会被拒（2026-12-08
+        # ec51edb2 实证 non-fast-forward → 误标 merge_conflict）。源头真相
+        # 在工人分支，快照 ref 必须可覆盖：用 + 强制 refspec。
         rcp, outp = self.ssh(host, f"cd {repo} && git push origin"
-                                   f" {branch}:refs/heads/{cand}")
+                                   f" +{branch}:refs/heads/{cand}")
         if rcp != 0:
             self._mr_status(mr["merge_request_id"], "merge_conflict")
             self.notify(f"🔴 MR {short} candidate 推送失败：\n{outp[-500:]}")
@@ -955,8 +1313,10 @@ class MergeGate:
         # refs/heads/candidate/* → S0 worktree add 与后续 merge 全部 ref
         # 解析失败（2026-11-19 UI-1.1.6 双 MR s0_failed 实证）。push 后
         # 必须同步拉回本地，S0 验的与合的才是同一个 ref。
+        # 覆盖语义同 push（+）：本地残留的旧 candidate tip 也必须被更新，
+        # 否则 S0 验的是旧快照、合的却是新快照。
         rcf, outf = self.ssh(host, f"cd {repo} && git fetch origin"
-                                   f" refs/heads/{cand}:refs/heads/{cand}")
+                                   f" +refs/heads/{cand}:refs/heads/{cand}")
         if rcf != 0:
             self._mr_status(mr["merge_request_id"], "merge_conflict")
             self.notify(f"🔴 MR {short} candidate 本地同步失败：\n{outf[-500:]}")
@@ -965,9 +1325,7 @@ class MergeGate:
         rc_s0, out_s0 = self._run_s0(host, repo, cand, contract, short)
         if rc_s0 != 0:
             self._mr_status(mr["merge_request_id"], "s0_failed")
-            self.session_allocator.transition_task_guarded(mr["task_id"], "blocked",
-                                   actor_type="dispatcher",
-                                   payload={"blocked_reason": "s0_failed"})
+            self._block_task(mr["task_id"], "s0_failed")
             self._record_decision(mr, "s0_failed", mr["risk_tier"],
                                   {"output_tail": out_s0[-1000:]})
             self.notify(f"🔴 MR {short} S0 验证失败，candidate 不进 main，"
@@ -981,10 +1339,7 @@ class MergeGate:
         rc_base, out_base = self._sync_baseline(host, repo, tgt)
         if rc_base != 0:
             self._mr_status(mr["merge_request_id"], "merge_conflict")
-            self.session_allocator.transition_task_guarded(mr["task_id"], "blocked",
-                                   actor_type="dispatcher",
-                                   payload={"blocked_reason":
-                                            "baseline_sync_failed"})
+            self._block_task(mr["task_id"], "baseline_sync_failed")
             self._record_decision(mr, "baseline_sync_failed", mr["risk_tier"],
                                   {"output_tail": out_base[-1000:],
                                    "target_branch": tgt})
@@ -997,8 +1352,28 @@ class MergeGate:
                                  f" {mr['target_branch']}")
         if pout.strip():
             previous_sha = pout.strip().splitlines()[-1]
+        # MRG-LOOP-20261208-1D：主克隆工作区脏导致 merge 被 git 拒绝，原实现
+        # 把它当「内容冲突」→ merge_conflict → 每 5 分钟重验 → 无限循环
+        # （2026-12-08 MR 47845877 实证：error: Your local changes to the
+        #  following files would be overwritten by merge / untracked would be
+        #  overwritten）。脏工作区是**环境态**不是内容冲突：先把本地改动
+        # 存成 stash 保住（绝不丢人东西），再重试合并一次；仍失败才转人工。
         rc, out = self.ssh(host, f"cd {repo} && git merge --no-ff {cand}"
                                  f" -m 'merge {cand} ({short})'")
+        if rc != 0 and self._is_dirty_worktree_block(out):
+            rcs, outs = self.ssh(
+                host, f"cd {repo} && git stash push --include-untracked"
+                      f" -m 'merge-pipeline-{short}'")
+            if rcs == 0:
+                self._record_decision(mr, "dirty_worktree_stashed",
+                                      mr["risk_tier"],
+                                      {"output_tail": out[-1000:],
+                                       "stash_tail": outs[-300:]})
+                self.notify(f"🧹 MR {short} 主克隆工作区有未提交改动挡住了"
+                            f"合并，已 git stash 保存（含未跟踪）后重试")
+                rc, out = self.ssh(
+                    host, f"cd {repo} && git merge --no-ff {cand}"
+                          f" -m 'merge {cand} ({short})'")
         if rc != 0:
             # 自救：add/add 同内容冲突（同一份交付已被别的分支带进 main，
             # blob 相同即证据）自动取 theirs 完成合并；其余冲突仍转人工
@@ -1029,9 +1404,7 @@ class MergeGate:
             except Exception:
                 pass  # 主克隆可能不存在 mid-merge 态
             self._mr_status(mr["merge_request_id"], "merge_conflict")
-            self.session_allocator.transition_task_guarded(mr["task_id"], "blocked",
-                                   actor_type="dispatcher",
-                                   payload={"blocked_reason": "merge_conflict"})
+            self._block_task(mr["task_id"], "merge_conflict")
             self.notify(f"🔴 MR {mr['merge_request_id'][:8]} 合并冲突：\n"
                         f"{out[-500:]}\n任务转 blocked 等人工")
             return
@@ -1054,9 +1427,7 @@ class MergeGate:
             reason = ("push_non_fast_forward"
                       if self._is_non_fast_forward(out3) else "push_failed")
             self._mr_status(mr["merge_request_id"], "merge_conflict")
-            self.session_allocator.transition_task_guarded(mr["task_id"], "blocked",
-                                   actor_type="dispatcher",
-                                   payload={"blocked_reason": reason})
+            self._block_task(mr["task_id"], reason)
             self._record_decision(mr, reason, mr["risk_tier"],
                                   {"output_tail": out3[-1000:],
                                    "target_branch": mr["target_branch"]})
@@ -1287,6 +1658,21 @@ class MergeGate:
         # v1：基线变化即要求重验（保守）
         return True
 
+    @staticmethod
+    def _is_dirty_worktree_block(output: str) -> bool:
+        """merge 失败是否因为主克隆工作区脏（而非内容冲突）。
+
+        git 的两条原文（2026-12-08 47845877 实证）：
+          - Your local changes to the following files would be overwritten by merge
+          - The following untracked working tree files would be overwritten by merge
+        这是环境态：主克隆被人/别的管道写脏了。当成内容冲突会陷入
+        merge_conflict→重验→再撞 的无限循环，必须单独识别。
+        """
+        t = (output or "").lower()
+        return ("would be overwritten by merge" in t
+                and ("local changes to the following files" in t
+                     or "untracked working tree files" in t))
+
     def _wt_path(self, att: dict) -> str:
         from .gates import resolve_wt_path
         # FIX-9：plain 复用会话解析兜底链（get_worktree → session meta
@@ -1314,6 +1700,34 @@ class MergeGate:
             except Exception:
                 pass
         return ""
+
+    def _block_task(self, task_id: str, reason: str) -> None:
+        """合并管道失败 → 任务转 blocked，幂等且不回退终态。
+
+        2026-12-07 实证：同一任务可能有多条 MR（重复收卷）或合并成功后的
+        收尾仍走到失败分支，直接 transition 会抛
+        `IllegalTransition: blocked → blocked` / `merged → blocked`，
+        整条 tick 被打断（合并重试随之停摆）。这里先判当前态：
+        已 blocked 只补写 blocked_reason 事件；merged/superseded/cancelled
+        属终态，绝不回退。
+        """
+        st = self.L.get_task(task_id)["status"]
+        if st == "blocked":
+            write_event(
+                self.L.conn, event_type="task.blocked_reason_updated",
+                aggregate_type="task", aggregate_id=task_id,
+                actor_type="dispatcher",
+                payload={"blocked_reason": reason, "idempotent": True})
+            self.L.conn.execute(
+                "UPDATE tasks SET blocked_reason=?, updated_at=? WHERE task_id=?",
+                (reason, _iso(), task_id))
+            return
+        if st in ("merged", "superseded", "cancelled"):
+            self.notify(f"⚠️ 任务 {task_id[:8]} 已 {st}，忽略转 blocked({reason})")
+            return
+        self.session_allocator.transition_task_guarded(
+            task_id, "blocked", actor_type="dispatcher",
+            payload={"blocked_reason": reason})
 
     def _mr_status(self, mr_id: str, status: str) -> None:
         self.L.conn.execute(

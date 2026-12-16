@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import os
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -17,6 +18,35 @@ from .session_policy import (UNMAPPED_TERMINAL_FALLBACK, AllocationResult, Creat
                              target_fingerprint)
 from .session_repository import (IdempotencyConflict, SchedulerFenced, SessionConflict,
                                  SessionRepository, immediate_transaction)
+
+
+TURN_OWNER_ELIGIBLE_STATES = ("launching", "running")
+TURN_CONFIRM_GRACE_SECONDS = 300
+TURN_CONFIRM_FALLBACK_SECONDS = 6 * 3600
+
+
+def turn_confirm_deadline(turn: dict, attempt: dict | None) -> str:
+    """未确认 turn 的确认时限（ISO 串，可与 _now() 直接字典序比较）。
+
+    兜底时限按 turn 最后一次状态变化起算，环境变量
+    TASK_LEDGER_TURN_CONFIRM_TIMEOUT_SECONDS 可覆盖（<=0 关闭兜底，
+    只认 attempt 硬截止）；attempt 有 deadline_at 时取两者较晚者加宽限。
+    """
+    base = datetime.fromisoformat(turn["updated_at"])
+    if base.tzinfo is None:
+        base = base.replace(tzinfo=timezone.utc)
+    fallback = float(os.environ.get("TASK_LEDGER_TURN_CONFIRM_TIMEOUT_SECONDS",
+                                    TURN_CONFIRM_FALLBACK_SECONDS))
+    candidates = []
+    if fallback > 0:
+        candidates.append(base + timedelta(seconds=fallback))
+    if attempt and attempt.get("deadline_at"):
+        hard = datetime.fromisoformat(attempt["deadline_at"])
+        if hard.tzinfo is None:
+            hard = hard.replace(tzinfo=timezone.utc)
+        candidates.append(hard)
+    deadline = max(candidates) + timedelta(seconds=TURN_CONFIRM_GRACE_SECONDS)
+    return deadline.astimezone(timezone.utc).isoformat()
 
 
 class SessionAllocator:
@@ -255,6 +285,10 @@ class SessionAllocator:
                                                       evidence=probe.evidence)
                         binding = self.repository.get(binding["id"])
                     else:
+                        orphaned = self._settle_unconfirmed_turn(binding, pending, attempt, probe)
+                        if orphaned is not None:
+                            return orphaned
+                        binding = self.repository.get(binding["id"])
                         return AllocationResult(Decision.RECONCILE, binding, "TURN_RESULT_UNCONFIRMED")
                 if binding["state"] != SessionState.ACTIVE.value:
                     binding = self.repository.transition(
@@ -391,6 +425,60 @@ class SessionAllocator:
             if binding["state"] == SessionState.ALLOCATING.value else "session.probe_unknown",
             payload={"evidence": evidence})
 
+    def _settle_unconfirmed_turn(self, binding: dict, pending: dict, attempt: dict,
+                                 probe: ProbeResult) -> AllocationResult | None:
+        """R1 超时上限：未确认 turn 不得无限期占着执行槽。
+
+        占槽合法性有两个判据，任一不成立即判 NOT_FOUND 走 terminate 回收：
+        1. owner attempt 仍具执行资格（launching/running，与 reserve_turn
+           的提交资格同一集合）——lost/suspected/missing 的 owner 不会再
+           产出该 turn 的结果，是孤儿；
+        2. turn 未过确认时限：max(turn.updated_at + 兜底时限,
+           attempt.deadline_at + 宽限)。deadline 内的 turn 绝不判超时
+           （工人在 deadline 前一直在干活是正常态，monitor 硬截止会把
+           attempt 转 stale、同事务清扫 turn）；过了 deadline 仍挂着说明
+           硬截止清扫漏了它（存量数据/UNKNOWN 残留）。
+        回收本身复用 _terminate：桥确认 worker 停止才 RELEASED，未确认则
+        下 tick 从 TERMINATING 续做，幂等。每一步都落 session 事件。
+        """
+        turn_key = pending["idempotency_key"]
+        owner = self.ledger.get_attempt(pending["attempt_id"])
+        owner_status = owner["status"] if owner else "missing"
+        deadline = turn_confirm_deadline(pending, owner)
+        if owner_status in TURN_OWNER_ELIGIBLE_STATES and _now() < deadline:
+            self.repository.record_event(
+                binding["id"], "session.turn_unconfirmed", {
+                    "turn_idempotency_key": turn_key,
+                    "owner_attempt_id": pending["attempt_id"],
+                    "owner_attempt_status": owner_status,
+                    "turn_state": pending["state"],
+                    "turn_updated_at": pending["updated_at"],
+                    "confirm_deadline": deadline,
+                    "probe_status": probe.status.value,
+                }, idempotency_key=f"turn-unconfirmed:{turn_key}")
+            return None
+        reason = ("TURN_OWNER_NOT_ELIGIBLE"
+                  if owner_status not in TURN_OWNER_ELIGIBLE_STATES
+                  else "TURN_CONFIRM_TIMEOUT")
+        binding = self.repository.record_event(
+            binding["id"], "session.turn_confirm_timeout", {
+                "turn_idempotency_key": turn_key,
+                "owner_attempt_id": pending["attempt_id"],
+                "owner_attempt_status": owner_status,
+                "turn_state": pending["state"],
+                "turn_updated_at": pending["updated_at"],
+                "confirm_deadline": deadline, "reason": reason,
+                "dispatching_attempt_id": attempt["attempt_id"],
+            }, idempotency_key=f"turn-timeout:{turn_key}")
+        self.notify(f"🟠 任务 {binding['task_id'][:8]} turn {turn_key} 未确认且"
+                    f"已过上限（{reason}，owner attempt "
+                    f"{pending['attempt_id'][:8]}={owner_status}）：判 NOT_FOUND，"
+                    f"回收会话")
+        return self._terminate(binding, ProbeResult(
+            ProbeStatus.NOT_FOUND, evidence={
+                "reason": reason, "turn_idempotency_key": turn_key,
+                "owner_attempt_id": pending["attempt_id"]}))
+
     def _terminate(self, binding: dict, probe: ProbeResult, adapter) -> AllocationResult:
         if binding["state"] == SessionState.QUARANTINED.value:
             return self._block(self.ledger.get_task(binding["task_id"]), binding,
@@ -437,6 +525,8 @@ class SessionAllocator:
             contract = {"repo": cwd, "prompt": "", "host": route_key.split(":", 1)[0],
                         "backend": route_key.split(":", 1)[1], "session_worktree": False,
                         "workspace_identity": cwd}
+            # DEP-GATE-EXEMPT: G2 评审挂靠会话任务——系统内部虚拟任务（repo=cwd 仅
+            # 供会话上下文，不派工不调度），非用户派单，不挂同仓依赖闸门。
             try:
                 self.ledger.create_task(f"G2 session for {task_id}", json.dumps(contract),
                                         task_id=owner_id, actor="session_allocator")

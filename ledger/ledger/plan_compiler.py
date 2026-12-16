@@ -250,6 +250,9 @@ def materialize(plan: dict, db_path: str | Path | None = None, *,
                 tid = uuid.uuid4().hex
                 title = (f"{objective} [{key}]" if multi else objective) \
                     or f"{plan_id}#{revision}/{key}"
+                # DEP-GATE-EXEMPT: 计划内部 stage 物化——兄弟任务由同一计划的
+                # depends_on 结构表达依赖（plan_gate H1 已校验），非"他人同仓
+                # 并行"；外部跨计划依赖走 task_dependencies / --deps，不在此挂闸。
                 try:
                     Ledger._create_task_row(
                         c, tid, title,

@@ -256,6 +256,47 @@ class BridgeCapabilityReportAuthTest(unittest.TestCase):
         self.assertEqual(set(body["scopes"]),
                          set(ledger_auth.BRIDGE_CAPABILITY_WHITELIST))
 
+    # ---------- GET /model-pool 桥短 token 可读（2026-12-12 实证修复） ----------
+
+    def test_bridge_token_can_read_model_pool(self):
+        """桥发 turn 前要用本 realm 白名单校验模型；/model-pool 此前只认
+        账本 audience token，桥短 token 一律 401 → 桥侧策略缓存永远为空，
+        授予/Deny 在发送路径上形同虚设。"""
+        from ledger import model_pool as mp
+        backend = BRIDGE_ROUTE.split(":", 1)[1]
+        conn = sqlite3.connect(self.default_db)
+        conn.row_factory = sqlite3.Row
+        try:
+            mp.upsert_catalog(conn, f"{backend}:m-ok", source="manual")
+            mp.upsert_catalog(conn, f"{backend}:m-bad", source="manual")
+            mp.set_grant(conn, f"{backend}:m-ok",
+                         decision="allow", enabled=True, granted_by="test")
+            mp.set_grant(conn, f"{backend}:m-bad",
+                         decision="deny", enabled=True, granted_by="test")
+            conn.commit()
+        finally:
+            conn.close()
+        token = self._bridge_token()
+        r = self.client.get("/api/v1/model-pool?backend=" + backend,
+                            headers=self._h(token))
+        self.assertEqual(r.status_code, 200, r.text)
+        data = r.json()["data"]
+        keys = {g["model_key"] for g in data["grants"]}
+        self.assertIn(f"{backend}:m-ok", keys)
+        self.assertIn(f"{backend}:m-bad", keys)
+        ids = {m["model_id"] for m in data["models"]}
+        self.assertIn("m-ok", ids)
+        self.assertNotIn("m-bad", ids, "Deny 项不应出现在可用清单")
+
+    def test_model_pool_still_rejects_no_token(self):
+        r = self.client.get("/api/v1/model-pool")
+        self.assertEqual(r.status_code, 401, r.text)
+
+    def test_model_pool_still_accepts_dispatcher_token(self):
+        r = self.client.get("/api/v1/model-pool",
+                            headers=self._h(self.owner_token))
+        self.assertEqual(r.status_code, 200, r.text)
+
 
 if __name__ == "__main__":
     unittest.main()

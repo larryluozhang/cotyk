@@ -113,6 +113,11 @@ class RetryBudget:
             (uuid.uuid4().hex, day, source, session_ref, attempt_id, task_id,
              kind, input_tokens, output_tokens, quota_units, cost_usd,
              cost_confidence, _now()))
+        # FIX-BUDGET-LOCK：记账是旁路动作，必须立刻放锁。原实现只 INSERT
+        # 不提交，调用方（G15 worker 的 LLM 线程）随后要等 90s 网络返回，
+        # 期间这个写事务一直占着库 —— 同一个 worker 主线程写回结论时
+        # 撞 "database is locked"，job 永久停在 REVIEWING（2026-12-08 实测）。
+        self.conn.commit()
 
     def spent(self, kind: str, day: str | None = None) -> float:
         day = day or today_cst()

@@ -197,10 +197,10 @@ class CpWebAdminTest(unittest.TestCase):
     def test_cred_view_handles_endpoints(self):
         html = self.client.get("/admin").text
         self.assertIn("/api/v1/admin/llm-credentials", html)
-        self.assertIn("/api/v1/admin/registry/bridges", html)
+        self.assertIn("/api/v1/admin/bridges-lifecycle", html)
         # 授权键必须取 route（桥拉取按 route 比对授权）；桥清单缓存须有声明
         self.assertIn("let credBridges = [];", html)
-        self.assertIn("b.route || b.bridge_id", html)
+        self.assertIn("b.bridge_id || b.route", html)
         for act in ("probe", "grants", "edit", "del"):
             self.assertIn('data-act="%s"' % act, html)
 

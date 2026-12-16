@@ -2,6 +2,344 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.12.10] - 2026-12-16
+
+**管理台「提供方 → 授权主机」面板改账本规范桥清单（修裸名/幽灵桥 + 生效提示）。**
+
+授权主机清单原取注册表 `/api/v1/admin/registry/bridges` 的原始 bridge_id，
+出现 `146`/`mac` 裸名与陈旧测试桥 `t:idem`，与账本规范 route
+（`146:claude`/`mac:kimi`…）不一致——勾选写入的 llm_cred_grants.bridge_id
+对不上桥拉取凭证时用的 route，勾了也不生效。
+
+- 面板清单改调 `/api/v1/admin/bridges-lifecycle?include_retired=false`，
+  过滤 retired；可勾项只来自账本 bridge_registry 规范桥。
+- 标签改为 `主机 · CLI（bridge_id）`（如 `mac · kimi（mac:kimi）`）。
+- 勾选保存成功后面板内持久提示「已保存…该桥下一次轮询（≤5 分钟）且空闲后生效」。
+- 测试：test_cp_web_verifier.py / test_cp_web_admin.py 35 passed（含 retired
+  过滤与标签/提示新增用例）。
+
+## [v0.12.9] - 2026-12-15
+
+**dir_drift 诊断链两处根治：路径解析吃字符 + 不实扣 attempt 预算。**
+
+`_detect_dir_drift` 把部署前既有热修误当本轮漂移、`dir_drift` 每轮实扣 attempt
+预算导致「返工→又扣满→blocked」死循环（E2 三单连灭 8 轮实证）。
+
+- 路径解析吃字符（`out.strip()` 剥掉首行前导空格后 `line[3:]` 多切一字符，
+  `bridge/api_sessions.py` 被解析成 `ridge/api_sessions.py`）：-z NUL 分隔解析
+  精确切 `XY path`，首字符不丢，未跟踪 `??` / 已修改 ` M` / 重命名 `R` 双段全覆盖。
+- 判定区分「部署前既有」与「本轮产出」：基线比对排除既有文件；对「新增/改写」
+  候选再按 mtime >= attempt.started_at-60s 过滤（容差覆盖时钟抖动与 worker 启动前
+  auto-commit 窗口）；stat 拿不到 mtime 时保守计入并在 meta 标 `mtime_unknown: true`。
+- 归因修正：新增 `EXECUTION_DIRECTION_CLASSES = ("dir_drift", "origin_drift")`，
+  retry `_maybe_rework` 的 `n_attempts` 计数排除这两类（不实扣 attempt 预算），
+  但 reworks 返工次数上限照常封顶防死循环；`dir_drift`/`origin_drift` 写进
+  `failure_records.failure_class`（不再恒 `unknown_failure`），归类可见。
+- 新增 `ledger/tests/test_dir_drift.py` 20 用例，覆盖 porcelain 解析 / mtime 过滤 /
+  方向错返工预算豁免与 reworks 封顶。
+
+## [v0.12.8] - 2026-12-13
+
+**preflight 工具链探测根治**（146:codex / 146:claude 任务反复 fatal 的根因）。
+
+`probe_backend_smoke` 用裸 `command -v <backend>` 解析可执行文件，而 146 非登录
+shell 的 PATH 只有 `/usr/local/bin:/usr/bin:/bin`——codex 装在
+`/mnt/存储/codex/npm-global/bin`、claude 装在 `/usr/local/node22/bin`。systemd
+单元里一直有 `CODEX_BIN` / `CLAUDE_BIN`，但探测代码从未读过，后果是任何
+`146:codex` / `146:claude` 任务在入账和改合同时 preflight 直接 fatal。
+
+- 新增统一解析顺序：`<BACKEND>_BIN` → `command -v` → 常见安装位兜底；
+  解析不到回显 `__NO_<BACKEND>_BIN__` 并给出明确文案（不再伪装成"无输出"）。
+- codex initialize 请求补 `clientInfo`（0.170.0 缺则回 -32600），stdin 保持
+  打开到回包（读到 EOF 进程直接退出，来不及回应答）。
+- 回包判据不再要求 `"jsonrpc"` 回显（0.170.0 的 result 只有
+  `{"id":0,"result":{...}}`，旧判据把健康后端误判为失败）。
+- 新增 `tests/test_preflight_bin_resolve.py`（7 passed），覆盖解析优先级、
+  clientInfo/stdin 保持、三种失败文案。实测 `146:codex`、`146:claude`、
+  `146:kimi` 均返回 ok。
+
+## [v0.12.7] - 2026-12-12
+
+**模型池下发链路两处断点修复**（客户端「模型池里没有 Auto Kimi、选什么都被拒」根因）。
+
+1. `GET /api/v1/model-pool` 桥短 token 鉴权（服务端）。桥每次发 turn 前要用本
+   realm 白名单做 `check_model_allowed`，而该端点此前只挂 `_authenticate`
+   （账本 audience）——桥短 token（aud=cotyk-bridge）一律 401。后果：桥侧
+   策略缓存永远为空，每次都走「无缓存且账本不可达，过渡期放行」，**授予与
+   Deny 在发送路径上形同虚设**。改为桥感知依赖 `_pool_read_auth`（复用
+   `bridge_capability_auth`，先走通用认证再回落桥短 token）：dispatcher /
+   账本 capability token 行为不变，无 token 仍 401。
+   - 新增 `tests/test_model_capabilities_bridge_auth.py` 三条用例（桥 token
+     可读且 Deny 项不下发 / 无 token 401 / dispatcher token 仍 200）。
+
+2. 桥侧 `grants[]` 解析（`cotyk-bridge/bridge/model_pool_cache.py`）。账本下发
+   的授权行是 `{realm_id, model_key, decision, enabled}`，**没有 `model_id`
+   字段**；桥侧此前只读 `model_id`/`model` → 每行都被丢弃 → ALLOWLIST 读到
+   空 allow 集 → 池里明确授权的模型全被判 `MODEL_NOT_ALLOWED`。改为
+   `_grant_model_id()` 归一：`model_id` → `model` → `model_key` 去 backend
+   前缀。新增 3 条回归用例（含 deny 半边与旧格式优先级）。
+
+3. 运维面：`kimi:unwalled/auto:kimi` 补进 realm 白名单并加展示名「Auto Kimi」
+   （Mac CLI config.toml 的真实键是 `unwalled/auto:kimi`，旧的
+   `kimi:auto:kimi` 是淘汰别名、能力行已 stale）。
+
+## [v0.12.6] - 2026-12-12
+
+- P2 统一 Recovery Controller 补强（backlog/p2-recovery-controller.md）：
+  1) steer 仅用于进行中 turn：RecoveryController.recover 对 steering_wake 触发
+     增加 turn 状态闸（`_turn_is_terminal`）——当前 turn 已 COMPLETED/ABANDONED
+     时不再直接 re-steer 注入同一会话，返回 `turn_completed`；续接必须走
+     turn/start 新开（dispatch._nudge_continue 经 submit_turn 建新 turn），防把
+     唤醒 prompt 注入已完成交付的会话造成双重恢复/重复劳动。monitor._try_recovery
+     对 `turn_completed` 让行（不判死、不唤醒，交给 _watch/_complete_attempt 收卷）。
+  2) 反向验收：残留 dev server（会话忙但不产交付）不得阻止完成——补
+     `takeover_and_rehydrate` 在 busy+已交付下接管重建结果转 completed 的用例，
+     及 monitor 对已完成 turn 让行的用例（+6 单测）。
+
+## [v0.12.5] - 2026-12-11
+
+- **G1 门禁支持 glob（G1-GLOB）**。实证：TASK `2729fbcb`（P2 统一 Recovery
+  Controller）合同写的 `allowed_paths` 是 `ledger/recovery*.py`，工人产出
+  `ledger/recovery_controller.py` 被判「改动越界」，任务永久 `blocked`——
+  重派多少次都以同样方式失败。根因是 `_g1` 用裸 `p.startswith(a)`，把 `*`
+  当成了文件名字符，glob 从来没生效过。
+  - 新增 `gates.path_allowed(path, allowed)`，两种语义分开：
+    目录/前缀（`tests/`、`ledger/dispatch.py`）仍按前缀匹配；含 `*?[` 的条目
+    走 `fnmatch.fnmatchcase`，**并限制 `*` 不跨目录**——fnmatch 的 `*` 会吃掉
+    `/`，`ledger/*.py` 本不该放行 `ledger/tests/x.py`。
+  - `./` / `.` 仍表示仓库根，放行一切。
+  - 新增 `tests/test_g1_glob.py`（6 passed），覆盖实证场景、跨目录越界、
+    前缀语义回归、`?` 与字符类。既有 gate/contract 用例 307 passed，
+    2 条失败为 `test_contract_preflight` 的既有失败（与改动无关）。
+
+## [v0.12.4] - 2026-12-11
+
+- **无会话的僵尸 attempt 不再永久占用活跃位（ZOMBIE-CREATED）**。实证：
+  TASK `39c40fe1`（Backlog 波次二 allocator-hang）attempt `c719f11b` 从
+  2026-12-08 起卡在 `created`，而 monitor 主循环只扫
+  `status='running' AND session_key != ''`——create 阶段崩掉的 attempt 落在
+  **所有**清扫路径之外：不走硬截止、不走静默超时，永久占着
+  `uq_task_active_attempt` 活跃位。retry 见 `latest_attempt` 非终态即
+  `return`，任务于是永远 `blocked`，而桥侧探活早已 `busy: false`。
+  - `monitor._reap_sessionless_attempts`：每 tick 先回收 `created`/`launching`
+    且 `session_key` 为空的行——`lease_until` 过期，或 `updated_at` 超过
+    `ZOMBIE_CREATED_GRACE`(600s)，即转 `stale`（attempt 终态，不计 attempts
+    预算），让 reclaim/重派继续推进。
+  - 只动无会话的行；有 `session_key` 的仍交主循环按 `busy` 判定，不误杀。
+  - 新增 `tests/test_monitor_zombie_created.py`（4 passed）。
+
+## [v0.12.2] - 2026-12-11
+
+- **未确认 turn 不再无限占槽 + 租约接管事件归一到 heads 轨道**（从 146 worktree
+  `bridge/06471d7f` 自 2026-12-07 起未提交的改动抢救而来；源仓历史剥离时该
+  worktree 被清空，改动先全量导出到 `scrub-20261210/worktree-drift/` 再重放到
+  新历史 main）。
+  - `session_allocator._settle_unconfirmed_turn` + `turn_confirm_deadline`：
+    未确认 turn 占槽合法性有两个判据——owner attempt 仍在 `launching`/`running`，
+    且未过确认时限 `max(turn.updated_at + 兜底, attempt.deadline_at) + 宽限`。
+    任一不成立即判孤儿，复用 `_terminate` 幂等回收。**这是"对话卡在运行中"的
+    真实根因之一**：UNKNOWN 探活留下的 turn 永久占着执行槽。
+  - `realm._record_lease_takeover`：租约接管事件改走 `event_writer.insert_event`，
+    与全库同一 heads 版本轨道。原实现拿 realm epoch 当 `aggregate_version` 直写
+    `events`，与 heads 轨道互不知情，漂移后同聚合下一个事件撞 UNIQUE。
+  - `dispatch` stale 复活写入阶段：R3 每任务互斥的复检与状态迁移改为只开一次
+    `BEGIN IMMEDIATE`。原写法把 `_sa()`（内部自带事务）套在外层事务里，抛
+    "cannot start a transaction within a transaction" 后静默 return False，
+    stale attempt 永远停在 stale。
+
+## [v0.12.1] - 2026-12-10
+
+- **owner 返工理由全文投递，取消字数压缩**（owner 明确要求："不要非作 1200 字
+  的限制"）。v0.12.0 改为头尾保留 + 4000 上限后仍会切掉中段；实测 MR 8557eb5b
+  的 3195 字打回理由结构仍受损。
+  - `owner_reject` / `task_reject`：**逐字全文**注入工人 prompt。仅保留
+    `REASON_HARD_LIMIT=60000` 病态输入护栏（挡程序误写整段日志），触发时
+    显式标注"已截断"，工人不会误以为是全文。
+  - `llm_g15_judge`：维持 `LLM_JUDGE_REASON_LIMIT=1200`（模型输出无固定结构，
+    省 token）。
+  - 已核实桥侧投递走 stdin / JSON，无长度限制；`retry.py` / `dispatch.py` /
+    `delivery_protocol.py` 的 prompt 链路无其他截断点。
+
+## [v0.12.0] - 2026-12-10
+
+- **G1.5 二审链三处口径缺陷根治**（MR 8557eb5b 实证：high/critical 二审
+  **100%** 判 stale_binding 拒收，MR 永久卡 approved+blocked）：
+  1. `diff_hash` 口径分裂：入队存的是 `change_risk.collect_full_diff()` 的
+     产物（排除二进制/锁文件 + 80KB 截断），`g15_jobs.revalidate_job` 现场
+     却跑裸 `git diff` 取全文——两套口径永不相等，绑定校验形同虚设。改为
+     重验走同一函数、同一参数口径（G15-DIFF-CANON）。
+  2. 调度器进程没注入 ssh 通道：`g15_jobs._SSH_FN` 只有独立 worker
+     （g15_worker.py）赋值，而**收结果 / 七元组重验 / review_state 重采
+     发生在调度器进程的 merge_gate 里**，于是 diff 采集恒失败、
+     `review_state_json` 恒空、授权门第 4 条恒不过。`attach_merge_gate`
+     现在与 merge gate 一并注入同一通道（G15-SSH-INJECT）。
+  3. stale 拒收后无复位路径：`_execute_approved` 见 `g15_status='blocked'`
+     直接 continue，而通知写着"下一 tick 按新证据重审"——那条路径不存在。
+     新增 `MergeGate._reset_stale_review`：stale 后把 `g15_status` 清 NULL
+     让下一 tick 重走 `_run_g15` 全管道（G15-STALE-RESET）。
+- 复位的三条护栏（缺一即回归）：**有界**（同一 MR 同一 head 最多
+  `G15_STALE_RESET_MAX=3` 次，耗尽落 `g15_stale_reset_exhausted` 转人工）、
+  **节流**（两次复位间隔 >= 300s）、**不误伤等人工的卡**（批2 卡仍有效时
+  不复位——复位会换 token 把 owner 手上正在看的卡作废）。复位次数与节流
+  时刻全部从 `merge_decisions` 反查，进程重启不丢。
+- 单测 `tests/test_g15_stale_reset.py`（7 条）：首复位、达上限转人工、节流、
+  有效批2 卡不误伤、过期批2 卡照常复位、head 已换不复位、重启后节流仍生效。
+- 同一缺陷的第三处口径：`risk_scan_hash` 重验时用空 `binary_sizes` 重跑
+  `analyze`，入队时用的是真实 `binary_sizes` —— 即便 `diff_hash` 修好，
+  high/critical 仍会因这项判 stale。现改为整条链复用
+  `change_risk.collect_diff_via_ssh`（与 `_run_g15` 同一函数，cwd 也走同一
+  `resolve_wt_path`），未注入 ssh 通道时显式 `ssh_channel_missing` 拒绝而非
+  静默假通过。单测 `ledger/tests/test_g15_diff_canon.py`（3 条）：含二进制
+  文件时入队与重验哈希一致、通道缺失显式 stale、证据真变仍 stale。
+- 残留 MR 收单脚本 `scripts/close_residual_mrs.py`（默认 dry-run）：按逐文件
+  核验结论把内容已在 main 的 MR 置 merged + 落 `mr_closed_content_in_main`
+  决策与事件 + 任务推进到 merged。
+- **第四处缺口（G15-CARD-EXPIRED）**：`_execute_approved` 见
+  `g15_status='blocked'` 无条件 `continue`——批2 卡过期后就再没人能批，MR
+  永久停在 approved+blocked（8557eb5b 卡已于 12-09 02:07 过期即此形态）。
+  现改为：卡仍有效才等人工；卡一过期即重走 `_run_g15` 重采证据、发新卡，
+  同样受 `G15_STALE_RESET_MAX` 约束（耗尽落
+  `g15_card_reissued_exhausted` 转人工，且该决策幂等只记一次）。
+- **第五处缺口（重发落空）**：`_g15_llm_review` 的一审幂等
+  （`judge_recorded` 命中即 `return False`）把整条重发路径堵死——8557eb5b
+  三次重发全部只跑完 G1.5 扫描、一张新卡都没发出。现在幂等分支若发现批2
+  卡已过期/不存在，按已有一审结论补发卡；卡仍有效则不动（不覆盖 owner
+  手中正在看的卡）。
+- 回归 `pytest tests/ ledger/tests/`：全绿。
+- **人工打回理由被截断（REWORK-REASON-HEAD）**：`retry._record_rework_feedback`
+  原用 `reason[-1200:]` 只留尾部——owner 写的详细打回理由里，"结论"在开头、
+  "返工路径"在中段，全被切掉，工人只看到半截命令文本（MR 8557eb5b 实证：
+  3195 字理由只剩 1200 字尾段）。现在头尾都保留并标注中段省略，
+  owner_reject 上限提到 4000；`llm_g15_judge` 维持 1200（模型输出无固定结构）。
+  单测 `tests/test_rework_reason_head.py`（3 条）。
+
+## [v0.11.6] - 2026-12-08
+
+### Fixed
+- **主克隆脏工作区被误判成 merge 冲突**（MRG-LOOP-20261208-1，线上实证）：
+  v0.11.5 上线后 MR 47845877 仍每 5 分钟标 `merge_conflict`，日志真实原因
+  是 `git merge` 被工作区脏挡下——`Your local changes to the following
+  files would be overwritten by merge` / `The following untracked working
+  tree files would be overwritten by merge`（主克隆里的 memos-sync hook 与
+  一个未跟踪测试文件）。这是**环境态**不是内容冲突，原实现一律标
+  merge_conflict → 重验解除 → 再撞，形成新的无限循环。现在识别这两条
+  git 原文：先 `git stash push --include-untracked` 保住本地改动（绝不丢），
+  再重试合并一次；仍失败才转人工，并落 `dirty_worktree_stashed` 决策记录。
+  删测试冲突路径行为不变（`_is_dirty_worktree_block` 只匹配上述两条原文）。
+
+## [v0.11.5] - 2026-12-08
+
+### Fixed
+- **candidate 快照 ref 覆盖语义**（MRG-LOOP-20261208-1 收尾，线上实证）：
+  v0.11.4 把 `_recheck_merge_conflicts` 的触发条件修好后，146 立刻有 4 条
+  积压 `merge_conflict` 被重验解除（11:30 日志），但随即暴露下一个缺陷——
+  `candidate/*` 是**管道自有的派生快照 ref**，每次管道起点都应指向当前
+  工人分支 tip。工人分支被 rebase 后新 tip 不再是旧 candidate tip 的后代，
+  普通 `git push` 被 `non-fast-forward` 拒绝 → MR 又被误标 `merge_conflict`
+  （ec51edb2 实证）。push 与本地 fetch 同步都改为 `+` 强制 refspec：源头
+  真相在工人分支，快照本身必须可覆盖；fetch 不带 `+` 时本地残留旧 tip 会
+  让 S0 验旧快照、合新快照。
+
+## [v0.11.4] - 2026-12-08
+
+### Fixed
+- **合并门禁 head 口径统一 + candidate 分支感知**（MRG-LOOP-20261208-1）：
+  DEP-GATE-01（bf501895）实证门禁建 MR 时 head 只取 attempt worktree tip，
+  工人把 rebase 成果推到分支而 worktree 未同步 → MR 拿旧 head 反复撞新
+  main，`merge_conflict` 循环三次（事件流 17:47/18:14 双实证）；主控手动改
+  MR head 又会被 `_revoke_stale_approvals` 判漂移撤销（防篡机制正确，人工
+  抢修路不通）。三处根治：
+  1. 新增 `gates.resolve_delivery_head()` 统一「交付声明 / worktree tip /
+     分支 tip」三源口径：worktree 可读以它为准、worktree 已回收退分支 tip、
+     都读不到退声明（不误判漂移）；三源不一致时建 MR 落
+     `delivery_head_mismatch` 审计事件并在通知里列出三个 sha。
+  2. `_recheck_merge_conflicts` 的触发条件原本比 `merge-base(head, main)`
+     与记录 base——分支未 rebase 时两者恒等，**main 明明前进过却永远判
+     「基线未变化」，重验一次都不跑**。改为看 `origin/{tgt}` tip 是否离开
+     记录 base。这是死循环真正没人破的隐藏原因。
+  3. 旧 head 真冲突时先试「采用分支上已 rebase 的成果」
+     （`_adopt_rebased_head`）：分支 tip 已基于当前 main 且能干净合入才采用，
+     采用时清空 `g15_status`/`risk_*` 让 MR 回 approved **重走 G1.5+S0 全管道**
+     ——rebase 时解决的冲突内容会进新 base 的 diff 被重新审查，不是借道绕过。
+  测试 `tests/test_head_unification.py`（6 条）：三源判定、worktree 回收后
+  用分支 tip 建 MR、采用 rebase 成果、tree 不等价（内容有变）拒绝借道。
+- **短 attempt 携旧 head 复活 MR 拦截**（MRG-LOOP-20261208-3 交付部分）：
+  DEP-GATE-01 实证 attempt a8ef1bf5（65 秒 running）由 recovery 自动
+  redispatch 出来，看到活已干完便直接交付**与上一 attempt 相同的 head**，
+  门禁据此建新 MR，同一个旧 head 在 main 上反复撞、死循环续命。现在
+  `_process` 在跑门禁前先查本 task 上条 `merge_conflict`/`s0_failed`/
+  `revoked` MR 的 head，新交付 head 与之相同即判「无新进展」→ 转 blocked
+  + 落 `delivery_stale_head_blocked` 审计，要求 worker rebase 出新 head 或
+  明确声明无新进展（不再静默建第 2 条 MR）。
+
+### Tests
+- `tests/test_head_unification.py` 7 条全过（含旧 head 拦截）；管道相关
+  回归 `test_gates_e2_4` / `test_merge_gate_e2_6` /
+  `test_merge_conflict_recheck` / `test_dag` 全过。
+- `ledger/tests/test_merge_gate_plain_reuse.py` 的 head 断言随口径统一
+  更新：原锁「`sha|工作区指纹` 复合串」正是本次废除的旧口径，改为直接核验
+  「MR head 是纯 commit sha 且其 tree 非空树」——守卫的真实意图（DESK-5/6
+  「head 树为空 → 全删式假冲突」）不变，表达不再绑死已废弃的拼接格式。
+
+## [v0.11.3] - 2026-12-08
+
+### Added
+- DEP-GATE-01：派单入口同仓依赖强制闸门（服务端正典化，不再靠"人眼辨别"
+  依赖关系）。新增 ledger/dep_gate.py：入账前（建任务/plan 前置）检测同仓在途
+  任务（status 非 completed/cancelled/rejected/merged/superseded），命中必须
+  二选一否则拒收并回显任务清单：--deps 内容依赖（调度器阻塞至前序 merged）
+  或 --parallel-confirm 并行确认（events 表落 dep_gate.parallel_confirm 审计，
+  payload 记录豁免任务对+时间+操作者，支持事后按 aggregate_type='dep_gate'
+  查询）。dispatch_cli（--direct 与默认计划层两条路径）与 dispatch_nl 全挂闸门；
+  系统内部创建（plan_compiler 物化/G2 会话/桥 canary）标注 DEP-GATE-EXEMPT
+  不挂闸门。仓库根新增 AGENTS.md 派工 SOP 正典（任何 clone 出本仓的主机/agent
+  在仓目录工作时自动加载）。
+
+### Fixed
+- **人工重派附言不再丢失**（FIX-NOTE-REPLAY，MRG-LOOP-20261208-3 的 note 部分）：
+  `POST /api/v1/tasks/{prefix}/action` 的 `ActionBody` 原本只有 `action`
+  字段，app 端填的「请先 rebase 到当前 main」这类指令**根本没有通道**——
+  bf501895 连续三次 redispatch 都没能把这句话带给工人，于是反复交同一个
+  旧 head。现在 `note` 落 `task.redispatched`/`task.takeover` 的
+  `payload.note`，工人 prompt 由 `retry.rework_prompt_extra()` 以
+  「【人工重派指令·优先执行】」段注入（只取最近一条：旧附言描述的现场
+  可能早已不成立，堆叠会误导）。与既有 rework_feedback 返工意见并存，
+  互不覆盖。
+  新增测试 `RedispatchNoteReplayTest`（5 条）覆盖：往返、无附言不产生噪音、
+  最新一条胜出、takeover 同样生效、与 rework_feedback 共存。
+
+## [v0.11.2] - 2026-12-08
+
+### Fixed
+- **G15 二审链路整条打通**（原状：21 条 job 从 2026-11-25 起全部 PENDING，
+  二审实际从未运行）：
+  - worker 从未部署：新增 `deploy/task-ledger-g15-worker.service` 与安装文档。
+  - **二审看不见 diff**：`enqueue` 原先把 `diff_text` 只哈希后丢弃，worker
+    把 `prompt_json` 原样送模型 —— 二审只能复读一审结论，红线形同虚设。
+    现在送审材料（diff 正文 + 文件清单）随 job 持久化，worker 侧新增
+    `build_second_pass_prompt` 重建含真实 diff 的复核 prompt。
+  - **二审与一审同模型**：新增 `SECOND_PASS_MODEL=auto:review01` /
+    `SECOND_PASS_FALLBACK=auto:review02` 与 `second_pass_ladder()`，
+    无条件剔除一审模型；环境变量覆盖也不能让它退回自审。
+  - **授权门第 4 条恒不过**：`_write_review_state` 依赖的 `_SSH_FN` 从未
+    被赋值，`review_state_json` 永远为空。新增 `configure_ssh()` 显式注入
+    点，worker 自备 `ssh -o BatchMode=yes` 缺省实现。
+  - **过期 PENDING 僵尸**：`claim_job` 只认 `deadline_at >= now` 而清扫只扫
+    `REVIEWING`，过期条目既不执行也不终结。新增 `sweep_expired_pending()`，
+    worker 每轮执行；另加 `scripts/sweep_stale_g15_jobs.py` 清理存量。
+  - **二审无 diff 仍可能自动批**：授权门新增 `reviewed_with_diff`，历史
+    job 无 diff 正文时一律转人工，不因 APPROVE 放行。
+  - **文件清单渲染错位**：`build_review_prompt` 把 `(status, path)` 的
+    status 当路径渲染，一审 prompt 一直显示 `- A / - M`；已按两种来源口径
+    归一化（一审、二审同时修好）。
+  - **写锁自杀**：`claim_job` 的写事务与 `RetryBudget.record_cost` 的
+    INSERT 在 LLM 调用（可达 90s+）期间不提交，堵死全库写者并让写回自己
+    失败（job 卡 REVIEWING）。两处均在旁路动作后立即提交。
+  - 超时口径对齐：软超时 25s→90s、硬期限 60s→180s，与 router 自身
+    `timeout_s=120` 不再打架（原状是网关稍慢必被判迟到结论作废）。
+  - `per_thread_connection` 缺 `row_factory` 导致 `verifier_config.resolve`
+    抛 TypeError 被吞成 ABSTAIN，已显式设置。
+
 ## [v0.11.1] - 2026-12-07
 
 ### Fixed
@@ -51,7 +389,6 @@ All notable changes to this project will be documented in this file.
   REL 失败正确标 release_requirement_missing（CONTRACT 域，retry
   预算豁免口径恢复设计本意）。G15（g15_* 表）管道零接触；看板 gate
   过滤只增不减。
-
 ## [v0.10.13] - 2026-12-07
 
 ### Added

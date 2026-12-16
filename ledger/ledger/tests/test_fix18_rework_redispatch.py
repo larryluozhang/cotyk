@@ -133,5 +133,78 @@ class ReworkRedispatchTest(unittest.TestCase):
         self.assertEqual(self.L.get_task(tid)["status"], "dispatched")
 
 
+class RedispatchNoteReplayTest(unittest.TestCase):
+    """FIX-NOTE-REPLAY：人工重派附言必须进新工人的 prompt。
+
+    实证（bf501895，2026-12-08）：连续三次 redispatch 都没带附言，工人只
+    看到原合同，于是反复交同一个旧 head——人工想说「先 rebase 到当前 main」
+    却没有通道。这里锁定：附言落事件 → 读回 → 拼进 prompt 首部。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.L = make_ledger(self.tmp)
+        self.tid = make_changes_requested_task(self.L)
+        self.retry = RetryManager(self.L, bridges={}, notify=lambda m: None,
+                                  session_allocator=BlockAllocator(self.L))
+
+    def _redispatch(self, note, action="redispatch"):
+        """记一条重派事件。状态机不允许重复 pending→pending，故先确保
+        任务处于重派前置态（changes_requested）。"""
+        if self.L.get_task(self.tid)["status"] == "pending":
+            # 走一轮 dispatched→running→reviewing→changes_requested
+            for nxt in ("dispatched", "running", "reviewing",
+                        "changes_requested"):
+                self.L.transition_task(self.tid, nxt, actor_type="dispatcher")
+        self.L.transition_task(self.tid, "pending", actor_type="human",
+                               actor_id="app",
+                               event_type="task.redispatched"
+                               if action == "redispatch" else "task.takeover",
+                               payload={"action": action,
+                                        **({"note": note} if note else {})})
+
+    def test_note_round_trip_and_injection(self):
+        self._redispatch("请先 rebase 到当前 main，再重跑 G0")
+        self.assertEqual(
+            self.retry.last_redispatch_note(self.tid),
+            "请先 rebase 到当前 main，再重跑 G0")
+        extra = self.retry.rework_prompt_extra(self.tid)
+        self.assertIn("【人工重派指令·优先执行】", extra)
+        self.assertIn("请先 rebase 到当前 main", extra)
+
+    def test_note_absent_does_not_add_noise(self):
+        self._redispatch(None)
+        self.assertEqual(self.retry.last_redispatch_note(self.tid), "")
+        self.assertNotIn("人工重派指令", self.retry.rework_prompt_extra(self.tid))
+
+    def test_latest_note_wins(self):
+        """只取最近一条：旧附言描述的现场可能早已不成立。"""
+        self._redispatch("旧指令：先 rebase")
+        self._redispatch("新指令：直接重跑 G0 即可")
+        self.assertEqual(self.retry.last_redispatch_note(self.tid),
+                         "新指令：直接重跑 G0 即可")
+        extra = self.retry.rework_prompt_extra(self.tid)
+        self.assertIn("新指令", extra)
+        self.assertNotIn("旧指令", extra)
+
+    def test_takeover_note_also_replayed(self):
+        self._redispatch("接管后先看 candidate 分支", action="takeover")
+        self.assertIn("candidate 分支",
+                      self.retry.rework_prompt_extra(self.tid))
+
+    def test_rework_feedback_and_note_coexist(self):
+        """返工意见与人工附言是两件事，都要给到工人。"""
+        self.L.conn.execute(
+            "INSERT INTO artifacts (artifact_id, task_id, attempt_id, kind,"
+            " uri, meta_json, created_at) VALUES"
+            " ('a1', ?, NULL, 'rework_feedback', '', ?, datetime('now'))",
+            (self.tid, json.dumps({"comments": ["G0 断言失败"]})))
+        self.L.conn.commit()
+        self._redispatch("补齐依赖后重跑")
+        extra = self.retry.rework_prompt_extra(self.tid)
+        self.assertIn("G0 断言失败", extra)
+        self.assertIn("补齐依赖后重跑", extra)
+
+
 if __name__ == "__main__":
     unittest.main()

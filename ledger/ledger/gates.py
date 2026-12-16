@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import shlex
@@ -21,6 +22,59 @@ from datetime import datetime, timezone
 from . import dag
 from .contract_preflight import classify_gate_failure
 from .session_allocator import SessionAllocator
+
+
+# MRG-LOOP-20261208-1：交付 head 口径来源标记（审计/卡面共用）
+HEAD_SOURCE_WORKTREE = "worktree"
+HEAD_SOURCE_BRANCH = "branch"
+HEAD_SOURCE_DECLARED = "declared"
+
+
+def resolve_delivery_head(ssh, host: str, repo: str, wt_path: str = "",
+                          branch: str = "", declared: str = "") -> dict:
+    """统一交付 head 口径：一次判定「交付声明 / worktree tip / 分支 tip」。
+
+    背景（DEP-GATE-01 bf501895，2026-12-08 双实证）：门禁建 MR 时 head 只
+    取 attempt worktree tip，工人随后把 rebase 成果推到分支/candidate 而
+    worktree 未同步 → MR 拿旧 head 反复撞新 main，merge_conflict 循环。
+    口径不统一还会让「批准对象」与「实际合入内容」分叉。
+
+    判定顺序（与合同一致：worktree tip 为准）：
+      1. worktree tip 可读 → 以它为准；若与声明/分支不一致，记 mismatch
+      2. worktree 已回收（attempt 结束后常被 prune）→ 用分支 tip
+      3. 两者都读不到 → 退回交付声明（不误判漂移）
+
+    返回 {"sha", "source", "worktree", "branch", "declared", "mismatch"}；
+    mismatch 为真表示三个来源曾不一致（调用方据此落审计事件）。
+    """
+    from .sha_norm import norm_sha
+
+    def _rev(ref_cmd: str) -> str:
+        if not ssh or not ref_cmd:
+            return ""
+        try:
+            rc, out = ssh(host, ref_cmd)
+        except Exception:
+            return ""
+        if rc != 0 or not out.strip():
+            return ""
+        return norm_sha(out.strip().splitlines()[-1])
+
+    wt_sha = _rev(f"git -C {shlex.quote(wt_path)} rev-parse HEAD" if wt_path else "")
+    br_sha = _rev(f"git -C {shlex.quote(repo)} rev-parse"
+                  f" {shlex.quote(branch)}" if branch else "")
+    decl_sha = norm_sha(declared) if declared else ""
+
+    present = [s for s in (decl_sha, wt_sha, br_sha) if s]
+    mismatch = len(set(present)) > 1
+    if wt_sha:
+        sha, source = wt_sha, HEAD_SOURCE_WORKTREE
+    elif br_sha:
+        sha, source = br_sha, HEAD_SOURCE_BRANCH
+    else:
+        sha, source = decl_sha, HEAD_SOURCE_DECLARED
+    return {"sha": sha, "source": source, "worktree": wt_sha,
+            "branch": br_sha, "declared": decl_sha, "mismatch": mismatch}
 
 
 def _session_meta(bridge, sid: str) -> dict:
@@ -103,6 +157,42 @@ def resolve_wt_path(ledger, bridges, att) -> str:
 
 def _iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def path_allowed(path: str, allowed: str) -> bool:
+    """G1 路径判定：allowed 支持目录前缀与 glob，两者语义分开。
+
+    规划期的 allowed_paths 有两种写法，语义不同：
+
+    - **目录 / 前缀**（绝大多数）：`ledger/`、`tests/`、`ledger/dispatch.py`。
+      按路径前缀匹配，`tests/` 覆盖 `tests/test_x.py`，`ledger/dispatch.py`
+      精确覆盖自身（以及理论上同前缀的兄弟文件——历史行为，保持兼容）。
+    - **glob**：含 `*` `?` `[` 的条目，如 `ledger/g15_*.py`、
+      `requirements*.txt`。按 fnmatch 整段匹配，**不再**退化成前缀。
+
+    G1-GLOB（2026-12-11 实证：TASK 2729fbcb）：原实现是裸
+    `p.startswith(a)`，完全不认识 glob——合同写了 `ledger/recovery*.py`，
+    工人产出 `ledger/recovery_controller.py` 被判越界，重派多少次都一样，
+    任务永久 blocked。这不是工人违规，是门禁把 `*` 当成了文件名字符。
+
+    `./` 前缀表示仓库根，匹配一切裸路径（保持原语义）。
+    """
+    if not allowed:
+        return False
+    a = allowed[2:] if allowed.startswith("./") else allowed
+    if a in ("", "."):
+        return True                     # "./" = 仓库根，放行一切
+    if any(ch in a for ch in "*?["):
+        # fnmatch 的 `*` / `?` 会吃掉 `/`，`ledger/*.py` 会连
+        # `ledger/tests/x.py` 一起放行——把 glob 收在本目录内。
+        # 合同里要跨层就在 pattern 里明写（`ledger/**` 编译成 .* 也不做，
+        # 保持最小语义：`*` 不跨目录，`**` 未支持）。
+        if fnmatch.fnmatchcase(path, a):
+            # 目标准确落在 pattern 的目录深度内
+            depth = a.count("/")
+            return path.count("/") == depth
+        return False
+    return path.startswith(a)
 
 
 def resolve_execution_location(ledger, bridges, att) -> dict:
@@ -327,6 +417,42 @@ class GateRunner:
         return ["gate_runner_pending: 门禁全过，等待/已建 merge_request"
                 "（若在 awaiting_merge 前停留，查 merge_requests 表）"]
 
+    def _stale_head_redelivery(self, task_id: str, att) -> str:
+        """交付 head 与上条 merge_conflict MR 相同 → 返回该 head（否则空串）。
+
+        MRG-LOOP-20261208-3：短 attempt 携旧 head 复活 MR。只在「历史上确有
+        merge_conflict」时判定——正常返工里 head 不变本来就该由门禁重跑处理，
+        不在此处误拦。
+        """
+        key = (task_id, att.get("attempt_id") if hasattr(att, "get")
+               else att["attempt_id"])
+        if getattr(self, "_stale_head_memo", None) is None:
+            self._stale_head_memo = {}
+        if key in self._stale_head_memo:
+            return self._stale_head_memo[key]
+        result = ""
+        try:
+            row = self.L.conn.execute(
+                "SELECT head_sha FROM merge_requests WHERE task_id=?"
+                " AND status IN ('merge_conflict','s0_failed','revoked')"
+                " ORDER BY created_at DESC LIMIT 1", (task_id,)).fetchone()
+        except Exception:
+            row = None
+        if row and row["head_sha"]:
+            from .sha_norm import norm_sha
+            conflict_head = norm_sha(row["head_sha"])
+            wt = resolve_wt_path(self.L, self.bridges, att)
+            location = resolve_execution_location(self.L, self.bridges, att)
+            unified = resolve_delivery_head(
+                self.ssh, location["host"],
+                (json.loads(self.L.get_task(task_id)["contract"]) or {}).get("repo", ""),
+                wt_path=wt, branch=self._branch_of(att, location["host"]),
+                declared=conflict_head)
+            if unified["sha"] and unified["sha"] == conflict_head:
+                result = conflict_head
+        self._stale_head_memo[key] = result
+        return result
+
     def _process(self, task_id: str) -> None:
         task = self.L.get_task(task_id)
         try:
@@ -354,6 +480,32 @@ class GateRunner:
         if not att or att["status"] != "completed":
             return
         aid = att["attempt_id"]
+        # MRG-LOOP-20261208-3：短 attempt 携旧 head 复活 MR 要拦住。
+        # DEP-GATE-01 实证（attempt a8ef1bf5，65 秒 running）：recovery 自动
+        # redispatch 出来的短 attempt 看到活已干完，直接交付**与上一 attempt
+        # 相同的 head** → 门禁据此建新 MR，同一个旧 head 在 main 上反复撞，
+        # 死循环续命。判据：本 task 之前出现过 merge_conflict 的 MR，且新
+        # 交付 head 与那条 MR 的 head 相同 → 不是新进展，转 blocked 升级人工
+        # （要求 worker 明确声明「无新进展」或给出 rebase 后的新 head）。
+        stale_head = self._stale_head_redelivery(task_id, att)
+        if stale_head:
+            self.session_allocator.transition_task_guarded(
+                task_id, "blocked", actor_type="dispatcher",
+                payload={"blocked_reason": "stale_head_redelivery",
+                         "previous_head": stale_head})
+            from .observability import write_event as _write_event
+            _write_event(
+                self.L.conn, event_type="delivery_stale_head_blocked",
+                aggregate_type="task", aggregate_id=task_id,
+                actor_type="dispatcher",
+                payload={"attempt_id": aid, "head_sha": stale_head,
+                         "note": "交付 head 与上条 merge_conflict MR 相同，"
+                                 "判无新进展，升级人工"})
+            self.notify(
+                f"⛔ 任务 {task_id[:8]} 交付 head {stale_head[:12]} 与上条"
+                f" merge_conflict MR 相同（无新进展）：已转 blocked 等人工确认"
+                f"（需 rebase 出新 head 或明确声明无新进展）")
+            return
         # plain 返工会话 workspace_id 为空但 session_key 有效（cwd 即 worktree），
         # 旧守卫 att["workspace_id"] and ... 短路成空串致门禁拒跑（2026-11-17 根因）
         wt_path = self._wt_path(aid) if (att["workspace_id"] or att["session_key"]) else ""
@@ -419,18 +571,41 @@ class GateRunner:
                                    actor_type="dispatcher")
             mr = uuid.uuid4().hex
             now = _iso()
+            # MRG-LOOP-20261208-1：建 MR 前统一 head 口径（声明 / worktree tip /
+            # 分支 tip 三源对齐）。原先只取 worktree tip，工人把 rebase 成果推
+            # 到分支而 worktree 未同步时，MR 记旧 head 反复撞新 main。
+            branch = self._branch_of(att, location["host"])
+            unified = resolve_delivery_head(
+                self.ssh, location["host"], contract["repo"],
+                wt_path=wt_path, branch=branch, declared=head)
+            if unified["mismatch"]:
+                from .observability import write_event as _write_event
+                _write_event(
+                    self.L.conn, event_type="delivery_head_mismatch",
+                    aggregate_type="merge_request", aggregate_id=mr,
+                    actor_type="dispatcher",
+                    payload={k: unified[k] for k in
+                             ("worktree", "branch", "declared", "sha", "source")})
+                self.notify(
+                    f"⚠️ 任务 {task_id[:8]} 交付 head 三源不一致，已按 "
+                    f"{unified['source']} 口径取 {unified['sha'][:12]}"
+                    f"（worktree={unified['worktree'][:8]} "
+                    f"branch={unified['branch'][:8]} "
+                    f"declared={unified['declared'][:8]}）")
+            head = unified["sha"] or head
             self.L.conn.execute(
                 "INSERT INTO merge_requests (merge_request_id, task_id,"
                 " attempt_id, head_sha, target_branch, target_base_sha,"
                 " contract_hash, status, created_at, updated_at)"
                 " VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (mr, task_id, aid, head,
-                 contract.get("target_branch", "main"),
+                 contract.get("target_branch") or contract.get("branch_base") or "main",
                  self._target_base(att, contract) or "",
                  task["contract_hash"], "open", now, now))
             self.notify(f"✅ 任务 {task_id[:8]} 门禁全过（{summary}）\n"
                         f"head={head[:12]} merge_request={mr[:8]}\n"
-                        f"等待人工批准合并到 {contract.get('target_branch', 'main')}")
+                        f"等待人工批准合并到 "
+                        f"{contract.get('target_branch') or contract.get('branch_base') or 'main'}")
         else:
             # failed → 返工；error → 留 reviewing 等重跑；missing → 下一轮
             # FIX-19b ENVIRONMENT 域（工具链/runner 环境性失败）→
@@ -776,7 +951,8 @@ class GateRunner:
         rc, diff = self.ssh(
             contract.get("validation_host", contract["host"]),
             self._diff_cmd(wt_path,
-                           target_branch=contract.get("target_branch", "main"))
+                           target_branch=(contract.get("target_branch")
+                                          or contract.get("branch_base") or "main"))
             + " | head -c 200000")
         if rc != 0:
             return rc, diff
@@ -886,12 +1062,13 @@ class GateRunner:
             return 0, "no allowed_paths configured: auto-pass"
         rc, out = self.ssh(contract.get("validation_host", contract["host"]),
                            self._diff_cmd(wt_path, names_only=True,
-                                          target_branch=contract.get("target_branch", "main")))
+                                          target_branch=(contract.get("target_branch")
+                                                         or contract.get("branch_base")
+                                                         or "main")))
         if rc != 0:
             return rc, out
-        # 规范化："./" 表示仓库根（匹配一切裸路径），其余按前缀匹配
-        norm = [a[2:] if a.startswith("./") else a for a in allowed]
-        bad = [p for p in out.split() if not any(p.startswith(a) for a in norm)]
+        bad = [p for p in out.split()
+               if not any(path_allowed(p, a) for a in allowed)]
         if bad:
             return 1, f"改动越界: {bad}"
         return 0, f"paths ok: {out.split()}"
@@ -899,7 +1076,9 @@ class GateRunner:
     def _g2_prompt(self, att, wt_path, contract) -> str:
         rc, diff = self.ssh(
             contract.get("validation_host", contract["host"]),
-            self._diff_cmd(wt_path, target_branch=contract.get("target_branch", "main"))
+            self._diff_cmd(wt_path, target_branch=(contract.get("target_branch")
+                                                   or contract.get("branch_base")
+                                                   or "main"))
             + " | head -c 30000")
         if not diff.strip():
             raise RuntimeError("empty diff（无变更内容，拒绝空评判）")
@@ -994,6 +1173,31 @@ class GateRunner:
         return None
 
     # ---------- 辅助 ----------
+    def _branch_of(self, att, host: str = "") -> str:
+        """attempt 的交付分支名（桥 get_worktree 优先，worktree 现场兜底）。
+
+        MRG-LOOP-20261208-1：head 口径统一要拿分支 tip 做第三方校验，
+        worktree 已回收时它是唯一可信来源。
+        """
+        bridge = (self.bridges or {}).get(att.get("host_id") or "")
+        if bridge:
+            try:
+                return (bridge.get_worktree(
+                    att.get("session_key") or "").get("branch") or "")
+            except Exception:
+                pass
+        wt = resolve_wt_path(self.L, self.bridges, att)
+        if wt and self.ssh:
+            try:
+                rc, out = self.ssh(host or att.get("host_id") or "",
+                                   f"git -C {shlex.quote(wt)} rev-parse"
+                                   f" --abbrev-ref HEAD")
+                if rc == 0 and out.strip():
+                    return out.strip().splitlines()[-1]
+            except Exception:
+                pass
+        return ""
+
     def _wt_path(self, aid: str) -> str:
         row = self.L.conn.execute(
             "SELECT * FROM attempts a WHERE a.attempt_id=?",
@@ -1023,7 +1227,7 @@ class GateRunner:
         repo = contract.get("validation_repo") or contract["repo"]
         rc, out = self.ssh(contract.get("validation_host", contract["host"]),
                            f"git -C {shlex.quote(repo)} rev-parse"
-                           f" {contract.get('target_branch', 'main')}")
+                           f" {contract.get('target_branch') or contract.get('branch_base') or 'main'}")
         return out.strip().splitlines()[-1] if rc == 0 else ""
 
     def _latest_result(self, aid, gate, sha) -> bool:

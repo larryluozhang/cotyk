@@ -47,7 +47,27 @@ def build_review_prompt(mr, report: dict, data: dict) -> str:
     FULL_DIFF_MAX_CHARS 截断并标注 truncated）；low/standard 不带，
     省 token。全量 diff 缺失（采集降级）时标注，绝不静默当空 diff。"""
     from ledger.change_risk import FULL_DIFF_MAX_CHARS
-    files = [f for f, _kind in (data.get("files") or [])]
+    # files 的两种来源口径不同：change_risk.analyze 给 [(status, path)]，
+    # 而调用方也可能传 [path] 或 [(path, kind)]。原实现写死 `f, _kind`
+    # 取首元素，把 "A"/"M" 当成路径渲染——一审 prompt 的文件清单因此
+    # 一直是 ``- A / - M``（2026-12-08 实测）。这里统一归一成路径。
+    files = []
+    for item in (data.get("files") or []):
+        if isinstance(item, dict):
+            path = item.get("path") or item.get("file") or ""
+        elif isinstance(item, (list, tuple)):
+            if not item:
+                continue
+            # 两元素时：路径通常在第 2 位（status, path）；若第 2 位不是
+            # 路径形态（无 / 无扩展名）而第 1 位像路径，则反过来。
+            first, second = str(item[0]), str(item[-1])
+            looks_like_status = first.upper() in ("A", "M", "D", "R", "C",
+                                                  "T", "U", "X")
+            path = second if looks_like_status else first
+        else:
+            path = str(item)
+        if path:
+            files.append(path)
     shown_files = files[:FILELIST_MAX]
     file_list = "\n".join(f"  - {f}" for f in shown_files)
     if len(files) > FILELIST_MAX:

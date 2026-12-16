@@ -107,21 +107,72 @@ def probe_backend_smoke(ssh, host: str, backend: str) -> tuple[bool, str]:
     - claude/kimi：CLI 存在且 --version 输出可解析版本号。
     """
     if backend == "codex":
-        msg = '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}'
-        cmd = (f"printf '%s\\n' '{msg}' | timeout {SMOKE_TIMEOUT_S}"
-               " codex app-server 2>/dev/null | head -c 4000")
+        # clientInfo 必填（codex 0.170.0 实测：缺则回 -32600）；stdin 必须
+        # 保持打开到收到回包——进程读到 EOF 会直接退出，来不及回 initialize。
+        msg = ('{"jsonrpc":"2.0","id":0,"method":"initialize",'
+               '"params":{"clientInfo":{"name":"ledger","version":"1"}}}')
+        # CODEX_BIN 优先 / PATH 解析 / 常见安装位兜底（2026-12-12 实证）：
+        # 146 非登录 shell 的 PATH 只有 /usr/local/bin:/usr/bin:/bin，而
+        # codex 装在 /mnt/存储/codex/npm-global/bin——裸 `codex app-server`
+        # 直接 "No such file or directory"，所有 146:codex 任务在入账/改
+        # 合同时 preflight fatal（systemd 单元里有 CODEX_BIN 但旧代码没用）。
+        resolve = (
+            'CODEX=""; '
+            'if [ -n "$CODEX_BIN" ] && [ -x "$CODEX_BIN" ]; then CODEX="$CODEX_BIN"; fi; '
+            'if [ -z "$CODEX" ]; then CODEX="$(command -v codex 2>/dev/null || true)"; fi; '
+            'if [ -z "$CODEX" ]; then '
+            'for c in /mnt/存储/codex/npm-global/bin/codex '
+            '"$HOME/.local/bin/codex" /usr/local/bin/codex; do '
+            '[ -x "$c" ] && CODEX="$c" && break; done; fi; '
+            'if [ -z "$CODEX" ]; then echo "__NO_CODEX_BIN__"; exit 127; fi; '
+            'echo "__CODEX_BIN__=$CODEX"; '
+        )
+        cmd = (resolve
+               + f"( printf '%s\\n' '{msg}'; sleep 8 ) | timeout {SMOKE_TIMEOUT_S}"
+               " \"$CODEX\" app-server 2>/dev/null | head -c 4000")
         rc, out = _ssh_probe(ssh, host, cmd)
-        if rc == 124 or "timeout" in out.lower():
-            return False, "codex app-server initialize 无响应（挂死/超时）"
-        if rc != 0 or '"id"' not in out or "jsonrpc" not in out:
+        if "__NO_CODEX_BIN__" in (out or "") or rc == 127:
+            return False, ("codex 可执行文件不可解析（PATH 无 codex，"
+                           "CODEX_BIN 未设且常见安装位均不存在）")
+        # 回包判据不看 jsonrpc 回显：codex 0.170.0 的 initialize result 只有
+        # {"id":0,"result":{...}}，原 `"jsonrpc" in out` 会误判为失败。
+        if '"id"' not in (out or "") or '"result"' not in (out or ""):
+            if rc == 124 or "timeout" in (out or "").lower():
+                return False, "codex app-server initialize 无响应（挂死/超时）"
             tail = (out or "").strip()[-200:] or "无输出"
             return False, f"codex app-server initialize 未回合法 JSON-RPC 响应: {tail}"
         return True, "app-server initialize 回包正常"
-    cmd = f"command -v {backend} >/dev/null 2>&1 && {backend} --version 2>/dev/null"
+    # claude/kimi：CLI 存在且 --version 可解析。同样优先读 <BACKEND>_BIN
+    # （146 实测：claude 装 /usr/local/node22/bin，非登录 shell 的 PATH 里没有；
+    # systemd 单元的 CLAUDE_BIN 旧代码从未被读取 → 所有 146:claude 任务
+    # preflight fatal）。
+    bin_var = f"{backend.upper()}_BIN"
+    candidates = {
+        "claude": ('/usr/local/node22/bin/claude "$HOME/.local/bin/claude"'
+                   ' /usr/local/bin/claude'),
+        "kimi": ('"$HOME/.kimi-code/bin/kimi" /home/larry/.kimi-code/bin/kimi'
+                 ' "$HOME/.local/bin/kimi" /usr/local/bin/kimi'),
+    }.get(backend, f'"$HOME/.local/bin/{backend}" /usr/local/bin/{backend}')
+    cmd = (
+        f'{backend.upper()}=""; '
+        f'if [ -n "${bin_var}" ] && [ -x "${bin_var}" ]; then '
+        f'{backend.upper()}="${bin_var}"; fi; '
+        f'if [ -z "${backend.upper()}" ]; then '
+        f'{backend.upper()}="$(command -v {backend} 2>/dev/null || true)"; fi; '
+        f'if [ -z "${backend.upper()}" ]; then '
+        f'for c in {candidates}; do eval "c=$c"; '
+        f'[ -x "$c" ] && {backend.upper()}="$c" && break; done; fi; '
+        f'if [ -z "${backend.upper()}" ]; then echo "__NO_{backend.upper()}_BIN__"; '
+        f'exit 127; fi; '
+        f'"${backend.upper()}" --version 2>/dev/null'
+    )
     rc, out = _ssh_probe(ssh, host, cmd)
-    if rc != 0 or not re.search(r"\d+\.\d+", out or ""):
-        tail = (out or "").strip()[-200:] or "无输出或命令不存在"
-        return False, f"{backend} CLI 缺失或版本不可解析: {tail}"
+    if f"__NO_{backend.upper()}_BIN__" in (out or "") or rc == 127:
+        return False, (f"{backend} 可执行文件不可解析（PATH 无 {backend}，"
+                       f"{bin_var} 未设且常见安装位均不存在）")
+    if not re.search(r"\d+\.\d+", out or ""):
+        tail = (out or "").strip()[-200:] or "无输出"
+        return False, f"{backend} CLI 版本不可解析: {tail}"
     return True, (out or "").strip().splitlines()[0][:80]
 
 

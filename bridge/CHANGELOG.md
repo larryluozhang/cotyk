@@ -1,23 +1,109 @@
 # Changelog
 
-## [1.7.2] - 2026-12-07
+## [1.7.7] - 2026-12-16
 
-### Added
-- kimi 桥会话首条 prompt 前的 memos 回忆注入（ACP/SDK 两路径共用）：
-  kimi ACP 子进程不触发 SessionStart/UserPromptSubmit hook（实证
-  $TMPDIR/memos-hook-stdin.jsonl 无 ACP 条目），claude/codex 由 hook
-  注入的「记忆速览·memos」对 kimi 桥会话缺失。现于桥侧在首条 prompt
-  （last_permission_mode 尚空）转发给 kimi 前，先 POST
-  http://192.168.2.146:8000/product/search（Header Authorization:
-  Bearer，token 读 ~/.claude/mcp/.memos_token；body user_id=daike-user、
-  query=用户消息、mode=fast、top_k=6、readable_cube_ids=daike-user,
-  shared,daike；超时 8 秒），把命中记忆按 metadata.relativity 降序取
-  前 6 拼成「记忆速览·memos」文本块附加到 prompt 前部（格式对齐
-  ~/.claude/hooks/memos-sync.mjs）。检索超时/无命中/异常一律 fail-open
-  直接放行，绝不阻塞对话。
-- 新增 bridge/memos_recall.py（parse_hits/format_block/recall_block）与
-  bridge/api_sessions.py send_prompt 注入接线；tests/test_memos_recall.py
-  9 例覆盖解析/排序/去重/top_k 截断/超时与不可达 fail-open。
+- **账本凭证下发 → 桥落地 → CLI 生效全链修复**（2026-12-16 排查：管理台给
+  kimi 提供方勾选授权主机后，桥每 5 分钟拉到 1 条凭证但不生效，六处根因）：
+  1. **字段名不匹配**：账本 GET `/bridges/{route}/llm-credentials` 明文键是
+     `auth_token`，且不返回 `token`/`env_key`/`updated_at`；`cred_sync` 此前
+     只读 `cred.get("token")`（永远空）。统一 `_cred_token()` 取
+     `auth_token or token`；`_digest()` 加入 token 的 sha256 摘要（绝不存
+     原文），凭证轮换（含环境变量形态）必触发重新落地。
+  2. **kimi 配置对 SDK 非法**：此前写的 provider 缺必填 `type`、model 缺
+     `max_context_size` 且多写 SDK 不认的 `base_url`。`_apply_kimi` 现输出
+     合法字段：provider 含 `type`（`extra.type` 优先，否则 wire_api 映射
+     responses→openai_responses、缺省/chat→openai_legacy）；model 条目含
+     `provider/model/max_context_size`（缺省 1048576）与 `capabilities`
+     （过滤到 SDK 枚举，缺省 thinking）。
+  3. **kimi 配置被覆盖**：`ensure_sdk_share_dir()` 每会话 spawn 从 native 重建
+     冲掉 cred 写入。cred_sync 现把凭证定义的 providers/models 写 overlay
+     清单（`DATA_DIR/kimi_cred_overlay.json`，0600），按当前授权集重算
+     （取消授权/删除即移除对应 key）；`kimi_sdk_config` 的
+     `build_sdk_config()`/`ensure_sdk_share_dir()`/`kimi_declared_model_keys()`
+     合并 overlay（覆盖/追加 native）。
+  4. **codex 配置路径**：`cli_config.CODEX_CONFIG_PATH` 忽略 `CODEX_HOME`
+     （146 设 CODEX_HOME=/mnt/存储/codex/home 却写错位置）。新增
+     `cli_config.codex_config_path()` 优先 `CODEX_HOME`，`_apply_codex` 改走
+     该函数，测试仍可 monkeypatch `CODEX_CONFIG_PATH`。
+  5. **codex env_key 确定性生成 + 重启载回**：账本不下发 env_key → 生成
+     `CRED_<BACKEND>_<cred_id 去非字母数字前8>_API_KEY`；token 落
+     `data/secrets.env`（0600）+ 进程 env。新增 `cli_config.load_secrets_env()`
+     启动/spawn 载回 secrets.env，重启后 codex/claude 凭证不丢。
+  6. **spawn 注入没接线**：codex_rpc/claude_proc/api_sessions/execution_registry
+     四个 spawn 点此前直接用 `scrub_credentials_env()`（会删掉 `*_API_KEY`）。
+     统一改走 `cred_sync.spawn_cli_env()`（配置值优先、桥凭证仍剔除、CLI key
+     与 secrets.env 回注、claude overrides 叠加）。
+
+## [1.7.6] - 2026-12-14
+
+- **codex 会话 updated_at 活性真源转正**（task 8ed5a493）：`_find_rollout_path`
+  档基目录三档兜底（`CODEX_SESSIONS_DIR` → `$CODEX_HOME/sessions` →
+  `~/.codex/sessions`），146 只设 `CODEX_HOME` 时不再找错目录；`get_session`
+  的 codex 分支返回 `updated_at` = rollout 档 mtime，并在异常时降级为 null
+  而非 500。此前该分支不返回 updated_at，调度器活性判定只剩 worktree 兜底，
+  读多写少的工人会话被 `attempt_silent` 误杀。
+
+- **compact 独立 turn 语义（B 档）**（task d87656c7）：`/compact` 是独立 turn，
+  压缩后不自动续接被打断的工作。压缩前若有活跃工作（原生 activity=turn 或
+  桥 registry busy），响应 data 带 `prior_work_interrupted` / `prior_instruction`
+  / `notice`（「压缩已完成，此前的工作未继续——请重新指示。」），并落审计
+  事件 `session_compact_prior_work_interrupted`。此前该链静默中断，用户以为
+  压缩完会接着跑。不注入隐式「继续：xxx」prompt。
+
+## [1.7.5] - 2026-12-13
+
+- **模型池下发链路两处断点**（客户端「模型池里没有 Auto Kimi、选什么都
+  被拒」根因，服务端侧同步 v0.12.7）。
+
+1. `_parse_grants` 只读 `model_id`/`model`，而账本 `/model-pool` 的
+   `grants[]` 下发的是 `{realm_id, model_key, decision, enabled}`——
+   **没有 `model_id` 字段**，于是每行都被丢弃，ALLOWLIST 读到空 allow 集，
+   池里明确授权的模型反被判 `MODEL_NOT_ALLOWED`。新增 `_grant_model_id()`
+   归一：`model_id` → `model` → `model_key` 去 backend 前缀。
+
+2. 池条目/授权行未按本桥后端过滤。账本 `/model-pool` 是 realm 全量视图，
+   `mac:kimi` 的 `/models` 因此混进 claude 的 `auto:cc-main`（选中 502）、
+   以及同名模型借别的后端授权误放行。新增 `_filter_for_backend()`，
+   在 `_parse_grants` 之前按 `model_key` 前缀过滤（解析会折叠掉后端信息）；
+   缺 backend 字段的旧条目一律保留。
+
+- 背景：服务端 `GET /model-pool` 此前只挂 `_authenticate`（账本 audience），
+  桥短 token（aud=cotyk-bridge）一律 401，桥侧策略缓存永远为空，每次都
+  走「无缓存且账本不可达，过渡期放行」——授予与 Deny 在发送路径上形同
+  虚设。服务端 v0.12.7 改为桥感知依赖后，上述两处解析缺陷才暴露出来。
+3. `/models` 池条目展示名改取 catalog `display_name`（人工别名如
+   「Auto Kimi」），为空回落模型名——此前一律用模型名，账本里配好的别名
+   到不了客户端下拉。
+- tests：`tests/test_model_pool_cache.py` 新增 7 例（model_key 形态 allow/
+  deny、后端过滤、旧格式兼容与优先级、展示名与回落）。
+
+## [1.7.3] - 2026-12-07
+
+- kimi SDK 桥 turn 看门狗按会话来源分流（owner 2026-12-08 裁定）：只看守
+  **账本派工会话**（session meta `dispatch_id` 非空），默认 600s
+  （`KIMI_SDK_TURN_TIMEOUT_S` 可调）——12-05 LEGACY_CARRY 僵死 8h 事故
+  的防护保留在工人 lane。owner 手开普通对话默认**不设限**
+  （`KIMI_SDK_USER_TURN_TIMEOUT_S`，<=0 关闭）：昨夜重活对话（整树重建+
+  全量 pytest）单轮超 600s 被误杀 3 刀（审计 6ff5c4a9×2、2559b361×1），
+  普通对话有人盯着、僵死可手动取消。超时事件审计 summary 增
+  kind/dispatch_id 便于统计。tests 5 例（env 默认/路由/用户豁免/工人对照）。
+
+- native 会话排队/详情会话 id 归一（FIX-PROMPTS-QUEUE-CANON）：`GET
+  /sessions/{id}/prompts?status=queued` 与 `GET /sessions/{id}` 此前未
+  像 `POST /prompts` 那样 `_canon_sid`（裸 uuid → session_ 前缀）。裸 id
+  访问 native 会话时：registry 查无此键 + 转发原生 GET 404 → 队列空 /
+  active null / busy false，客户端 reconcile 把实际已入原生队列的 prompt
+  误标「未送达（服务端已丢弃）」，调度器/详情页误判空闲。归一同 _canon_sid
+  后与 POST 端、与直连原生一致。tests/test_prompts_queue_canon.py 4 例。
+- 已知边界（上游 kimi-code #3127）：native 会话「子代理跑任务中发消息被
+  标已丢弃」根因在原生服务——`POST /prompts` 忙时入队（原生写
+  `prompt.steered` 并回 `queued`），但该待处理 prompt 不出现在原生
+  `GET /prompts?status=queued` 的 `queued[]`，仅当活跃 turn 结束才转为
+  `turn.prompt` 进历史（本会话实测排队 55 分钟、3 条批量在 turn 结束后
+  才执行）。客户端 reconcile 因「不在历史、不在队列、超 60s」误报
+  「未送达」。桥如实透传原生队列视图，无法由桥侧修复；规避：忙时等待
+  「工作中」信号（activity=turn）结束再发。详见 ~/task-ledger/backlog/
+  upstream-kimi-3127-steered-prompt-dropped.md。
 
 ## [1.7.1] - 2026-12-07
 

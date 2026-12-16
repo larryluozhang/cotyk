@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import subprocess
 import sys
 import time
 
@@ -34,12 +35,37 @@ def _connect() -> sqlite3.Connection:
     return conn
 
 
+def _default_ssh(host: str, cmd: str):
+    """host 命令通道：供证据覆盖核验与补证使用（产品化缺省实现）。
+
+    只在任务合同声明了 `host` 时才调用；主机名由账本侧合同给出，不来自
+    模型输入。各客户主机只要配好 SSH 免密即可用；不想开 SSH 的部署可注入
+    自己的实现（`g15_jobs.configure_ssh`），或在部署侧关掉覆盖核验
+    （此时该门按「覆盖未知」转人工，绝不放行）。
+    """
+    if not host:
+        return 1, ""
+    try:
+        p = subprocess.run(["ssh", "-o", "BatchMode=yes", host, cmd],
+                           capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, f"{type(e).__name__}: {e}"
+    # 与调度器同口径：截断 512KB，防全量 diff 被吞（FIX 2026-11-25）
+    return p.returncode, (p.stdout + p.stderr)[-512000:]
+
+
 def worker_tick(conn: sqlite3.Connection, router=None, worker_id: str = WORKER_ID,
                 poll_limit: int = RUN_ONCE_LIMIT) -> int:
     """跑一轮：认领 ≤poll_limit 个 PENDING job 并执行。返回本轮处理数。"""
     from ledger import g15_jobs
     g15_jobs.ensure_g15_jobs_schema(conn)
     g15_jobs.sweep_expired_leases(conn)
+    # FIX-G15-ZOMBIE：过期 PENDING 必须终结，否则永久占住队列头
+    # （claim_job 只认 deadline_at >= now，旧清扫只扫 REVIEWING）。
+    g15_jobs.sweep_expired_pending(conn)
+    # 证据覆盖核验需要 host 命令通道：worker 自备缺省实现，宿主可覆盖
+    if g15_jobs._SSH_FN is None:
+        g15_jobs.configure_ssh(_default_ssh)
     n = 0
     for _ in range(poll_limit):
         out = g15_jobs.run_job_once(conn, worker_id, router=router)

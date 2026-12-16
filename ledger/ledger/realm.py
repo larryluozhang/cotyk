@@ -31,6 +31,8 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from ledger.event_writer import insert_event
+
 DEFAULT_REALM_ID = "default"
 LEGACY_REALM_ID = DEFAULT_REALM_ID  # 列默认值残留的旧常量（REALM 改造前）
 
@@ -395,22 +397,23 @@ def _record_lease_takeover(conn: sqlite3.Connection, realm_id: str, *,
 
     同事务落账（acquire 的 BEGIN IMMEDIATE 内）；写失败不阻断接管本身。
     """
+    # R2 单一口径：租约接管事件与全库事件同一 writer、同一 heads 版本轨道。
+    # 原实现借 realm epoch 当 aggregate_version 直写 events：与 heads 轨道
+    # 互不知情，漂移后同聚合下一个 writer 事件撞 UNIQUE，且守护测试红。
+    # event_id 仍为 lease-takeover-<realm>-<epoch>：同 epoch 已留痕即跳过
+    # （原 ON CONFLICT DO NOTHING 的幂等语义不变），epoch 只进 payload。
+    event_id = f"lease-takeover-{realm_id}-{new_epoch}"
     try:
-        conn.execute(
-            "INSERT INTO events"
-            " (event_id, aggregate_type, aggregate_id, aggregate_version,"
-            "  event_type, actor_type, actor_id, occurred_at, recorded_at,"
-            "  payload_json)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?)"
-            " ON CONFLICT(aggregate_type, aggregate_id, aggregate_version)"
-            " DO NOTHING",
-            (f"lease-takeover-{realm_id}-{new_epoch}",
-             CONTROL_PLANE_AGGREGATE, realm_id, new_epoch,
-             "control_plane_lease_taken_over", "system", new_holder,
-             occurred_at, _now(),
-             json.dumps({"old_holder": old_holder, "old_epoch": old_epoch,
+        if conn.execute("SELECT 1 FROM events WHERE event_id=?",
+                        (event_id,)).fetchone() is None:
+            insert_event(
+                conn, CONTROL_PLANE_AGGREGATE, realm_id,
+                "control_plane_lease_taken_over",
+                actor_type="system", actor_id=new_holder,
+                occurred_at=occurred_at, recorded_at=_now(), event_id=event_id,
+                payload={"old_holder": old_holder, "old_epoch": old_epoch,
                          "new_holder": new_holder, "new_epoch": new_epoch,
-                         "reason": reason}, ensure_ascii=False)))
+                         "reason": reason})
     except sqlite3.Error as exc:
         print(f"[realm] lease takeover event write failed: {exc}", flush=True)
 

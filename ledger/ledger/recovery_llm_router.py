@@ -371,6 +371,12 @@ class RecoveryLLMRouter:
     def ladder(self, cfg: dict) -> tuple[str, ...]:
         if self._ladder:
             return self._ladder
+        # G15 二审：调用方可显式给梯队（已排除一审模型），必须优先于
+        # 全局 RECOVERY_LLM_LADDER —— 否则「不与一审同模型」的红线会被
+        # 环境变量悄悄绕过。
+        explicit = (cfg or {}).get("_second_pass_ladder")
+        if explicit:
+            return tuple(explicit)
         return ladder_for(cfg)
 
     def gateway_url(self, cfg: dict) -> str:

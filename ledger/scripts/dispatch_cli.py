@@ -70,7 +70,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--gates", default="G0,G1", help="门禁列表，逗号分隔（缺省 G0,G1）")
     p.add_argument("--g0", help="G0 门禁命令；必须显式输出失败消息，禁 && 静默链")
     p.add_argument("--judge", help="G2 评判后端（claude/kimi/codex）")
-    p.add_argument("--deps", help="依赖任务 id 前缀，逗号分隔")
+    p.add_argument("--deps", help="DEP-GATE-01 依赖任务 id 前缀，逗号分隔"
+                        "（声明内容先后依赖，调度器阻塞至前序 merged）")
+    p.add_argument("--parallel-confirm", action="store_true",
+                   help="DEP-GATE-01：确认无内容依赖、接受冲突风险并行（服务端记审计留痕）")
     p.add_argument("--priority", type=int, default=100, help="优先级（越小越先派，缺省 100）")
     p.add_argument("--deadline-minutes", type=float, default=None,
                    help="硬截止分钟数（大任务建议 480+；缺省 120，合同 deadline_minutes 覆盖）")
@@ -414,8 +417,6 @@ def main() -> None:
         fail_usage('启用 G0 门禁必须提供 --g0 "命令"（且命令须显式失败消息，禁 && 静默链）', parser)
     if args.judge and args.judge not in BACKENDS:
         fail_usage(f"--judge 必须是 {'/'.join(BACKENDS)}，收到 {args.judge!r}", parser)
-    if args.deps and not args.direct:
-        fail_usage("--deps 依赖任务前缀仅支持 --direct 直派；计划层依赖请走多 stage plan", parser)
     run_mode = args.run_mode or ("scheduled" if args.run_at else "auto")
     run_at = args.run_at
     if args.run_at == "free_window":
@@ -477,11 +478,32 @@ def main() -> None:
         db.parent.mkdir(parents=True, exist_ok=True)
     ledger = Ledger(db)
 
+    # DEP-GATE-01：派单入口同仓依赖强制闸门——入账前（建任务/plan 前置）执行。
+    # 命中同仓在途任务必须声明 --deps（内容依赖）或 --parallel-confirm（并行
+    # 确认+审计留痕），缺则拒收并回显检测到的任务清单。闸门对 --direct 与默认
+    # 改道计划层两条路径同等生效（在 submit_plan / create_task 前置）。
+    from ledger.dep_gate import (DepGateRejected, find_inflight_same_repo,
+                                 record_parallel_confirm)
+    deps_prefixes = [d.strip() for d in (args.deps or "").split(",") if d.strip()]
+    inflight = find_inflight_same_repo(ledger.conn, contract)
+    if inflight and not deps_prefixes and not args.parallel_confirm:
+        raise DepGateRejected(inflight)
+    if inflight and args.parallel_confirm:
+        # 审计在各自路径的事务内落库（direct=建任务同事务；plan=提交后）。
+        _pc_pending = True
+    else:
+        _pc_pending = False
+
     if not args.direct:
         # FIX-26 默认改道：派工先入 plan（awaiting_approval），批计划即执行
         # FIX-34：run_mode/run_at 非 auto 时一并进 plan JSON（提交即带调度配置）
         r = submit_plan_layer(args.title, contract, run_mode, run_at, db,
                               force_dup=args.force_dup)
+        if _pc_pending:
+            # DEP-GATE-01 parallel-confirm 审计：以 plan_id 作为 owner 落 events
+            # （任务物化前 owner 用 plan_id，供事后按 dep_gate 聚合查询）。
+            record_parallel_confirm(ledger.conn, r["plan_id"], inflight,
+                                    actor="dispatch_cli")
         if r.get("idempotent"):
             print(f"计划已存在，不重复提交（幂等）")
         print(f"plan_id: {r['plan_id']}  revision: {r['revision']}  status: {r['status']}")
@@ -504,6 +526,10 @@ def main() -> None:
         task_id = ledger.create_task(args.title, json.dumps(contract, ensure_ascii=False),
                                      priority=args.priority, in_transaction=True,
                                      force_dup=args.force_dup)
+        if _pc_pending:
+            # DEP-GATE-01 parallel-confirm 审计：与建任务同事务落 events。
+            record_parallel_confirm(ledger.conn, task_id, inflight,
+                                    actor="dispatch_cli")
         ledger.transition_task(task_id, "pending", actor_type="agent",
                                actor_id="dispatch_cli", in_transaction=True)
         if args.deps:

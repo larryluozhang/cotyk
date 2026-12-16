@@ -91,14 +91,20 @@ def test_config_patch_bad_expected_version(client):
 
 
 def test_cli_config_get(client):
+    # 不带 backend 参数 = 跟随本桥实际后端（E2-B1：此前恒回落 codex，
+    # 146:claude / 146:kimi 桥拿到的是别人的字段树）
+    from bridge.backend import BACKEND
     data = _ok(client.get("/api/v1/cli-config", headers=AUTH))
     assert set(data.keys()) == {"backend", "config"}
-    assert data["backend"] == "codex"
+    assert data["backend"] == BACKEND
 
 
 def test_cli_config_get_unsupported_backend(client):
-    body = _code(client.get("/api/v1/cli-config?backend_name=claude", headers=AUTH))
+    # E2-B1（2026-12-12）：codex/kimi/claude 三个后端均已支持；未注册的后端
+    # 明确报 40001，禁止静默回落 codex。
+    body = _code(client.get("/api/v1/cli-config?backend_name=zcode", headers=AUTH))
     assert body["code"] == 40001
+    assert "unsupported backend: zcode" in body["msg"]
 
 
 def test_cli_config_patch_empty_rejected(client):
@@ -301,3 +307,68 @@ def test_approvals_and_questions_empty(client):
 
 def test_abort_nonexistent_session_is_silent_success(client):
     assert _ok(client.post("/api/v1/sessions/ghost:abort", headers=AUTH)) == {}
+
+
+# ---- :compact（app /compact 斜杠命令；2026-12-08 SDK 路径补全）----
+
+def test_compact_claude_empty_history_40910(client):
+    """claude 后端无档会话 → 既有 40910 空历史路径（本仓 claude 测试环境）。"""
+    body = _code(client.post("/api/v1/sessions/ghost:compact", headers=AUTH))
+    assert body["code"] == 40910
+
+
+def test_compact_kimi_busy_40911(client, monkeypatch):
+    from types import SimpleNamespace
+    import bridge.backend as backend_mod
+
+    class FakeReg:
+        sessions = {"s-busy": SimpleNamespace(busy=True, _mode="auto")}
+
+        @staticmethod
+        def get(sid):
+            return FakeReg.sessions[sid]
+
+    monkeypatch.setattr(backend_mod, "registry", lambda: FakeReg())
+    monkeypatch.setattr(backend_mod, "is_kimi", lambda: True)
+    import bridge.api_sessions as api_sessions_mod
+    monkeypatch.setattr(api_sessions_mod, "is_native_session",
+                        lambda sid: False)
+    body = _code(client.post("/api/v1/sessions/s-busy:compact", headers=AUTH))
+    assert body["code"] == 40911
+    assert "忙碌" in body["msg"]
+
+
+def test_compact_kimi_sdk_via_send_ok(client, monkeypatch):
+    from types import SimpleNamespace
+    import bridge.backend as backend_mod
+
+    calls = {}
+
+    class FakeHandle:
+        cfg = ("m1", "auto")
+
+    class FakeSess:
+        busy = False
+        _mode = "auto"
+        _handle = FakeHandle()
+
+        async def send(self, content, model, plan_mode, permission_mode):
+            calls["content"] = content
+            calls["cfg"] = (model, permission_mode)
+            return "running"
+
+    class FakeReg:
+        sessions = {"s-ok": FakeSess()}
+
+        @staticmethod
+        def get(sid):
+            return FakeReg.sessions[sid]
+
+    monkeypatch.setattr(backend_mod, "registry", lambda: FakeReg())
+    monkeypatch.setattr(backend_mod, "is_kimi", lambda: True)
+    import bridge.api_sessions as api_sessions_mod
+    monkeypatch.setattr(api_sessions_mod, "is_native_session",
+                        lambda sid: False)
+    assert _ok(client.post("/api/v1/sessions/s-ok:compact", headers=AUTH)) == {}
+    assert calls["content"] == [{"type": "text", "text": "/compact"}]
+    assert calls["cfg"] == ("m1", "auto")

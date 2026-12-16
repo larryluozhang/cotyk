@@ -72,7 +72,7 @@ const ids = [
  'cred-list','cred-form','cred-form-title','cred-form-error','cred-form-card',
  'cred-name','cred-backend','cred-base-url','cred-token','cred-token-hint',
  'cred-models','cred-models-hint','cred-provider-key','cred-save','cred-cancel',
- 'cred-grants-card','cred-grants-list','cred-grants-count'
+ 'cred-grants-card','cred-grants-list','cred-grants-count','cred-grants-hint'
 ];
 const elements = Object.fromEntries(ids.map(id => [id, new Element(id)]));
 elements['v-scope'].value = 'global';
@@ -242,12 +242,12 @@ credEl('cred-provider-key').value = 'Bad Key';
     backend:'kimi', base_url:'https://api.example.com/v1', models:['kimi-code/k3'],
     enabled:true, auth_token_configured:true, auth_token_tail:'0001'}]}},
    {status:200, data:{grants:[]}},
-   {status:200, data:{items:[{route:'mac:kimi', host:'mac'},
-                             {route:'mac:codex', host:'mac'}]}}];
+   {status:200, data:{items:[{bridge_id:'mac:kimi', host:'mac', backend:'kimi', status:'active'},
+                             {bridge_id:'mac:codex', host:'mac', backend:'codex', status:'active'}]}}];
   requests.length = 0;
   await loadCreds(true);
   const urls = requests.map(r => r.path);
-  assert.ok(urls.some(u => u === '/api/v1/admin/registry/bridges'),
+  assert.ok(urls.some(u => u === '/api/v1/admin/bridges-lifecycle?include_retired=false'),
     '刷新必须重取桥清单：' + JSON.stringify(urls));
   assert.strictEqual(credBridges.length, 2, '桥清单必须已缓存：' + credBridges.length);
 
@@ -255,7 +255,7 @@ credEl('cred-provider-key').value = 'Bad Key';
   requests.length = 0;
   responses = [{status:200, data:{items:[]}}, {status:200, data:{grants:[]}}];
   await loadCreds();
-  assert.ok(!requests.map(r => r.path).includes('/api/v1/admin/registry/bridges'),
+  assert.ok(!requests.map(r => r.path).includes('/api/v1/admin/bridges-lifecycle?include_retired=false'),
     '常规加载不得重复打桥清单');
 })();
 """)
@@ -306,13 +306,16 @@ assert.ok(credEl('cred-models-hint').classList.contains('hidden'),
         """勾选即保存；失败回滚勾选态。"""
         self.run_js(r"""
 credGrantsOpen = {cred_id:'cred-1', name:'公司 Kimi'};
-credBridges = [{route:'mac:kimi', host:'mac'}];
+credBridges = [{bridge_id:'mac:kimi', host:'mac', backend:'kimi', status:'active'}];
 credState.grants = {'cred-1':[]};
 (async () => {
   renderCredGrants();
   const box = credEl('cred-grants-list');
   assert.ok(box.innerHTML.indexOf('data-cred-grant="mac:kimi"') >= 0,
-    '授权键必须取 route：' + box.innerHTML);
+    '授权键必须取规范 bridge_id：' + box.innerHTML);
+  assert.ok(box.innerHTML.indexOf('mac · kimi') >= 0,
+    '标签必须含 主机 · CLI：' + box.innerHTML);
+  assert.ok(box.innerHTML.indexOf('（mac:kimi）') >= 0, '标签须附规范桥全名：' + box.innerHTML);
   assert.ok(credEl('cred-grants-count').textContent.indexOf('0 / 1') >= 0,
     '计数必须反映已授权数：' + credEl('cred-grants-count').textContent);
 
@@ -324,12 +327,46 @@ credState.grants = {'cred-1':[]};
   const sent = JSON.parse(requests[0].opts.body);
   assert.deepStrictEqual(sent, {bridge_id:'mac:kimi', decision:'allow'});
   assert.strictEqual(credState.grants['cred-1'][0].bridge_id, 'mac:kimi');
+  assert.ok(credEl('cred-grants-hint').textContent.indexOf('≤5 分钟') >= 0,
+    '保存后须提示桥轮询生效：' + credEl('cred-grants-hint').textContent);
+  assert.strictEqual(credEl('cred-grants-hint').style.display, 'block', '生效提示须可见');
 
   // 服务端报错：勾选态必须回滚，不能假装已授权
   responses = [{status:403, detail:{detail:'需要 admin.ops'}}];
   const off = {checked:false, disabled:false, dataset:{credGrant:'mac:kimi'}};
   await box.listeners['change'][0]({target:{closest:()=>off}});
   assert.strictEqual(off.checked, true, '保存失败必须回滚勾选态');
+})();
+""")
+
+
+    def test_cred_grants_use_canonical_bridges_only(self):
+        """授权面板只列账本规范桥：loadCredBridges 过滤 retired，render 不再裸排；标签含 主机·CLI。"""
+        self.run_js(r"""
+(async () => {
+  credBridges = [];
+  // 数据源（bridges-lifecycle）本就不返回裸名/t:idem；前端仅需过滤 retired。
+  // 这里喂一个含 retired 的规范清单，验证 loadCredBridges 只留非 retired。
+  responses = [{status:200, data:{items:[
+    {bridge_id:'mac:kimi', host:'mac', backend:'kimi', status:'active'},
+    {bridge_id:'146:claude', host:'146', backend:'claude', status:'active'},
+    {bridge_id:'mac:codex', host:'mac', backend:'codex', status:'retired'}
+  ]}}];
+  await loadCredBridges(true);
+  assert.strictEqual(credBridges.length, 2,
+    'loadCredBridges 必须过滤 retired：' + JSON.stringify(credBridges));
+
+  credGrantsOpen = {cred_id:'cred-1', name:'公司 Kimi'};
+  credState.grants = {'cred-1':[{bridge_id:'mac:kimi', decision:'allow'}]};
+  renderCredGrants();
+  const html = credEl('cred-grants-list').innerHTML;
+  assert.ok(html.indexOf('data-cred-grant="mac:codex"') < 0,
+    'retired 桥不得进入授权清单：' + html);
+  assert.ok(html.indexOf('146 · claude') >= 0, '标签须含 主机·CLI：' + html);
+  assert.ok(html.indexOf('（146:claude）') >= 0, '标签须附规范桥全名：' + html);
+  assert.ok(html.indexOf('mac · kimi') >= 0, '已授权项也要清晰标签：' + html);
+  assert.ok(credEl('cred-grants-count').textContent.indexOf('1 / 2') >= 0,
+    '计数须=非 retired 规范桥数：' + credEl('cred-grants-count').textContent);
 })();
 """)
 

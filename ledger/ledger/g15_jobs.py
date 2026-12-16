@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import secrets
 import sqlite3
 import threading
@@ -59,11 +60,24 @@ DECISION_EVIDENCE = "g15_evidence_supplement"  # 补证执行审计决策
 
 G15_POLICY_VERSION = "g15-v2-adr/1.0"
 
-# 租约/期限/幂等（评审定稿：软超时 25s 看门 / 硬期限 60s DB 兜底）
-LEASE_S = 180
-SOFT_TIMEOUT_S = 25
-HARD_DEADLINE_S = 60
+# 租约/期限/幂等
+# FIX-G15-DEADLINE：原软超时 25s / 硬期限 60s 与 RecoveryLLMRouter 自身
+# timeout_s（默认 120s）打架——网关稍慢就必然被判「迟到结论不可信」作废成
+# ABSTAIN，一次网络抖动被永久升级成人工干预。二审要读全量 diff（可达
+# 80KB），必须给足时间：软超时 90s / 硬期限 180s（> router timeout 120s，
+# 留出重试余量）。这两个值只是缺省，可按 job 覆盖。
+LEASE_S = 300
+SOFT_TIMEOUT_S = 90
+HARD_DEADLINE_S = 180
 DEFAULT_LEASE_S = LEASE_S
+
+# 二审模型：必须与一审不同（红线——不能让同一个模型自己核自己）。
+# 一审用 auto:check（见 merge_gate._g15_llm_review），二审固定走 review01。
+# review01 被限流/冷却时按 SECOND_PASS_FALLBACK 继续找**另一个**模型；
+# 部署侧可用 RECOVERY_LLM_LADDER 覆盖，但 second_pass_ladder() 会强制把
+# 一审模型从梯队里剔除，任何覆盖都不能让二审退回自审。
+SECOND_PASS_MODEL = "auto:review01"
+SECOND_PASS_FALLBACK = "auto:review02"
 
 GATE_G2 = "G2"  # 合同显式声明时才会被核查
 
@@ -199,7 +213,14 @@ def enqueue(conn: sqlite3.Connection, mr_id: str, task_id: str, *,
             file_list: list, binary_list: list, tier: str,
             policy_version: str,
             hard_deadline_s: int = HARD_DEADLINE_S) -> str | None:
-    """入队一个二审 job；被幂等键挡住（重复送审）返回 None。"""
+    """入队一个二审 job；被幂等键挡住（重复送审）返回 None。
+
+    FIX-G15-DIFF-PERSIST：原实现把 diff_text 只哈希成 diff_hash 就丢掉，
+    worker 侧再也拿不到 diff 正文——二审只能读到一审的结论 JSON，等于让
+    第二个模型复读第一个模型的判断（正是红线要防的自证）。现在把送审
+    材料（diff 正文 + 文件清单 + objective + tier）完整持久化到
+    prompt_json.evidence，worker 据此重建含真实 diff 的复核 prompt。
+    """
     ensure_g15_jobs_schema(conn)
     diff_hash = _sha(diff_text or "")
     risk_scan_hash = _risk_scan_hash(risk_report)
@@ -214,6 +235,15 @@ def enqueue(conn: sqlite3.Connection, mr_id: str, task_id: str, *,
         owner_epoch = _owner_epoch(conn)
     except Exception:
         owner_epoch = 0
+    # 送审材料落库（worker 离线也要能看见真实 diff，不依赖 ssh 重采）
+    stored_prompt = dict(prompt_json or {})
+    stored_prompt["evidence"] = {
+        "diff_text": diff_text or "",
+        "files": files or [],
+        "file_list": file_list or [],
+        "tier": tier,
+        "policy_version": policy_version,
+    }
     # ADR-REALM-003 异步消息条款：job 携带 origin_realm_id/epoch（入队时
     # 从库 realm_state 真源盖戳，绝不来自消息正文/客户端自报）。
     origin_realm_id, origin_realm_epoch = None, None
@@ -236,7 +266,7 @@ def enqueue(conn: sqlite3.Connection, mr_id: str, task_id: str, *,
              diff_hash, _sha(objective or ""), risk_scan_hash, policy_version,
              delegation_epoch(conn), idem, _iso(now),
              _iso(now + hard_deadline_s), SOFT_TIMEOUT_S, hard_deadline_s,
-             json.dumps(prompt_json or {}, ensure_ascii=False),
+             json.dumps(stored_prompt, ensure_ascii=False),
              json.dumps(files or [], ensure_ascii=False),
              json.dumps(file_list or [], ensure_ascii=False),
              json.dumps(binary_list or [], ensure_ascii=False),
@@ -373,7 +403,7 @@ def _mark_terminal(conn: sqlite3.Connection, job: dict, status: str,
 
 # ---------- 授权门全量重验（INV-04；收结果前置） ----------
 def revalidate_job(conn: sqlite3.Connection, job: dict,
-                   now: str | None = None) -> dict:
+                   now: str | None = None, cwd: str = "") -> dict:
     """七元组全量重验 + 硬期限。任一不符 → terminal_stale（stale 拒收）：
     job 终态 REJECTED + g15_stale_rejected 审计决策 + MR 转 NEEDS_EVIDENCE
     语义（下一 tick 按新证据自动重审）。epoch 变化旧审批失效即此函数。"""
@@ -404,7 +434,6 @@ def revalidate_job(conn: sqlite3.Connection, job: dict,
     job_id = job["g15_job_id"]
     base = norm_sha(mr["target_base_sha"])
     head = norm_sha(mr["head_sha"])
-    rng = f"{base}...{head}"
     task = conn.execute("SELECT * FROM tasks WHERE task_id=?",
                         (job["task_id"],)).fetchone()
     try:
@@ -418,31 +447,47 @@ def revalidate_job(conn: sqlite3.Connection, job: dict,
     # 1) mr_head_sha（现场重算）
     check("mr_head_sha", norm_sha(job["mr_head_sha"]) == head,
           f"job={norm_sha(job['mr_head_sha'])[:12]} mr={head[:12]}")
-    # 2) diff_hash（现场按同一 range 重采摘要 diff）
-    rc, out = _ssh(mr, contract, f"git -c core.quotepath=false diff {rng}")
-    live_diff = out if rc == 0 else None
-    check("diff_hash", live_diff is not None and job["diff_hash"] == _sha(live_diff))
+    # 2) diff_hash + 4) risk_scan_hash：现场按**入队同一条采集链**重采
+    # G15-DIFF-CANON（2026-12-10 实证，MR 8557eb5b）：原实现现场跑裸
+    # `git diff` 取全文算 diff_hash，又用空 binary_sizes 重跑 analyze 算
+    # risk_scan_hash——而入队时两者分别来自 change_risk.collect_full_diff()
+    # 的产物（排除二进制/锁文件 + 80KB 截断）与带真实 binary_sizes 的
+    # analyze。三处口径互不相等，于是**每一个** high/critical 二审 job 收
+    # 结果时都判 stale_binding 拒收。现在整条链与入队同源：同一
+    # collect_diff_via_ssh、同一 analyze 入参。
+    ssh_fn = globals().get("_SSH_FN")
+    if ssh_fn is None:
+        check("diff_hash", False,
+              "ssh 通道未注入（configure_ssh 缺失）：无法核验交付证据")
+        check("risk_scan_hash", False, "ssh 通道未注入")
+        return {"ok": False, "reason": "ssh_channel_missing", "checks": checks,
+                "terminal_stale": True}
+    from ledger.change_risk import collect_diff_via_ssh
+    data = collect_diff_via_ssh(ssh_fn, contract.get("host", ""),
+                                contract.get("repo", ""), base, head,
+                                cwd=cwd or "")
+    if data is None:
+        check("diff_hash", False, "交付证据采集失败")
+        check("risk_scan_hash", False, "交付证据采集失败")
+        return {"ok": False, "reason": "collect_failed", "checks": checks,
+                "terminal_stale": True}
+    live_diff = data.get("full_diff") or ""
+    meta = data.get("full_diff_meta") or {}
+    check("diff_hash", "error" not in meta and job["diff_hash"] == _sha(live_diff),
+          f"excluded={meta.get('excluded', 0)}"
+          if "error" not in meta else str(meta.get("error")))
     # 3) objective_hash（任务标题 + 合同 objective）
     objective = (((task["title"] if task else "") or "") + " "
                  + (contract.get("objective") or ""))
     check("objective_hash", job["objective_hash"] == _sha(objective))
-    # 4) risk_scan_hash（现场确定性重扫）
-    live_report = None
-    if live_diff is not None:
-        rc, out = _ssh(mr, contract, f"git -c core.quotepath=false diff"
-                                      f" --name-status {rng}")
-        if rc == 0:
-            files = []
-            for line in out.splitlines():
-                parts = line.strip().split("\t")
-                if parts and parts[0]:
-                    files.append((parts[0][0], parts[-1]))
-            try:
-                from ledger.change_risk import analyze
-                live_report = analyze(files, live_diff, {},
-                                      contract.get("allowed_paths"))
-            except Exception:
-                live_report = None
+    # 4) risk_scan_hash（现场确定性重扫，入参口径与 _run_g15 一致）
+    try:
+        from ledger.change_risk import analyze
+        live_report = analyze(data.get("files") or [], data.get("diff_text") or "",
+                              data.get("binary_sizes") or {},
+                              contract.get("allowed_paths"))
+    except Exception:
+        live_report = None
     if live_report is None:
         check("risk_scan_hash", False, "risk rescan unavailable")
     else:
@@ -471,11 +516,13 @@ def revalidate_job(conn: sqlite3.Connection, job: dict,
     check("delegation_epoch", job["delegation_epoch"] == delegation_epoch(conn),
           f"job={job['delegation_epoch']} live={delegation_epoch(conn)}")
     # 6) policy_version
-    try:
-        from ledger.change_risk import POLICY_VERSION
-        check("policy_version", job["policy_version"] == POLICY_VERSION)
-    except Exception:
-        check("policy_version", True)     # 模块不可用时不因版本假 stale
+    # FIX-G15-POLICY-VERSION：job 入队时存的是 G15 自己的政策版本
+    # （merge_gate 传 g15_jobs.G15_POLICY_VERSION），这里却拿 change_risk
+    # 的扫描器版本（g1.5-v1.0）比对——两个常量永远不等，导致**每一条**
+    # job 收结果时都被判 stale_binding 拒收，二审机制整条失效。
+    # 语义上要防的是「G15 政策变了，旧结论不再可信」，故必须比 G15 版本。
+    check("policy_version", job["policy_version"] == G15_POLICY_VERSION,
+          f"job={job['policy_version']} live={G15_POLICY_VERSION}")
     # 7) g15_job_id 恒真（job 身份本身）
     check("g15_job_id", bool(job_id))
     # 8) 硬期限（到期未收 → REVIEW_TIMEOUT）
@@ -586,6 +633,16 @@ class EligibilityChecker:
           and not job.get("llm_error")
           and not int(job.get("llm_soft_timed_out") or 0),
           job.get("llm_error") or "")
+        # 5b) 二审必须真的看过 diff（FIX-G15-DIFF-PERSIST）。
+        # 没有 diff 的二审只是"第二个模型表态"，不构成独立复核——
+        # 无论它 APPROVE 与否都不授权，转人工。这是红线的最后一道闸。
+        try:
+            _pj = json.loads(job.get("prompt_json") or "{}")
+            _diff = ((_pj.get("evidence") or {}).get("diff_text") or "")
+        except (json.JSONDecodeError, TypeError):
+            _diff = ""
+        c("reviewed_with_diff", bool(_diff),
+          "" if _diff else "job 未持久化 diff 正文（历史 job）")
         # 6) 风险档（critical 恒人工）
         c("tier_not_critical", job.get("risk_tier") != "critical",
           job.get("risk_tier") or "")
@@ -819,10 +876,190 @@ def sweep_expired_leases(conn: sqlite3.Connection) -> int:
     return cur.rowcount
 
 
+def sweep_expired_pending(conn: sqlite3.Connection) -> int:
+    """过期 PENDING 清扫：deadline 已过且从未被认领 → REVIEW_TIMEOUT 终态。
+
+    FIX-G15-ZOMBIE：`claim_job` 只认 `deadline_at >= now`，而原清扫只扫
+    REVIEWING —— 过期 PENDING 既不执行也不终结，成了永久僵尸（146 上
+    2026-11-25 起积压 20 条，对应 MR 早已 merged/revoked）。worker 每轮
+    开头调用本函数，让队列头不再被死条目卡住。
+
+    只碰 PENDING；REVIEWING/ELIGIBILITY/终态一律不动（租约语义由
+    sweep_expired_leases 负责）。"""
+    iso_now = _iso()
+    cur = conn.execute(
+        "UPDATE g15_jobs SET status=?, result_json=?, transitioned_at=?,"
+        " updated_at=? WHERE status=? AND deadline_at IS NOT NULL"
+        " AND deadline_at < ?",
+        (JOB_TIMEOUT,
+         json.dumps({"note": "pending deadline expired before any worker "
+                             "claimed it"}, ensure_ascii=False),
+         iso_now, iso_now, JOB_PENDING, iso_now))
+    return cur.rowcount
+
+
+_SSH_FN = None
+
+
+def configure_ssh(fn) -> None:
+    """注入 host 命令通道（产品化入口）。
+
+    `_write_review_state` / 补证工具需要一个「在某台主机上执行只读 git
+    命令」的能力。此前只有一个模块级 `_SSH_FN` 却从未有人赋值，导致
+    review_state 永远为空、授权门第 4 条恒不过。现在由各运行环境显式
+    注入：
+
+    - 账本调度器（runner.py）：复用其既有 ssh 通道；
+    - 独立 worker 进程（g15_worker.py）：用 `ssh -o BatchMode=yes`
+      子进程实现，主机名来自任务合同 `contract["host"]`；
+    - 测试：注入 fake。
+
+    没有注入时 `_write_review_state` 保持「覆盖未知」语义（不伪造通过）。
+    """
+    global _SSH_FN
+    _SSH_FN = fn
+
+
+# ---------- 二审 prompt 组装（worker 侧；必须让模型看见真实 diff） ----------
+def second_pass_ladder(first_pass_model: str | None = None,
+                       configured: str | None = None) -> tuple[str, ...]:
+    """二审模型梯队：保证与一审不同（红线：不能自己核自己）。
+
+    `configured` 来自 `RECOVERY_LLM_LADDER`（部署侧可覆盖），缺省
+    `SECOND_PASS_MODEL`。无论如何都把 `first_pass_model` 从梯队里剔除；
+    若剔除后为空，退回 SECOND_PASS_MODEL，仍为空则抛出——宁可不审（转
+    人工）也不允许自审。
+    """
+    raw = configured if configured is not None else os.environ.get(
+        "RECOVERY_LLM_LADDER", "")
+    ladder = tuple(m.strip() for m in (raw or "").split(",") if m.strip())
+    if not ladder:
+        # 缺省梯队：主档 + 备用档（都必须是「不同于一审」的独立模型）
+        ladder = (SECOND_PASS_MODEL, SECOND_PASS_FALLBACK)
+    first = (first_pass_model or "").strip()
+    filtered = tuple(m for m in ladder if m != first)
+    if not filtered and first:
+        filtered = tuple(m for m in (SECOND_PASS_MODEL,
+                                     SECOND_PASS_FALLBACK) if m != first)
+    if not filtered:
+        raise ValueError(
+            "二审模型梯队为空：无法在排除一审模型后找到可用模型")
+    return filtered
+
+
+def _job_evidence(job: dict) -> dict:
+    """从 job 行取送审材料（FIX-G15-DIFF-PERSIST 写入的 evidence 段）。"""
+    def _load(value, default):
+        try:
+            return json.loads(value) if value else default
+        except (json.JSONDecodeError, TypeError):
+            return default
+
+    prompt_json = _load(job.get("prompt_json"), {})
+    evidence = prompt_json.get("evidence") or {}
+    return {
+        "prompt_json": prompt_json,
+        "diff_text": evidence.get("diff_text", ""),
+        "files": _load(job.get("files_json"), []) or evidence.get("files", []),
+        "file_list": (_load(job.get("file_list_json"), [])
+                      or evidence.get("file_list", [])),
+        "tier": job.get("risk_tier") or evidence.get("tier"),
+    }
+
+
+def build_second_pass_prompt(job: dict) -> str:
+    """二审送审 prompt：一审结论 + 目标 + **真实 diff 全量** + 文件清单。
+
+    复用一审的 `g15_llm_review.build_review_prompt`（同一套红线措辞与
+    截断纪律），避免两套 prompt 各说各话。
+    """
+    from ledger.g15_llm_review import build_review_prompt
+
+    ev = _job_evidence(job)
+    prompt_json = ev["prompt_json"]
+    first_pass = prompt_json.get("first_pass") or {}
+    # 二审的职责是独立判断，不是复述一审：明确要求以 diff 为准。
+    prelude = (
+        "【二审职责】下面是另一个模型（一审）的初判，仅供参考。"
+        "你必须独立审阅 diff 全文自行判断；与一审结论不符时以你的判断"
+        "为准，并在 REASON 里说明分歧点。\n"
+        f"【一审结论】{first_pass.get('verdict') or '未提供'}"
+        f"——{first_pass.get('reason') or '（无理由）'}\n"
+        f"【任务目标】{prompt_json.get('objective') or '（未提供）'}\n"
+    )
+    files = ev["files"]
+    # 入队时 files 是 [(status, path), ...]（change_risk.analyze 口径）。
+    # 但不能假设：老 job / 其它调用方可能只给路径字符串，或给字典。
+    # 全部归一成 (status, path)，否则 build_review_prompt 取 f[0] 会
+    # 把 "A"/"M" 当成路径显示（真实踩过）。
+    normalized = []
+    for f in files:
+        if isinstance(f, dict):
+            normalized.append((str(f.get("status") or "M"),
+                               str(f.get("path") or f.get("file") or "")))
+        elif isinstance(f, (list, tuple)) and len(f) >= 2:
+            normalized.append((str(f[0]), str(f[1])))
+        elif isinstance(f, (list, tuple)) and len(f) == 1:
+            normalized.append(("M", str(f[0])))
+        else:
+            normalized.append(("M", str(f)))
+    normalized = [(s, p) for s, p in normalized if p]
+
+    # 旧 job（FIX-G15-DIFF-PERSIST 之前入队）没有 evidence 段，diff 无从
+    # 取得。此时**不能**假装二审有效：明确标注"缺 diff"，并让下游把结论
+    # 当不可授权（授权门第 5 条要求非 fail-closed）。
+    has_diff = bool(ev["diff_text"])
+    if not has_diff:
+        prelude += ("【重要】本 job 未持久化 diff 正文（历史 job）。"
+                    "你无法看到真实改动，只能给出倾向性意见；"
+                    "任何结论都不会被自动授权，最终转人工。\n")
+
+    data = {
+        "files": normalized,
+        "diff_text": ev["diff_text"],
+        "full_diff": ev["diff_text"],
+    }
+    report = {
+        "tier": ev["tier"],
+        "blocking": ev["tier"] in ("high", "critical"),
+        "hits": [{"severity": "high", "check": c, "detail": ""}
+                 for c in (prompt_json.get("scan_hits") or [])],
+    }
+    mr = {
+        "merge_request_id": job.get("merge_request_id") or "",
+        "task_id": job.get("task_id") or "",
+        "target_branch": "（见证据）",
+        "target_base_sha": "",
+        "head_sha": norm_sha(job.get("mr_head_sha") or ""),
+    }
+    return prelude + build_review_prompt(mr, report, data)
+
+
+def _second_pass_config(router, job: dict, first_pass_model: str | None) -> dict:
+    """构造二审生效配置：强制排除一审模型，并把二审梯队钉进 cfg。
+
+    `RecoveryLLMRouter.route(_config=...)` 会跳过 `config()` 直接用它；
+    这里保留 verifier_config 解析出的其余字段（网关地址/超时/预算），
+    只替换 model_id 与档次。mock router（测试）没有 config()，就退化
+    成最小配置——测试只关心收到的 prompt 与模型。
+    """
+    try:
+        cfg = dict(router.config(
+            "high" if job.get("risk_tier") == "high" else "low") or {})
+    except Exception:
+        cfg = {}
+    ladder = second_pass_ladder(first_pass_model)
+    cfg["model_id"] = ladder[0]
+    cfg["_second_pass_ladder"] = ladder
+    return cfg
+
+
 def _write_review_state(conn: sqlite3.Connection, job: dict) -> None:
     """现场重采 git tree 变更清单，与入队时送审清单比对，落
-    review_state_json={uncovered_paths:[...]}。ssh 通道未注入/采集失败
-    时什么都不写（保持覆盖未知，授权门按人工处理）。"""
+    review_state_json={uncovered_paths:[...]}。
+
+    ssh 通道未注入 / 采集失败时什么都不写（保持覆盖未知 → 授权门转人工，
+    绝不落假阴性放行）。"""
     fn = globals().get("_SSH_FN")
     if fn is None:
         return
@@ -867,6 +1104,11 @@ def _write_review_state(conn: sqlite3.Connection, job: dict) -> None:
         "UPDATE g15_jobs SET review_state_json=?, updated_at=?"
         " WHERE g15_job_id=?",
         (json.dumps(state, ensure_ascii=False), _iso(), job["g15_job_id"]))
+    # FIX-G15-WRITELOCK：claim_job 的 UPDATE 已开启写事务。若带着这个
+    # 未提交事务去调 LLM（可达 90s+），整个库的写者都被堵在外面——实测
+    # 网关稍慢就出现 "database is locked"，写回自己反而失败。核验结果
+    # 先落盘再放锁，LLM 调用期间不持有任何写事务。
+    conn.commit()
 
 
 # ---------- worker 一轮：租约 → LLM → 写回（worker 进程调） ----------
@@ -876,7 +1118,13 @@ def run_job_once(conn: sqlite3.Connection, worker_id: str, *, router,
     """认领一个 PENDING job，调 LLM，写回结论。返回 {job_id, status}
     或 None（无待办）。LLM 调用在守护线程内执行：软超时看门只标记
     （软超时后返回的结论不授权——迟到结论不可信，落 ABSTAIN）；硬期限
-    60s 由 deadline_at 落库，record_review 与 merge_gate 收结果双兜底。"""
+    由 deadline_at 落库，record_review 与 merge_gate 收结果双兜底。
+
+    FIX-G15-SECOND-PASS：送审内容改为「真实 diff + 文件清单 + 一审结论」
+    （`build_second_pass_prompt`），不再是"把 prompt_json 原样丢给模型"
+    ——后者让二审只能复读一审，红线形同虚设。同时强制二审模型 != 一审
+    模型（`second_pass_ladder`），杜绝自己核自己。
+    """
     from ledger.g15_llm_review import load_system_prompt
     ensure_g15_jobs_schema(conn)
     conn.commit()
@@ -892,8 +1140,22 @@ def run_job_once(conn: sqlite3.Connection, worker_id: str, *, router,
         _write_review_state(conn, job)
     except Exception:
         pass                                # 覆盖核验失败不阻断送审
+    # 组 prompt 在认领后立即做：失败要落 fail-closed，不能让 job 空转
+    try:
+        prompt = build_second_pass_prompt(job)
+    except Exception as e:
+        record_review(conn, job_id, verdict=None,
+                      reason=f"prompt build failed: {e}", model_id=None,
+                      elapsed_s=0.0,
+                      error=f"prompt_build_failed:{type(e).__name__}",
+                      soft_timed_out=False, expected_lease=worker_id)
+        return {"job_id": job_id, "status": JOB_ABSTAIN}
+
     done = threading.Event()
     box: dict = {}
+    # FIX-G15-WRITELOCK：认领 + 证据核验后立即提交并放锁。LLM 调用可能
+    # 长达软超时（90s），期间绝不能让本线程的写事务堵住整个库。
+    conn.commit()
 
     def _call():
         try:
@@ -910,12 +1172,20 @@ def run_job_once(conn: sqlite3.Connection, worker_id: str, *, router,
                 from ledger.g15_worker import _db_path
                 # 本函数已在 g15-* 线程内，per_thread_connection 取的是
                 # 本线程独立连接（非 worker 主线程 conn），零共享。
-                r = RecoveryLLMRouter(
-                    conn=_db.per_thread_connection(_db_path()))
+                # row_factory 必须设：verifier_config.resolve 用
+                # row["version"] 取列，裸连接会 TypeError 被吞成 ABSTAIN。
+                _conn = _db.per_thread_connection(_db_path())
+                if getattr(_conn, "row_factory", None) is not sqlite3.Row:
+                    _conn.row_factory = sqlite3.Row
+                r = RecoveryLLMRouter(conn=_conn)
+            # 二审模型：来自 job 的一审模型必须被排除（红线）
+            first_pass = (_job_evidence(job)["prompt_json"]
+                          .get("first_pass") or {}).get("model_id")
             result = r.route(
-                json.dumps(job["prompt_json"] or {}, ensure_ascii=False),
+                prompt,
                 system=load_system_prompt(),
-                risk_tier="high" if job["risk_tier"] == "high" else "low")
+                risk_tier="high" if job["risk_tier"] == "high" else "low",
+                _config=_second_pass_config(r, job, first_pass))
             box["result"] = result
         except Exception as e:
             box["error"] = e

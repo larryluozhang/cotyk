@@ -214,6 +214,17 @@ class RecoveryController:
             return {"outcome": "wait_blocked", "wait_kind": wait_kind,
                     "reason": "never_nudge_human"}
 
+        # 2) steer 仅用于进行中 turn：已完成 turn（会话空闲交付已闭卷/放弃）
+        # 不得再直接 re-steer 注入同一会话——续接必须走 turn/start 新开
+        # （dispatch._nudge_continue 经 session_allocator.submit_turn 建新
+        # turn），防把唤醒 prompt 注入已完成交付的会话造成双重恢复/重复劳动。
+        # TRIGGER_TAKEOVER 是死会话结果接管（补建结果不重发 prompt），不受限。
+        if (trigger_kind == TRIGGER_STEERING_WAKE
+                and self._turn_is_terminal(attempt_id)):
+            return {"outcome": "turn_completed",
+                    "turn_state": self._turn_state(attempt_id),
+                    "reason": "completed turn must continue via turn/start new"}
+
         # 2) 预算闸：每 attempt 每触发类别限 N 次（持久化计数，不随 turn 重置）
         used = self._budget_used(attempt_id, trigger_kind)
         if used >= RECOVERY_BUDGET:
@@ -275,6 +286,24 @@ class RecoveryController:
 
     def budget_used(self, attempt_id: str, trigger_kind: str) -> int:
         return self._budget_used(attempt_id, trigger_kind)
+
+    # ---------- turn 状态辅助（steer 仅用于进行中 turn） ----------
+    def _turn_state(self, attempt_id: str) -> str | None:
+        """attempt 最近一个 turn 的状态（session_turns.state）。
+
+        取最新 turn：turn_sequence 倒序，同序按 rowid 倒序兜底（人工补录）。
+        无 turn 记录返回 None（不阻塞：未开 turn 的 attempt 视为可 steer，
+        交给调用方既有 running/会话判定）。
+        """
+        row = self.L.conn.execute(
+            "SELECT state FROM session_turns WHERE attempt_id=?"
+            " ORDER BY turn_sequence DESC, rowid DESC LIMIT 1",
+            (attempt_id,)).fetchone()
+        return row["state"] if row else None
+
+    def _turn_is_terminal(self, attempt_id: str) -> bool:
+        """当前 turn 是否已闭卷（COMPLETED/ABANDONED）→ 不得再 steer。"""
+        return self._turn_state(attempt_id) in ("COMPLETED", "ABANDONED")
 
     # ---------- tick：按 wait_kind 分类策略 ----------
     def tick_attempt(self, attempt_id: str, *, busy: bool | None,

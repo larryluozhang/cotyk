@@ -114,3 +114,44 @@ NEEDS_EVIDENCE / ABSTAIN / REVIEW_TIMEOUT / 任何 stale → MR 保持 g15_statu
 - 二审 APPROVE 解除 anomaly_flags/硬阻断（INV-03）；
 - epoch 递增后仍消费旧 job 结果（INV-04，必须 stale 拒收）；
 - critical 档任何形式的自动批准（INV-06）。
+
+## 实施修订（2026-12-08，v0.11.2）
+
+设计定稿后实现与文档长期脱节，二审实际从未运行（21 条 job 自 2026-11-25
+起全部停在 PENDING）。以下是本轮修复后**生效**的语义，与上文冲突处以本节为准。
+
+### 二审的三条硬性前提
+
+1. **必须看见真实 diff**：入队时把送审材料（diff 正文 + 文件清单）持久化在
+   `g15_jobs.prompt_json.evidence`；worker 用 `build_second_pass_prompt()`
+   复用一审的 `build_review_prompt()` 组装，并前置「二审职责」段要求独立
+   判断。授权门新增 `reviewed_with_diff`：没有 diff 正文的历史 job 一律
+   转人工，**即使二审 APPROVE 也不授权**。
+2. **必须与一审不同模型**：`second_pass_ladder()` 无条件剔除一审模型，
+   缺省梯队 `auto:review01 → auto:review02`。`RECOVERY_LLM_LADDER` 可覆盖
+   梯队，但覆盖后仍要过剔除逻辑；剔除后为空则抛错（宁可不审，不可自审）。
+3. **必须真的做过覆盖核验**：`configure_ssh()` 是显式注入点，worker 自备
+   `ssh -o BatchMode=yes` 缺省实现（主机名取自任务合同，不来自模型输入）。
+   没注入时保持「覆盖未知」→ 授权门转人工，绝不落假阴性。
+
+### 生命周期修正
+
+- **过期 PENDING 必须有终态**：原 `claim_job` 只认 `deadline_at >= now`，
+  清扫只扫 `REVIEWING`，过期 PENDING 既不执行也不终结。worker 每轮执行
+  `sweep_expired_pending()` → `REVIEW_TIMEOUT`；存量用
+  `scripts/sweep_stale_g15_jobs.py`（默认 dry-run，只碰「过期 PENDING 且
+  MR 已终态」的孤儿）。
+- **超时口径**：软超时 90s / 硬期限 180s，必须 > router `timeout_s`（120s），
+  否则网关稍慢就被判「迟到结论作废」。
+- **写事务不得跨 LLM 调用**：`claim_job` 的 UPDATE、`RetryBudget.record_cost`
+  的 INSERT 都要在进入网络调用前提交，否则整个库的写者被堵 90s，worker
+  自己写回时反而 `database is locked`。
+- **policy_version 比的是 G15 自己的版本**（`G15_POLICY_VERSION`），
+  不是 `change_risk.POLICY_VERSION`——后者是扫描器版本，两者永不相等，
+  曾导致每条 job 收结果时都被判 stale 拒收。
+
+### 部署
+
+`deploy/task-ledger-g15-worker.service`（systemd --user）。**这个进程不在，
+队列就永远没人消费**——二审是异步消费模型，调度器只负责入队。安装与验证
+见 `deploy/README.md`。

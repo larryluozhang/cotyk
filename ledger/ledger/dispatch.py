@@ -57,6 +57,45 @@ def _workdir_guard(bridge, sid, contract) -> str:
     except Exception:
         return ""
 
+
+def _parse_porcelain_z(out: str) -> set[str]:
+    """解析 `git status --porcelain -z` 输出，返回受影响路径集合。
+
+    -z 下条目 NUL 分隔，彻底避开引号转义与前导空格（旧实现 `.strip()`
+    + `line[3:]` 把首行前导空格剥掉后多切一个字符，`bridge/api_sessions.py`
+    被解析成 `ridge/api_sessions.py`）。普通条目 `XY <path>\0`；rename/copy
+    为两段 `XY <old>\0<new>\0`（第二段无状态前缀，纯路径）。返回段内所有
+    受影响路径（rename 的 old 与 new 都算）。无法识别段兜底直接收路径，
+    绝不让畸形输入导致误切/丢路径。
+    """
+    paths: set[str] = set()
+    recs = (out or "").split("\0")
+    i, n = 0, len(recs)
+    while i < n:
+        rec = recs[i]
+        i += 1
+        if not rec:
+            continue
+        # 状态码前缀段：第 3 字符为空格（XY 两码）。否则是无前缀裸路径
+        # （上一条 rename/copy 的 dest 第二段，正常情况下已被上文消费）。
+        if len(rec) >= 3 and rec[2] == " " and rec[0] in " MARC?DUT":
+            path = rec[3:]
+            if not path:
+                continue
+            paths.add(path)
+            xy = rec[0:2]
+            if "R" in xy or "C" in xy:
+                # rename/copy：下一段为无前缀的对应路径（old/new 的另一个）
+                if i < n and recs[i]:
+                    paths.add(recs[i])
+                    i += 1
+        else:
+            # 无前缀裸路径：正常是 rename/copy 第二段（已被上文消费）；这里
+            # 兜底接收。纯空白段（畸形/空输入）不是路径，跳过避免误收。
+            if rec.strip():
+                paths.add(rec)
+    return paths
+
 def is_canary_contract(contract: dict) -> bool:
     """G3 验收 canary 合同判定（bridge_acceptance.build_canary_contract）。"""
     return bool(contract.get("canary"))
@@ -135,6 +174,8 @@ class Dispatcher:
         self.bridges = bridges
         self._ssh = ssh   # 可注入（测试）；默认 _commit_delivery 内部 subprocess
         self.notify = notify or (lambda text: print(text))
+        # DISP-OBS：binding 延后已报告过的 (attempt, reason)，防每 tick 刷屏
+        self._defer_reported: set[tuple[str, str]] = set()
         self.session_allocator = SessionAllocator(ledger, bridges, notify=self.notify)
         self.monitor = Monitor(ledger, bridges, notify=self.notify,
                                session_allocator=self.session_allocator,
@@ -510,6 +551,16 @@ class Dispatcher:
                 # manual 模式审批无人点会永久 busy）
                 extra = self.retry.rework_prompt_extra(task_id)
                 _sid = self.L.get_attempt(aid)["session_key"]
+                # 目录漂移基线：attempt 开始即快照部署仓已变更文件集，
+                # 供空交付收卷时区分「本轮新增」与「部署前既有」（基线内既有
+                # 文件永不判漂移）。捕获失败静默跳过，_detect_dir_drift 会
+                # 退 mtime 兜底，绝不因捕获失败误判。
+                try:
+                    repo = (json.loads(self.L.get_task(task_id)["contract"])
+                            or {}).get("repo", "")
+                except (json.JSONDecodeError, KeyError, TypeError):
+                    repo = ""
+                self._capture_dir_drift_baseline(att, repo)
                 self.session_allocator.submit_turn(
                     allocation, aid, inject_delivery_four(
                         inject_turn_discipline(
@@ -580,12 +631,86 @@ class Dispatcher:
                 self._st(
                     task_id, "blocked", actor_type="dispatcher",
                     payload={"blocked_reason": f"session:{allocation.reason_code}"})
+            return
+        # DISP-OBS-20261208-1：RECONCILE（binding UNKNOWN / CREATION_PENDING /
+        # CREATE_RESPONSE_UNKNOWN / BACKEND_LOOKUP_FAILED / BRIDGE_UNAVAILABLE /
+        # ATTEMPT_UNCONFIRMED 等）此前**什么都不做**：attempt 已建、binding 悬空，
+        # 无事件、无日志、无告警，调度器每个 tick 静默返回。cc11327e 实证因此
+        # 悬挂 6.5 小时，app 上看不到"有单在跑"也看不到"卡住了"。
+        self._report_binding_deferred(task_id, allocation)
+
+    def _report_binding_deferred(self, task_id: str, allocation) -> None:
+        """binding 未就绪的延后必须留痕：结构化事件 + WARNING 日志 + 告警。
+
+        同一 attempt 的同一原因只报一次（self._defer_reported），避免每 tick
+        刷屏；原因码变化（如 CREATE_RESPONSE_UNKNOWN -> BRIDGE_UNAVAILABLE）
+        才重新报告——原因变了本身就是新信息。
+        """
+        import logging
+        log = logging.getLogger("ledger.dispatch")
+        latest = self.L.latest_attempt(task_id)
+        aid = (latest or {}).get("attempt_id") or ""
+        reason = allocation.reason_code or "UNKNOWN"
+        binding_state = str((allocation.binding or {}).get("state") or "UNKNOWN")
+        key = (aid, reason)
+        if key in self._defer_reported:
+            return
+        self._defer_reported.add(key)
+
+        route = ""
+        try:
+            route = json.loads(
+                (allocation.binding or {}).get("resolved_target_json") or "{}"
+            ).get("route_key") or ""
+        except Exception:
+            route = ""
+        detail = {
+            "task_id": task_id,
+            "attempt_id": aid,
+            "reason_code": reason,
+            "binding_state": binding_state,
+            "route": route,
+            "evidence": allocation.evidence or {},
+            "occurred_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()),
+        }
+        log.warning(
+            "[dispatch] binding 未就绪，派单延后：task=%s attempt=%s reason=%s "
+            "binding_state=%s route=%s",
+            task_id[:8], (aid or "-")[:8], reason, binding_state, route or "-")
+        try:
+            write_event(
+                self.L.conn,
+                event_type="attempt.binding_deferred",
+                aggregate_type="attempt",
+                aggregate_id=aid or task_id,
+                correlation_id=task_id,
+                actor_type="dispatcher", actor_id="scheduler",
+                host=route.partition(":")[0] or None,
+                payload=detail,
+                idempotency_key=f"binding_deferred:{aid}:{reason}")
+        except Exception:
+            log.warning(
+                "[dispatch] binding 延后事件落库失败 task=%s attempt=%s",
+                task_id[:8], (aid or "-")[:8], exc_info=True)
+        self.notify(
+            f"⏳ 任务 {task_id[:8]} 派单延后：binding 未就绪（{reason}"
+            f" / {binding_state}），等待下一轮对账")
 
     def attach_merge_gate(self, ssh=None):
-        """runner 注入 ssh 后，merge gate 全功能生效（合并执行走 ssh）。"""
+        """runner 注入 ssh 后，merge gate 全功能生效（合并执行走 ssh）。
+
+        G15-SSH-INJECT（2026-12-10 实证，MR 8557eb5b）：`g15_jobs` 的模块级
+        `_SSH_FN` 原先只有独立 worker（g15_worker.py）注入，而 **收结果 /
+        七元组重验 / review_state 重采发生在调度器进程的 merge_gate 里** ——
+        调度器进程 `_SSH_FN is None`，于是 diff 采集恒失败（判 stale_binding）、
+        review_state 恒为空（授权门第 4 条恒不过）。这里与 merge gate 一并
+        注入同一通道，两处同源。"""
         self.merge_gate = MergeGate(self.L, notify=self.notify,
                                     ssh=ssh, bridges=self.bridges,
                                     now=time.time)
+        if ssh is not None:
+            from ledger import g15_jobs
+            g15_jobs.configure_ssh(ssh)
 
     # ---------- Cancel（E2.5 协议，委托 RetryManager） ----------
     def cancel_task(self, task_id: str, **kw) -> str:
@@ -948,19 +1073,163 @@ class Dispatcher:
             self.notify(f"⚠️ 交付自动提交异常: {e}")
             return False
 
+    def _capture_dir_drift_baseline(self, att: dict, repo: str) -> None:
+        """attempt 开始时快照部署仓的已变更文件集，存 artifacts 作目录漂移基线。
+
+        漂移判定只认「本轮 attempt 真正新增/改写的文件」；基线里已存在的文件
+        （部署前遗留热修等）永不判漂移。捕获失败（主机不可达/非 git 仓）静默
+        跳过——_detect_dir_drift 无基线时退 mtime 兜底，绝不因捕获失败误判。
+        """
+        try:
+            location = self._execution_location(att)
+            host = location["host"]
+            if not host or not repo:
+                return
+            cmd = f"cd {repo} && git status --porcelain -z --untracked-files=all"
+            if self._ssh is not None:
+                rc, out = self._ssh(host, cmd)
+            else:
+                import subprocess
+                r = subprocess.run(["ssh", "-o", "BatchMode=yes", host, cmd],
+                                   capture_output=True, text=True, timeout=60)
+                rc, out = r.returncode, r.stdout
+            if rc != 0:
+                return
+            import datetime as _dt
+            now = _dt.datetime.now(_dt.timezone.utc).isoformat()
+            self.L.conn.execute(
+                "INSERT INTO artifacts (artifact_id, attempt_id, kind, uri,"
+                " meta_json, created_at) VALUES (?,?,?,?,?,?)",
+                (__import__("uuid").uuid4().hex, att["attempt_id"],
+                 "dir_drift_baseline", "",
+                 json.dumps({"repo": repo, "files": sorted(_parse_porcelain_z(out)),
+                             "captured_at": now}, ensure_ascii=False), now))
+        except Exception:
+            return
+
+    def _drift_baseline(self, att: dict) -> set[str] | None:
+        """读 attempt 的目录漂移基线；无基线（捕获失败/旧 attempt）返回 None。
+
+        有基线但空集 = 仓库在 attempt 开始时是干净的（合法，不算"没有基线"）。
+        """
+        try:
+            row = self.L.conn.execute(
+                "SELECT meta_json FROM artifacts WHERE attempt_id=?"
+                " AND kind='dir_drift_baseline' ORDER BY created_at DESC LIMIT 1",
+                (att["attempt_id"],)).fetchone()
+            if not row:
+                return None
+            meta = json.loads(row["meta_json"] or "{}")
+            return set(meta.get("files") or [])
+        except Exception:
+            return None
+
+    def _drift_fallback_mtime(self, att: dict, repo: str, host: str) -> set[str]:
+        """无基线兜底：按仓库交付类文件 mtime > attempt 开始时间判漂移。
+
+        started_at 通常为空（调度流程未统一回填），退回 created_at 作参考。
+        find -newermt 只筛交付类扩展名并排除 .git，命中即视为本轮写入仓库。
+        """
+        try:
+            start = att.get("started_at") or att.get("created_at") or ""
+            if not start:
+                return set()
+            import datetime as _dt
+            ts = _dt.datetime.fromisoformat(start).timestamp()
+            ref = _dt.datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%dT%H:%M:%S")
+            cmd = (f"cd {repo} && find . -type f \\( -name '*.kt' -o -name '*.py'"
+                   f" -o -name '*.xml' \\) -newermt '{ref}' -not -path './.git/*'")
+            if self._ssh is not None:
+                rc, out = self._ssh(host, cmd)
+            else:
+                import subprocess
+                r = subprocess.run(["ssh", "-o", "BatchMode=yes", host, cmd],
+                                   capture_output=True, text=True, timeout=60)
+                rc, out = r.returncode, r.stdout
+            if rc != 0:
+                return set()
+            return {ln for ln in (out or "").splitlines() if ln.strip()}
+        except Exception:
+            return set()
+
+    def _filter_new_files_by_mtime(self, att, repo, host, paths):
+        """按 attempt 开始时间过滤候选文件：只保留 mtime >= started_at - 60s。
+
+        60s 容差覆盖时钟抖动与 worker 启动前 auto-commit 窗口（不可更宽松，
+        否则漏真漂移）。stat 失败（mtime 拿不到）时保守计入并置 unknown。
+        返回 (保留文件集, mtime_unknown 是否触发)。
+        """
+        if not paths:
+            return set(), False
+        import datetime as _dt
+        start = att.get("started_at") or att.get("created_at") or ""
+        if not start:
+            # 无参考时间：无法判断新旧，保守全部计入但标注 unknown
+            return set(paths), True
+        try:
+            ts = _dt.datetime.fromisoformat(start).timestamp()
+        except ValueError:
+            return set(paths), True
+        # 逐文件 stat epoch mtime；失败输出哨兵 MISSING 以区分"旧文件"与"未知"
+        import shlex
+        quoted = " ".join(shlex.quote(p) for p in paths)
+        cmd = (f"cd {shlex.quote(repo)} && for p in {quoted}; do"
+               f" stat -c '%Y' \"$p\" 2>/dev/null || echo MISSING; done")
+        try:
+            if self._ssh is not None:
+                rc, out = self._ssh(host, cmd)
+                if rc != 0:
+                    return set(paths), True
+            else:
+                import subprocess
+                r = subprocess.run(["ssh", "-o", "BatchMode=yes", host, cmd],
+                                   capture_output=True, text=True, timeout=60)
+                if r.returncode != 0:
+                    return set(paths), True
+                out = r.stdout
+        except Exception:
+            return set(paths), True
+        lines = (out or "").splitlines()
+        hits: set[str] = set()
+        unknown = False
+        for path, val in zip(paths, lines):
+            val = val.strip()
+            if val == "MISSING":
+                hits.add(path)
+                unknown = True
+                continue
+            try:
+                if int(val) >= ts - 60:
+                    hits.add(path)
+            except (ValueError, TypeError):
+                hits.add(path)
+                unknown = True
+        return hits, unknown
+
     def _detect_dir_drift(self, att: dict, repo: str) -> tuple[bool, str, str]:
         """空交付时的目录漂移（DIRFT）检测：产出文件落在原仓库而非 worktree。
 
         前提：worktree 分支无新提交（调用方空交付分支）。
-        ssh 到原仓库看 git status，若出现 kt/py/xml/layout 类产出文件 → 漂移。
+        ssh 到原仓库 `git status --porcelain -z`，与 attempt 开始时的基线比对，
+        只把本轮 attempt 真正新增/改写的交付类文件（kt/py/xml/layout）判漂移；
+        基线里已存在的文件（部署前遗留热修等）永不判漂移。对"新增/改写"的候选
+        文件再按 mtime >= started_at-60s 过滤（区分部署前既有与本轮产出）。
         返回 (是否漂移, 命中文件列表文本, worktree 路径)；取不到环境则跳过检测。
+        stat 拿不到 mtime 时保守计入，并把 mtime_unknown 存入 self._last_mtime_unknown
+        供调用方写 meta。
         """
+        self._last_mtime_unknown = False
         location = self._execution_location(att)
         wt_path = location["path"]
         host = location["host"]
         if not host or not repo:
             return False, "", wt_path
-        cmd = f"cd {repo} && git status --porcelain | head -20"
+        baseline = self._drift_baseline(att)
+        if baseline is None:
+            # 无基线（旧 attempt/捕获失败）：mtime 兜底，命中即漂移
+            hits = sorted(self._drift_fallback_mtime(att, repo, host))
+            return bool(hits), "\n".join(hits), wt_path
+        cmd = f"cd {repo} && git status --porcelain -z --untracked-files=all"
         try:
             if self._ssh is not None:
                 rc, out = self._ssh(host, cmd)
@@ -975,14 +1244,18 @@ class Dispatcher:
                 out = r.stdout
         except Exception:
             return False, "", wt_path
-        hits = []
-        for line in (out or "").strip().splitlines():
-            path = line[3:].strip() if len(line) > 3 else ""
-            if path and (path.endswith((".kt", ".py", ".xml"))
-                         or "layout" in Path(path).parts):
-                hits.append(path)
-        return bool(hits), "\n".join(hits), wt_path
-
+        current = _parse_porcelain_z(out)
+        # 本次 attempt 真正新增/改写的脏路径 = 当前集 − 基线集；基线里已存在的
+        # 文件（部署前遗留热修等）绝不判漂移。
+        new = current - baseline
+        candidates = [p for p in sorted(new)
+                      if p and (p.endswith((".kt", ".py", ".xml"))
+                                or "layout" in Path(p).parts)]
+        # 只把 mtime 落在 attempt 开始窗口内的候选计入漂移（60s 容差）；stat
+        # 失败保守计入并在 meta 标注 mtime_unknown。
+        hits, unknown = self._filter_new_files_by_mtime(att, repo, host, candidates)
+        self._last_mtime_unknown = unknown
+        return bool(hits), "\n".join(sorted(hits)), wt_path
     def _execution_location(self, att: dict) -> dict:
         return resolve_execution_location(self.L, self.bridges, att)
 
@@ -1044,6 +1317,7 @@ class Dispatcher:
             except (json.JSONDecodeError, KeyError, TypeError):
                 repo = ""
             drifted, drift_files, wt_path = self._detect_dir_drift(att, repo)
+            mtime_unknown = getattr(self, "_last_mtime_unknown", False)
             # FIX-WT-ORIGIN：空交付先查 origin 归属——worktree origin 指向本地
             # hub 克隆时 push 中心仓收不到，是 empty_delivery 的真根因之一，
             # 打回原因必须写明 origin 漂移（指向性返工）而不是笼统空交付
@@ -1065,6 +1339,9 @@ class Dispatcher:
             if drifted:
                 meta["repo"] = repo
                 meta["drift_files"] = drift_files
+                # R2：stat 拿不到 mtime 时保守计入漂移并显式标注，便于人工复核
+                if mtime_unknown:
+                    meta["mtime_unknown"] = True
             if origin_diag:
                 meta["origin_diag"] = origin_diag
             self.L.conn.execute(
@@ -1396,6 +1673,45 @@ class Dispatcher:
     def _scan_stale_deliveries(self, full_scan: bool = False) -> dict:
         return self.scan_stale_deliveries(full_scan=full_scan)
 
+    def _stale_active_holder(self, aid: str, tid: str) -> str:
+        """R3 每任务互斥：返回占着该任务活跃位的其他 attempt_id，无则 ""。
+
+        只读；活跃态集合取 session_policy.ACTIVE_ATTEMPT_STATES 唯一来源。
+        调用方在写事务内调用时即与复活写入串行化（见
+        _recover_stale_delivery 写入阶段）。"""
+        from .session_policy import ACTIVE_ATTEMPT_STATES
+        placeholders = ",".join("?" for _ in ACTIVE_ATTEMPT_STATES)
+        row = self.L.conn.execute(
+            f"SELECT attempt_id FROM attempts WHERE task_id=? AND status IN"
+            f" ({placeholders}) AND attempt_id != ?",
+            (tid, *ACTIVE_ATTEMPT_STATES, aid)).fetchone()
+        return row["attempt_id"] if row else ""
+
+    def _stale_rescue_skipped(self, aid: str, tid: str, holder: str,
+                              phase: str) -> None:
+        """R3 可观测：复活因活跃位被占而跳过，落 task 事件（不静默）。
+
+        同一对 (stale attempt, 占位 attempt) 只记一次——全量重扫不刷事件。
+        不打 notify：这是预期内的幂等跳过，不是告警。写事件失败只降级
+        为日志，不改变跳过结论。"""
+        try:
+            seen = self.L.conn.execute(
+                "SELECT 1 FROM events WHERE aggregate_type='task'"
+                " AND aggregate_id=? AND event_type='stale_rescue_skipped'"
+                " AND json_extract(payload_json,'$.stale_attempt_id')=?"
+                " AND json_extract(payload_json,'$.holder_attempt_id')=?"
+                " LIMIT 1", (tid, aid, holder)).fetchone()
+            if seen:
+                return
+            dag.record_event(self.L, tid, "stale_rescue_skipped", {
+                "stale_attempt_id": aid, "holder_attempt_id": holder,
+                "reason": "ACTIVE_ATTEMPT_HELD", "phase": phase,
+            }, dedup=False)
+        except Exception as error:
+            import logging
+            logging.getLogger("ledger.dispatch").debug(
+                "stale rescue skip event failed %s: %s", aid[:8], error)
+
     def _stale_rescue_precheck(self, aid: str) -> bool:
         """复活前置检查（纯只读，任务书 #1/#4）：任一不满足即跳过，不打
         ⚠️ notify（降级为 debug 日志）——终态任务/活跃位占用/已收卷 tip/
@@ -1408,6 +1724,11 @@ class Dispatcher:
         if not att or att.get("status") != "stale":
             return False
         tid = att["task_id"]
+        holder = self._stale_active_holder(aid, tid)
+        if holder:
+            # R3 可观测：活跃位被占的跳过不再是 debug 日志，落 task 事件
+            self._stale_rescue_skipped(aid, tid, holder, "precheck")
+            return False
         # 任务书 #1：母任务已终态（merged/cancelled/superseded）的 stale
         # 复活毫无意义——白名单外一律跳过（复用 allocator-harden-02 唯一
         # 来源 STALE_RESCUE_TASK_STATES，不维护副本）
@@ -1419,15 +1740,9 @@ class Dispatcher:
                       task["status"] if task else "missing")
             return False
         # R3 每任务互斥：活跃位被占即跳过（store 小虾 e63b6e6a 实证噪声）
-        from .session_policy import ACTIVE_ATTEMPT_STATES
-        placeholders = ",".join("?" for _ in ACTIVE_ATTEMPT_STATES)
-        holder = self.L.conn.execute(
-            f"SELECT attempt_id FROM attempts WHERE task_id=? AND status IN"
-            f" ({placeholders}) AND attempt_id != ?",
-            (tid, *ACTIVE_ATTEMPT_STATES, aid)).fetchone()
+        holder = self._stale_active_holder(aid, tid)
         if holder:
-            log.debug("stale rescue skip %s: active holder %s",
-                      aid[:8], holder["attempt_id"][:8])
+            self._stale_rescue_skipped(aid, tid, holder, "precheck")
             return False
         # rescued_head 幂等：该 tip 已收卷过不重复触发
         try:
@@ -1495,19 +1810,34 @@ class Dispatcher:
                 self.notify(f"🟡 任务 {tid[:8]} stale attempt worktree 有未提交"
                             f"改动：先发补交 nudge 催 commit，干净后再收卷")
                 return True     # 已催交：本 tick 不复活，等工人 commit
-        # 写入阶段：事件 + 状态迁移各自短事务
-        dag.record_event(self.L, tid, "stale_delivery_rescued", {
-            "attempt_id": aid,
-            "reason": "stale attempt branch gained commits; "
-                      "redelivered delivery re-admitted",
-        }, dedup=False)
-        # attempt 转 launching（stale→launching 合法迁移），让 _dispatch 走
-        # "未完成 attempt 续窗口" 分支复用它正常收卷（stale→completed 非法，
-        # 复用 stale 状态永远收不了卷——本次修复的关键落点）
+        # 写入阶段：活跃位复检与复活同事务（R3）。前置检查到此处隔着 ssh
+        # 探测，期间同任务可能已派出新 attempt——只信预检就会撞
+        # uq_task_active_attempt；复检与状态迁移必须在同一 BEGIN IMMEDIATE，
+        # "查到无活跃位"与"本 attempt 占位"之间才没有缝隙。
+        #
+        # R3-RESCUE-TXN（2026-12-11 实证）：不能在外层 immediate_transaction
+        # 里调 _sa()——transition_attempt_guarded 自己就开 BEGIN IMMEDIATE，
+        # 嵌套会抛 "cannot start a transaction within a transaction"，复活
+        # 静默失败、attempt 永远停在 stale（6 条 stale 复活测试全红）。
+        # 正确写法：外层开一次事务，租约校验 + 复检 + transition_attempt
+        # (in_transaction=True) 全在同一事务内，既不嵌套也不留缝隙。
+        from .session_repository import immediate_transaction
+        holder = ""
         try:
-            self._sa(aid, "launching", actor_type="dispatcher",
-                                      event_type="attempt.stale_delivery_rescued",
-                                      payload={"reason": "stale_delivery"})
+            with immediate_transaction(self.L.conn):
+                allocator = self.session_allocator
+                allocator.repository.assert_scheduler(allocator.scheduler_id,
+                                                      allocator.fencing_token)
+                holder = self._stale_active_holder(aid, tid)
+                if not holder:
+                    # attempt 转 launching（stale→launching 合法迁移），让
+                    # _dispatch 走"未完成 attempt 续窗口"分支复用它正常收卷
+                    # （stale→completed 非法，复用 stale 状态永远收不了卷——
+                    # 本次修复的关键落点）
+                    self.L.transition_attempt(
+                        aid, "launching", actor_type="dispatcher",
+                        event_type="attempt.stale_delivery_rescued",
+                        payload={"reason": "stale_delivery"}, in_transaction=True)
         except Exception as e:
             # 任务书 #4：状态机非法迁移已在前置检查拦截；走到这里的是真
             # 异常（并发/fencing），仍不打 ⚠️——下 tick 前置检查会再判，
@@ -1516,6 +1846,14 @@ class Dispatcher:
             logging.getLogger("ledger.dispatch").debug(
                 "stale attempt -> launching failed %s: %s", aid[:8], e)
             return False
+        if holder:
+            self._stale_rescue_skipped(aid, tid, holder, "write")
+            return False
+        dag.record_event(self.L, tid, "stale_delivery_rescued", {
+            "attempt_id": aid,
+            "reason": "stale attempt branch gained commits; "
+                      "redelivered delivery re-admitted",
+        }, dedup=False)
         self.notify(f"🟡 任务 {tid[:8]} stale attempt 分支出现新提交"
                     f"（G15-LLM-A 重交付检测）：复活 attempt 转 launching，"
                     f"任务回 pending 走正常收卷")

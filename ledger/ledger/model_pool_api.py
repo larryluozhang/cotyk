@@ -75,6 +75,15 @@ async def _bridge_report_auth(request: Request) -> dict:
                                         needed_capability="models.report")
 
 
+# 桥拉模型池认证（2026-12-12 实证修复）：桥每次发 turn 前要用本 realm
+# 白名单做 check_model_allowed，而 /model-pool 此前只认 _authenticate
+# （账本 audience）——桥短 token（aud=cotyk-bridge）一律 401。后果：桥
+# 缓存永远为空 → 每次「无缓存且账本不可达，过渡期放行」，授予/Deny 在
+# 发送路径上形同虚设。
+async def _pool_read_auth(request: Request) -> dict:
+    return await bridge_capability_auth(request)
+
+
 class ModelCatalogBody(BaseModel):
     model_key: str
     display_name: str = ""
@@ -140,7 +149,7 @@ def _grant_row_dict(row) -> dict:
 @router.get("/model-pool")
 def get_model_pool(realm_id: Optional[str] = None,
                    backend: Optional[str] = None,
-                   principal: dict = Depends(_authenticate)) -> dict:
+                   principal: dict = Depends(_pool_read_auth)) -> dict:
     """可用模型池：双格式信封——models（旧字段 model_id/display_name/
     cost_tier）+ model_keys/grants/policy_mode/policy_version（新字段）。
     """

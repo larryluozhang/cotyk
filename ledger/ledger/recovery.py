@@ -31,6 +31,8 @@ SHADOW_DECISIONS = {
     "bridge_unavailable": "backoff_retry",
     "worker_noncompliance": "rework_with_feedback",
     "validation_failure": "rework_by_gate_result",
+    "dir_drift": "rework_with_feedback",
+    "origin_drift": "rework_with_feedback",
     "unknown_failure": "human_intervention",
 }
 
@@ -38,6 +40,10 @@ SHADOW_DECISIONS = {
 ACTIVE_CLASSES = ("quota_exhausted", "provider_unavailable")
 # 基础设施故障类：不烧 attempt（规格书 §1：attempt 消耗由执行证据决定）
 INFRA_CLASSES = ("quota_exhausted", "provider_unavailable", "bridge_unavailable")
+# 合同执行方向错误类：属「方向错」而非能力/瞬态环境故障，不烧 attempt 预算，
+# 但保留 reworks 返工上限（防空交付无限循环）。与 INFRA_CLASSES 语义不同——
+# 不得并入后者（会误触发 provider 级挂起/退避）。
+EXECUTION_DIRECTION_CLASSES = ("dir_drift", "origin_drift")
 
 # 配置（环境变量可覆盖）
 QUOTA_HOLD_MIN = float(os.environ.get("RECOVERY_QUOTA_HOLD_MIN", "60"))
@@ -70,7 +76,7 @@ CREATE TABLE IF NOT EXISTS failure_records (
     ('quota_exhausted','provider_unavailable','bridge_unavailable','worker_crash',
      'worker_timeout','worker_noncompliance','partial_delivery','validation_failure',
      'validator_failure','repository_failure','integration_conflict','policy_violation',
-     'unknown_failure')),
+     'dir_drift','origin_drift','unknown_failure')),
   confidence         REAL NOT NULL DEFAULT 0.0,
   predicted_class    TEXT,
   final_class        TEXT,                  -- 人工纠偏后回填（离线）
@@ -172,6 +178,33 @@ def migrate_up(conn) -> None:
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}
     if "hold_until" not in cols:
         conn.execute("ALTER TABLE tasks ADD COLUMN hold_until TEXT")
+    # DRIFT-CLASS-20261215：老库 failure_records 的 CHECK 约束未含
+    # dir_drift/origin_drift，插入即 CHECK 违例。存在旧表且 SQL 未含新类时
+    # 重建表（列结构不变，仅扩 CHECK 枚举），历史行原样搬迁。
+    _row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table'"
+                        " AND name='failure_records'").fetchone()
+    if _row and _row[0] and "'dir_drift'" not in (_row[0] or ""):
+        old_cols = [r[1] for r in conn.execute(
+            "PRAGMA table_info(failure_records)")]
+        if old_cols:  # 已有旧表 → 重建迁移
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = conn.execute("SELECT * FROM failure_records").fetchall()
+                conn.execute("DROP TABLE failure_records")
+                conn.execute(DDL_FAILURE_RECORDS)
+                if rows:
+                    keep = [c for c in old_cols if c in
+                            {r[1] for r in conn.execute(
+                                "PRAGMA table_info(failure_records)")}]
+                    ph = ",".join("?" for _ in keep)
+                    conn.executemany(
+                        f"INSERT INTO failure_records ({','.join(keep)})"
+                        f" VALUES ({ph})",
+                        [[r[c] for c in keep] for r in rows])
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
 
 
 def classify_failure(exit_reason: str | None, evidence_text: str) -> dict:
@@ -324,7 +357,18 @@ class ShadowRecoveryController:
                 if tail:
                     evidence_tails.append(f"[{v['gate']} {v['status']}] {tail}")
             evidence_text = " ".join(evidence_tails)
-            verdict = classify_failure(att["exit_reason"], evidence_text)
+            # DRIFT-CLASS-20261215：dispatch 层对 dir_drift/origin_drift 写的是
+            # artifacts + attempt.failed 事件 payload.reason，exit_reason 恒空。
+            # 权威归因来自事件 payload 的 reason 字段——命中执行方向错则直接用它
+            # 作 failure_class（否则被 classify_failure 误判为 unknown_failure，
+            # retry 侧无法按方向错豁免 attempt 预算）。
+            event_payload = json.loads(ev["payload_json"] or "{}")
+            ev_reason = (event_payload.get("reason") or "").strip()
+            if ev_reason in EXECUTION_DIRECTION_CLASSES:
+                verdict = {"failure_class": ev_reason, "plane": "execution",
+                           "confidence": 0.9}
+            else:
+                verdict = classify_failure(att["exit_reason"], evidence_text)
             payload = {"exit_reason": att["exit_reason"],
                        "validation_tails": evidence_tails}
             self.L.conn.execute(
@@ -404,4 +448,14 @@ def infra_attempt_ids(conn) -> set[str]:
          "(" + ",".join("?" * len(INFRA_CLASSES)) + ")"
          " AND status IN ('active','resolved')")
     return {r["attempt_id"] for r in conn.execute(q, INFRA_CLASSES)}
+
+def execution_direction_attempt_ids(conn) -> set[str]:
+    """被判定为合同执行方向错误（dir_drift/origin_drift）的 attempt。
+
+    方向错不烧 attempt 预算（返工而非能力失败），故从 max_attempts 封顶中
+    排除；但返工次数上限（reworks）另行计算不受影响，防空交付死循环。
+    """
+    q = ("SELECT attempt_id FROM failure_records WHERE failure_class IN "
+         "(" + ",".join("?" * len(EXECUTION_DIRECTION_CLASSES)) + ")")
+    return {r["attempt_id"] for r in conn.execute(q, EXECUTION_DIRECTION_CLASSES)}
 

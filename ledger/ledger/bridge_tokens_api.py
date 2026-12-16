@@ -31,8 +31,7 @@ import hashlib
 import json
 import logging
 import sqlite3
-import urllib.error
-import urllib.request
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -321,6 +320,48 @@ _PROXY_ALLOWED_PREFIXES = (
 )
 _PROXY_ALLOWED_METHODS = ("GET", "POST")
 
+# 桥代理 30s TTL 内存缓存（key=route）：消掉每个代理请求重新查询注册表 + 重新
+# 读桥静态 token 文件。token 轮换后最多 30s 生效（可接受；token:refresh 路径不
+# 走此缓存，轮换动作仍实时读盘比对）。
+_PROXY_CACHE_TTL = 30.0
+_bridge_cache: dict[str, tuple[float, dict]] = {}
+_static_token_cache: dict[str, tuple[float, str]] = {}
+
+# 模块级懒加载 httpx.AsyncClient 单例：keep-alive 连接池（不每请求新建），
+# 30s 超时；桥代理从同步 urllib 阻塞转发改异步转发，不再堵死账本 API 事件循环。
+_http_client = None
+
+
+def _get_http_client():
+    """懒加载 httpx.AsyncClient 单例（keep-alive 连接池，30s 超时）。"""
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        import httpx
+        _http_client = httpx.AsyncClient(timeout=30.0)
+    return _http_client
+
+
+def _get_bridge_cached(conn, route: str) -> dict:
+    """取桥记录（30s TTL，key=route）；缓存按 route 复用，消每请求注册表查询。"""
+    now = time.monotonic()
+    hit = _bridge_cache.get(route)
+    if hit and hit[0] > now:
+        return hit[1]
+    bridge = _bridge_or_404(conn, route)
+    _bridge_cache[route] = (now + _PROXY_CACHE_TTL, bridge)
+    return bridge
+
+
+def _read_bridge_static_token_cached(route: str, bridge: dict) -> str:
+    """取桥静态 token（30s TTL，key=route）；消每请求磁盘读 token 文件。"""
+    now = time.monotonic()
+    hit = _static_token_cache.get(route)
+    if hit and hit[0] > now:
+        return hit[1]
+    token = _read_bridge_static_token(bridge)
+    _static_token_cache[route] = (now + _PROXY_CACHE_TTL, token)
+    return token
+
 
 def _proxy_path_allowed(path: str) -> bool:
     path = "/" + str(path or "").lstrip("/")
@@ -364,7 +405,7 @@ async def bridge_proxy(route: str, path: str, request: Request,
                             detail=f"代理路径不在白名单: {full_path}")
     conn = _registry_conn()
     try:
-        bridge = _bridge_or_404(conn, route)
+        bridge = _get_bridge_cached(conn, route)
         caller_realm = bound_realm_id()
         visible = _proxy_visible_routes(conn, caller_realm)
         if visible is not None and route not in visible:
@@ -376,7 +417,7 @@ async def bridge_proxy(route: str, path: str, request: Request,
         if not base_url:
             raise HTTPException(status_code=503,
                                 detail=f"桥 {route} 无 base_url（未就绪）")
-        token = _read_bridge_static_token(bridge)
+        token = _read_bridge_static_token_cached(route, bridge)
         body = None
         if method == "POST":
             try:
@@ -402,21 +443,25 @@ async def bridge_proxy(route: str, path: str, request: Request,
         # 对 POST 的 Host 白名单（_DEFAULT_HOSTS 必含 localhost）恒过，避免桥
         # extra_hosts 未配自身 tailscale/LAN IP 时 POST 被 403（2026-12-06
         # x1:kimi extra_hosts 缺 100.107.27.96 致 bridge-proxy POST 403 实证）。
-        req = urllib.request.Request(
-            url, method=method,
-            data=json.dumps(body).encode() if body is not None else None,
-            headers={"Authorization": f"Bearer {token}",
-                     "Content-Type": "application/json",
-                     "Host": "localhost"})
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                payload = json.loads(resp.read().decode())
-                status = resp.status
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode()[:500] if exc.fp else str(exc.reason)
-            raise HTTPException(status_code=502,
-                                detail=f"桥 {route} 返回 {exc.code}: {detail}")
+            # httpx.AsyncClient 异步转发（keep-alive 连接池复用，30s 超时）
+            resp = await _get_http_client().request(
+                method, url,
+                content=json.dumps(body).encode() if body is not None else None,
+                headers={"Authorization": f"Bearer {token}",
+                         "Content-Type": "application/json",
+                         "Host": "localhost"})
+            status = resp.status_code
+            if status >= 400:
+                # 与旧 urllib 语义一致：上游 4xx/5xx → 代理 502
+                # "桥 {route} 返回 {code}: {detail}"（detail=上游响应体）
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"桥 {route} 返回 {status}: {resp.text[:500]}")
+            payload = resp.json()
         except Exception as exc:
+            if isinstance(exc, HTTPException):
+                raise
             raise HTTPException(status_code=502,
                                 detail=f"桥 {route} 不可达: "
                                        f"{type(exc).__name__}: {exc}")

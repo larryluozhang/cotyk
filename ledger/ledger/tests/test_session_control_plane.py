@@ -75,6 +75,10 @@ class FakeBridge:
         self.prompts.append((session_id, text))
         self.records[session_id]["busy"] = True
 
+    def find_by_dispatch_id(self, dispatch_id):
+        # dispatch 注册表（桥侧持久幂等索引）——FakeBridge 无注册表，恒未命中
+        return None
+
     def session_info(self, session_id):
         return {"backend": self.backend, "busy": self.records[session_id]["busy"],
                 "persistent_state_valid": True}
