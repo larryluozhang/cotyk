@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.12.12] - 2026-12-18
+
+**P3：Attempt 生命周期状态机 + 结构化进度输出（Devin 式）。**
+
+- `ledger/attempt_lifecycle.py`：8 个生命周期主态（RUNNABLE / AGENT_RUNNING /
+  WAITING_MACHINE / WAITING_HUMAN / WAITING_EXTERNAL / RECOVERY_PENDING /
+  ACCEPTANCE_PENDING / COMPLETED）+ 独立异常终态（CANCELLED / FAILED / LOST），
+  完整迁移矩阵与 `migrate_status(status, wait_kind)` 向后兼容投影。
+- attempts 新增 `lifecycle_state` 与结构化进度列 `current_task / completed_tasks /
+  next_task / waiting_for`；老库幂等 ALTER + 按本次新增列全量回填（不依赖 NULL/''）。
+- 自愈触发器 `attempts_lifecycle_state_sync`：任何直改 `attempts.status` 的写路径
+  （core._transition / session_repository.bind / plan_ops / migrate_session_bindings）
+  都自动重算 `lifecycle_state`，持久化投影与读端实时投影一致（对账零漂移）。
+- 读端 `GET /attempts/{attempt_id}/progress`（`Ledger.get_attempt_progress`）返回
+  status / lifecycle_state / 四个结构化进度字段；`Ledger.set_attempt_progress`
+  在 dispatch 派发与交付路径接线写入。
+- `scripts/audit_lifecycle_parity.py`：对账（--fix）/ 幂等 up（--migrate）/ 回滚（--rollback）。
+  生产库迁移后 attempts=1917 漂移=0。
+- 测试：tests/test_attempt_lifecycle.py 23 项；全量 753 passed（既有基线
+  tests/test_dispatch_e2_2.py::test_dir_drift 除外）。
+
 ## [v0.12.11] - 2026-12-17
 
 **管理台「模型池」页加 Realm 选择器（跨 realm 查看与授权）。**

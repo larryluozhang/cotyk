@@ -534,6 +534,14 @@ class Dispatcher:
             self._defer_session(task_id, allocation)
             return
         first_dispatch = self.session_allocator.bind_attempt(allocation, att, contract)
+        # P3 结构化进度（Devin 式）：派发（claim/launch）即写入 structured 字段，
+        # 外部可查当前在做什么，不靠最终自然语言回复判断进展。幂等——同一
+        # attempt 重复 bind（续派/reuse）只覆盖写一次语义一致。
+        self.L.set_attempt_progress(
+            aid, current_task="dispatch/launch",
+            next_task="agent execution",
+            waiting_for="agent running",
+            actor="dispatcher")
         route_key = json.loads(
             allocation.binding["resolved_target_json"])["route_key"]
         bridge = (route_targets.bridge_for(self.bridges, route_key)
@@ -1392,6 +1400,13 @@ class Dispatcher:
                 self.notify(f"🔴 任务 {tid[:8]} 空交付（分支无新提交）："
                             f"已返工重派，要求实际改动")
             return
+        # P3 结构化进度（Devin 式）：交付（submit/complete）写入完成态，
+        # completed_tasks 记录交付产物事实，外部可按结构化字段确认交付。
+        self.L.set_attempt_progress(
+            aid, current_task="",
+            next_task="acceptance gate",
+            waiting_for="acceptance_pending",
+            actor="dispatcher")
         self._sa(aid, "completed", actor_type="dispatcher")
         # G15-LLM-A：stale attempt 被 recover() 重交付检测复活收卷时，把收卷
         # tip 写回 attempts.exit_reason（rescued_head），重复 recover() 不重复

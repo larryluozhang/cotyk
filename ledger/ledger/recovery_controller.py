@@ -174,9 +174,19 @@ class RecoveryController:
 
     def set_wait_kind(self, attempt_id: str, wait_kind: str) -> None:
         assert wait_kind in WAIT_KINDS, f"非法 wait_kind: {wait_kind}"
+        # P3 生命周期投影同步：wait_kind 变化会影响 AGENT_RUNNING 的 WAITING_*
+        # 细分，故一并重算 lifecycle_state，避免持久化投影列滞后读端实时投影。
+        row = self.L.conn.execute(
+            "SELECT status FROM attempts WHERE attempt_id=?",
+            (attempt_id,)).fetchone()
+        if row is None:
+            return
+        from ledger.attempt_lifecycle import migrate_status as _lc_migrate
         self.L.conn.execute(
-            "UPDATE attempts SET wait_kind=? WHERE attempt_id=?",
-            (wait_kind, attempt_id))
+            "UPDATE attempts SET wait_kind=?, lifecycle_state=?"
+            " WHERE attempt_id=?",
+            (wait_kind,
+             _lc_migrate(row["status"], wait_kind), attempt_id))
 
     def wait_kind_of(self, attempt_id: str) -> str:
         row = self.L.conn.execute(

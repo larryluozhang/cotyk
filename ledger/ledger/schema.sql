@@ -100,6 +100,13 @@ CREATE TABLE IF NOT EXISTS attempts (
   process_start_time   TEXT,
   started_at           TEXT,
   finished_at          TEXT,
+  -- P3 Attempt 生命周期状态机升级：新生命周期视图列 + 结构化进度列
+  -- （Devin 式，外部可查，不靠最终自然语言回复判断进展）。
+  lifecycle_state      TEXT NOT NULL DEFAULT 'RUNNABLE',
+  current_task         TEXT NOT NULL DEFAULT '',
+  completed_tasks      TEXT NOT NULL DEFAULT '[]',
+  next_task            TEXT NOT NULL DEFAULT '',
+  waiting_for          TEXT NOT NULL DEFAULT '',
   created_at           TEXT NOT NULL,
   updated_at           TEXT NOT NULL,
   UNIQUE (task_id, attempt_no)
@@ -321,3 +328,41 @@ CREATE TABLE IF NOT EXISTS verifier_llm_config (
 );
 CREATE INDEX IF NOT EXISTS idx_verifier_cfg_lookup
   ON verifier_llm_config (realm_id, scope, gate, risk_tier, version);
+
+-- P3 Attempt 生命周期旁路列自愈触发器（backlog/p3-attempt-statemachine）：
+-- 任何写路径直改 attempts.status（bind_attempt / plan_ops / migrate_session_
+-- bindings / core._transition 等）都会触发本触发器，用 NEW.status + NEW.wait_kind
+-- 重算 lifecycle_state，保证持久化投影列与读端实时投影一致，对账零漂移。
+-- wait_kind 细分仅对 running 生效；wait_kind 单独变化由 set_wait_kind 显式重算。
+CREATE TRIGGER IF NOT EXISTS attempts_lifecycle_state_sync
+AFTER UPDATE OF status ON attempts
+FOR EACH ROW
+WHEN NEW.lifecycle_state IS NOT
+     (CASE
+        WHEN NEW.status IN ('created','launching') THEN 'RUNNABLE'
+        WHEN NEW.status='running' AND NEW.wait_kind='WAIT_MACHINE' THEN 'WAITING_MACHINE'
+        WHEN NEW.status='running' AND NEW.wait_kind='WAIT_HUMAN' THEN 'WAITING_HUMAN'
+        WHEN NEW.status='running' AND NEW.wait_kind='WAIT_EXTERNAL' THEN 'WAITING_EXTERNAL'
+        WHEN NEW.status='running' THEN 'AGENT_RUNNING'
+        WHEN NEW.status IN ('suspected','lost','cancelled_with_recovery_required')
+          THEN 'RECOVERY_PENDING'
+        WHEN NEW.status='completed' THEN 'COMPLETED'
+        WHEN NEW.status IN ('failed','stale') THEN 'FAILED'
+        WHEN NEW.status IN ('cancel_requested','cancelled') THEN 'CANCELLED'
+        ELSE 'RUNNABLE'
+      END)
+BEGIN
+  UPDATE attempts SET lifecycle_state = CASE
+    WHEN NEW.status IN ('created','launching') THEN 'RUNNABLE'
+    WHEN NEW.status='running' AND NEW.wait_kind='WAIT_MACHINE' THEN 'WAITING_MACHINE'
+    WHEN NEW.status='running' AND NEW.wait_kind='WAIT_HUMAN' THEN 'WAITING_HUMAN'
+    WHEN NEW.status='running' AND NEW.wait_kind='WAIT_EXTERNAL' THEN 'WAITING_EXTERNAL'
+    WHEN NEW.status='running' THEN 'AGENT_RUNNING'
+    WHEN NEW.status IN ('suspected','lost','cancelled_with_recovery_required')
+      THEN 'RECOVERY_PENDING'
+    WHEN NEW.status='completed' THEN 'COMPLETED'
+    WHEN NEW.status IN ('failed','stale') THEN 'FAILED'
+    WHEN NEW.status IN ('cancel_requested','cancelled') THEN 'CANCELLED'
+    ELSE 'RUNNABLE'
+  END WHERE attempt_id=NEW.attempt_id;
+END;

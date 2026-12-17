@@ -87,6 +87,7 @@ class CycleError(LedgerError):
 # （ATTEMPT_TERMINAL_STATES），此处仅做 frozenset 适配，禁止维护副本。
 from .session_policy import ATTEMPT_TERMINAL_STATES as _TERMINAL_TUPLE
 _ATTEMPT_TERMINAL_STATES = frozenset(_TERMINAL_TUPLE)
+from .attempt_lifecycle import RUNNABLE as _LC_RUNNABLE
 
 
 class PreflightRejected(LedgerError):
@@ -155,6 +156,82 @@ class Ledger:
                     f"ALTER TABLE attempts ADD COLUMN {_col} TEXT")
             except sqlite3.OperationalError:
                 pass  # 列已存在（重复迁移幂等）
+        # P3 Attempt 生命周期状态机升级（backlog/p3-attempt-statemachine）：
+        # lifecycle_state=新生命周期视图列（RUNNABLE/AGENT_RUNNING/...）；
+        # 结构化进度列（Devin 式）——current_task/completed_tasks/next_task/
+        # waiting_for 外部可查，不靠最终自然语言回复判断进展。
+        # 幂等 ALTER；新行带 DEFAULT（与 schema.sql NOT NULL DEFAULT 对齐，
+        # 防 ALTER 老库漏 DEFAULT 致新行 lifecycle_state=NULL 产生对账漂移）。
+        # 注意：NOT NULL DEFAULT 会把存量行全填默认值（RUNNABLE/''/[]），
+        # 因此回填不能依赖 NULL/''（否则一条也选不中→全库漂移）。改法：
+        # 记录本次实际新增的列；若 lifecycle_state 是本次新增，则对全部存量行
+        # 按 migrate_status(status, wait_kind) 重写一遍（覆盖默认 RUNNABLE）。
+        _before = {r["name"] for r in self.conn.execute(
+            "PRAGMA table_info(attempts)").fetchall()}
+        for _col, _default in (
+                ("lifecycle_state", "'RUNNABLE'"),
+                ("current_task", "''"),
+                ("completed_tasks", "'[]'"),
+                ("next_task", "''"),
+                ("waiting_for", "''")):
+            if _col in _before:
+                continue
+            self.conn.execute(
+                f"ALTER TABLE attempts ADD COLUMN {_col} TEXT"
+                f" NOT NULL DEFAULT {_default}")
+        from ledger.attempt_lifecycle import migrate_status as _lc_migrate
+        if "lifecycle_state" not in _before:
+            _rows = self.conn.execute(
+                "SELECT attempt_id, status, wait_kind FROM attempts").fetchall()
+            for _r in _rows:
+                self.conn.execute(
+                    "UPDATE attempts SET lifecycle_state=?"
+                    " WHERE attempt_id=?",
+                    (_lc_migrate(_r["status"], _r["wait_kind"] or "UNKNOWN"),
+                     _r["attempt_id"]))
+        # P3 自愈触发器：任何写路径直改 attempts.status（bind_attempt /
+        # plan_ops / migrate_session_bindings / 本模块 _transition 等）都用
+        # NEW.status + NEW.wait_kind 重算 lifecycle_state，保证持久化投影列
+        # 与读端实时投影一致（对账零漂移），不依赖各写点显式同步。
+        # 与 schema.sql 同款；老库迁移补建（幂等）。
+        self.conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS attempts_lifecycle_state_sync"
+            " AFTER UPDATE OF status ON attempts FOR EACH ROW"
+            " WHEN NEW.lifecycle_state IS NOT"
+            " (CASE"
+            "   WHEN NEW.status IN ('created','launching') THEN 'RUNNABLE'"
+            "   WHEN NEW.status='running' AND NEW.wait_kind='WAIT_MACHINE'"
+            "     THEN 'WAITING_MACHINE'"
+            "   WHEN NEW.status='running' AND NEW.wait_kind='WAIT_HUMAN'"
+            "     THEN 'WAITING_HUMAN'"
+            "   WHEN NEW.status='running' AND NEW.wait_kind='WAIT_EXTERNAL'"
+            "     THEN 'WAITING_EXTERNAL'"
+            "   WHEN NEW.status='running' THEN 'AGENT_RUNNING'"
+            "   WHEN NEW.status IN ('suspected','lost',"
+            "     'cancelled_with_recovery_required') THEN 'RECOVERY_PENDING'"
+            "   WHEN NEW.status='completed' THEN 'COMPLETED'"
+            "   WHEN NEW.status IN ('failed','stale') THEN 'FAILED'"
+            "   WHEN NEW.status IN ('cancel_requested','cancelled') THEN 'CANCELLED'"
+            "   ELSE 'RUNNABLE'"
+            "  END)"
+            " BEGIN"
+            "  UPDATE attempts SET lifecycle_state = CASE"
+            "   WHEN NEW.status IN ('created','launching') THEN 'RUNNABLE'"
+            "   WHEN NEW.status='running' AND NEW.wait_kind='WAIT_MACHINE'"
+            "     THEN 'WAITING_MACHINE'"
+            "   WHEN NEW.status='running' AND NEW.wait_kind='WAIT_HUMAN'"
+            "     THEN 'WAITING_HUMAN'"
+            "   WHEN NEW.status='running' AND NEW.wait_kind='WAIT_EXTERNAL'"
+            "     THEN 'WAITING_EXTERNAL'"
+            "   WHEN NEW.status='running' THEN 'AGENT_RUNNING'"
+            "   WHEN NEW.status IN ('suspected','lost',"
+            "     'cancelled_with_recovery_required') THEN 'RECOVERY_PENDING'"
+            "   WHEN NEW.status='completed' THEN 'COMPLETED'"
+            "   WHEN NEW.status IN ('failed','stale') THEN 'FAILED'"
+            "   WHEN NEW.status IN ('cancel_requested','cancelled') THEN 'CANCELLED'"
+            "   ELSE 'RUNNABLE'"
+            "  END WHERE attempt_id=NEW.attempt_id;"
+            " END;")
         # dispatcher_meta：调度器运行期键值存储（stale 扫描增量游标等），
         # 幂等建表，重复跑不炸
         self.conn.execute(
@@ -209,7 +286,8 @@ class Ledger:
             if not in_transaction:
                 c.execute("BEGIN IMMEDIATE")
             try:
-                row = c.execute(f"SELECT status, version FROM {table} "
+                _sel_cols = "status, version" + (", wait_kind" if agg == "attempt" else "")
+                row = c.execute(f"SELECT {_sel_cols} FROM {table} "
                                 f"WHERE {key_col}=?", (key,)).fetchone()
                 if row is None:
                     raise LedgerError(f"{agg} 不存在: {key}")
@@ -223,6 +301,17 @@ class Ledger:
                 if cur.rowcount != 1:
                     raise VersionConflict(f"{agg} {key}: CAS 失败（并发修改）")
                 self._kill_point("after_update")
+                # P3 生命周期投影同步：attempt 落新 status 时，把 lifecycle_state
+                # 投影列一并更新为 migrate_status(status, wait_kind)——与读端
+                # get_attempt_progress 的实时投影保持一致，避免持久化列长期停留在
+                # 初始化回填值（attempt 从 RUNNABLE 走到 completed 后仍停在初始态）。
+                # 与状态 UPDATE 同事务，任一失败整体回滚。
+                if agg == "attempt":
+                    from ledger.attempt_lifecycle import migrate_status as _lc_migrate
+                    c.execute(
+                        "UPDATE attempts SET lifecycle_state=?"
+                        " WHERE attempt_id=?",
+                        (_lc_migrate(to, row["wait_kind"] or "UNKNOWN"), key))
                 # R2：事件版本走 aggregate_heads 统一协议（INSERT...ON CONFLICT
                 # DO UPDATE RETURNING），与 CAS version 列彻底分离；旧 MAX+1
                 # 双轨制曾致 allocator 撞 UNIQUE 全调度停摆（2026-11-24 实证）。
@@ -560,11 +649,11 @@ class Ledger:
                     "INSERT INTO attempts (attempt_id, task_id, attempt_no,"
                     " supersedes_attempt_id, backend, contract_hash,"
                     " dependency_snapshot, dispatch_id, version, created_at,"
-                    " updated_at, requested_model, resolved_model)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " updated_at, requested_model, resolved_model, lifecycle_state)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (aid, task_id, no, supersedes_attempt_id, backend,
                      t["contract_hash"], snap, dispatch_id, 1, now, now,
-                     requested_model, resolved_model))
+                     requested_model, resolved_model, _LC_RUNNABLE))
                 # R2.5：版本走统一 writer（heads upsert RETURNING）
                 from ledger import event_writer as _event_writer
                 _event_writer.insert_event(
@@ -654,10 +743,10 @@ class Ledger:
                         " supersedes_attempt_id, parent_attempt_id,"
                         " recovery_reason, backend, contract_hash,"
                         " dependency_snapshot, dispatch_id, version, created_at,"
-                        " updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        " updated_at, lifecycle_state) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (aid, tid, no, parent_attempt_id, parent_attempt_id,
                          recovery_reason, parent["backend"], t["contract_hash"],
-                         snap, f"{tid}:r{no}", 1, now, now))
+                         snap, f"{tid}:r{no}", 1, now, now, _LC_RUNNABLE))
                 except sqlite3.IntegrityError as error:
                     # uq_task_active_attempt / dispatch_id UNIQUE 撞车 =
                     # 预期并发竞争结果，翻译成 ActiveAttemptConflict（不冒泡
@@ -689,6 +778,63 @@ class Ledger:
             "SELECT * FROM attempts WHERE task_id=? ORDER BY attempt_no DESC"
             " LIMIT 1", (task_id,)).fetchone()
         return dict(r) if r else {}
+
+    def set_attempt_progress(self, attempt_id: str, *,
+                             current_task: str = "",
+                             completed_tasks: list | None = None,
+                             next_task: str = "",
+                             waiting_for: str = "",
+                             actor: str = "dispatcher") -> bool:
+        """P3 结构化进度写入方（Devin 式）。
+
+        派发/交付时更新 current_task/completed_tasks/next_task/waiting_for，
+        completed_tasks 以 JSON 数组落库。attempt 不存在则抛错。
+        """
+        self.conn.execute(
+            "UPDATE attempts SET current_task=?, completed_tasks=?,"
+            " next_task=?, waiting_for=?, updated_at=?"
+            " WHERE attempt_id=?",
+            (current_task, json.dumps(completed_tasks or [], ensure_ascii=False),
+             next_task, waiting_for, _now(), attempt_id))
+        from ledger import event_writer as _event_writer
+        _event_writer.insert_event(
+            self.conn, "attempt", attempt_id, "attempt.progress",
+            actor_type=actor, occurred_at=_now(), recorded_at=_now(),
+            payload={"current_task": current_task,
+                     "completed_tasks": completed_tasks or [],
+                     "next_task": next_task, "waiting_for": waiting_for})
+        return True
+
+    def get_attempt_progress(self, attempt_id: str) -> dict:
+        """P3 Attempt 结构化进度（Devin 式）。
+
+        返回 status/current_task/completed_tasks/next_task/waiting_for +
+        生命周期视图 lifecycle_state。lifecycle_state 用实时投影
+        （migrate_status(status, wait_kind)），不依赖持久化投影列，保证
+        外部看到的状态始终与底层 status/wait_kind 一致。
+        """
+        from ledger.attempt_lifecycle import migrate_status
+        r = self.conn.execute("SELECT * FROM attempts WHERE attempt_id=?",
+                              (attempt_id,)).fetchone()
+        if r is None:
+            return {}
+        row = dict(r)
+        completed = row.get("completed_tasks") or "[]"
+        if isinstance(completed, str):
+            try:
+                completed = json.loads(completed)
+            except Exception:
+                completed = []
+        return {
+            "attempt_id": attempt_id,
+            "status": row.get("status"),
+            "lifecycle_state": migrate_status(row.get("status") or "",
+                                              row.get("wait_kind") or "UNKNOWN"),
+            "current_task": row.get("current_task") or "",
+            "completed_tasks": completed,
+            "next_task": row.get("next_task") or "",
+            "waiting_for": row.get("waiting_for") or "",
+        }
 
     def transition_attempt(self, attempt_id: str, to: str, **kw) -> int:
         return self._transition("attempts", "attempt_id", attempt_id,

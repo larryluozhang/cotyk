@@ -2255,6 +2255,29 @@ def task_action(prefix: str, body: ActionBody,
         ledger.close()
 
 
+@router.get("/attempts/{attempt_id}/progress")
+def attempt_progress(attempt_id: str,
+                     principal: dict = Depends(require_caps('task.read'))) -> dict:
+    """P3 Attempt 结构化进度（Devin 式）。
+
+    返回 status/current_task/completed_tasks/next_task/waiting_for +
+    lifecycle_state——外部可查，不靠最终自然语言回复判断进展。读只读连接。
+    """
+    conn = _connect(_db_path())  # 解析阶段只读
+    try:
+        ledger = Ledger(_db_path())
+        try:
+            progress = ledger.get_attempt_progress(attempt_id)
+        finally:
+            ledger.close()
+    finally:
+        conn.close()
+    if not progress:
+        raise HTTPException(status_code=404,
+                            detail="attempt 不存在")
+    return progress
+
+
 class UpstreamResolvedBody(BaseModel):
     """cancel-cascade-cleanup：owner 直修直合 main 后标记任务「上游已解决」，
     停止自动返工循环（reject→自动派 attempt→过时 MR→再拒 无限循环）。"""
