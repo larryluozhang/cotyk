@@ -26,7 +26,17 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（uvicorn :9102） | 本机 launchd `com.cherrot.kimi-bridge`；146 systemd-user 多实例；零刻/beelink 亦有 | **v1.7.7**（但 `/api/v1/version` 仍报 1.0.0，BACKLOG B1） |
 | 客户端 桌面 | 同一仓 `kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop` | 用户 Mac 装机 | **v1.1.26**（ef382ba）★ 本地落后 origin 4 提交 |
 | 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.33(76)**（dc59ed9） |
-| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | `0210fc3c`，`.snapshot-versions`：ledger v0.12.11 / bridge 1.7.7 |
+| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | `0210fc3c`（后陆续 sync 到 ledger v0.12.13），`.snapshot-versions` |
+
+**其他仓 HANDOFF 索引**（各自独立会话 cwd 时，向上找不到本文件，看这里）：
+- `~/kimi-desktop`（macOS 客户端开发仓，origin=100.111.255.71 `git-repos/kimi-mobile-macos.git`，HEAD 1.1.26）：**开发正源**，无自行 HANDOFF，参考本文件 §1/§4。
+- `~/kimi-mobile-app`（Android 客户端开发仓，github `kimi-mobile-android`，HEAD 1.1.33(76)）：**开发正源**，无自行 HANDOFF，参考本文件。
+- `~/kimi-ios`（iOS 客户端开发仓，origin=100.111.255.71 `git-repos/kimi-mobile-ios.git`，1.1.10）：独立，参考本文件。
+- `~/cotyk-bridge`（桥开发仓，github `cotyk-bridge`，1.7.7）：**开发正源**，无 HANDOFF，坑见本文件 §7。
+- `~/cotyk-registry`（联邦目录服务，github `cotyk-registry`）。
+- `~/task-ledger`（服务端本机工作副本；**部署正源在 146** 的 `~/task-ledger`，本机 HEAD 可能落后）。
+- `~/design-system`（UI 视觉规范，`~/design-system/UI-视觉规范-v1.0.md`）。
+- **伞仓 `~/cotyk/macos|android|ios` 是旧快照**（macos 1.1.24 / android 1.1.27 / ios 旧），落后于三个客户端仓，别当开发源——客户端改动在独立仓做，伞仓只按发版同步。其他项目（browserd、dianxiaoxia-dev、kblite、merchant-desktop、pptm 等）与 COTYK 无关，不在此索引。
 
 ## 2. 架构一句话
 
