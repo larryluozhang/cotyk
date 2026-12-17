@@ -78,6 +78,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 - 146 上旧入口 `deck` 已废弃，一律 `ssh 146`。
 - 客户端与桥的「worktree」是两套东西：Kimi Code 自带 `~/.kimi-code/worktrees/<encodeWorkDirKey(repo)>/`（会话级，managed）；桥的 `~/.kimi-bridge/worktrees/<wsid>`（任务级，分支 `bridge/<wsid>`）。
 - MemOS token：`~/.claude/mcp/.memos_token`，地址 `http://192.168.2.146:8000`（备用 `100.111.255.71:8000`），cube `daike-user,shared,daike`。
+- 交接文档自动注入只在 Kimi Code / Claude Code / Codex 成立（`memos-sync.mjs` 在 SessionStart/UserPromptSubmit 从 cwd 向上找 `HANDOFF.md` 注入，到 `$HOME` 或 `/` 为止，`MEMOS_HANDOFF=off` 关闭）。**T3 Code 不支持**：它没有 hook 注入，server 只注入内置模板；它的 handoff 是会话级 ContextHandoff（线程历史压缩 16k token 注入下次 provider 调用）和跨机线程迁移，跨线程要靠手动 `@file` 或 provider 自己的 AGENTS.md（2026-12-17 子代理调研，快照 `/private/tmp/t3-review-notes/t3code`）。
 
 ## 8. MemOS 现状（2026-12-17 盘点）
 
