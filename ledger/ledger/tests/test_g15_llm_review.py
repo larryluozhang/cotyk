@@ -7,6 +7,9 @@
 4. LLM 失败（fail-closed）→ ESCALATE_HUMAN 转人工，绝不静默放行
 5. 幂等：同一 MR 的 LLM 复核只调一次（llm_g15_judge 存在即跳过）
 
+还覆盖：一审结合合同验收判据逐条判断（extract_acceptance_criteria
++ build_review_prompt 【合同验收判据】 + ACCEPTANCE 解析 + REJECT/OBJECTIVE_GAP 路径)
+
 e2e 用本地临时 git 仓（远端目录当 origin），真实走 candidate→merge 管道。
 
 运行：cd task-ledger && PYTHONPATH=. python3 -m pytest ledger/tests/test_g15_llm_review.py -q
@@ -24,8 +27,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from ledger import Ledger
 from ledger.change_risk import ensure_pipeline_schema
-from ledger.g15_llm_review import (DIFF_MAX_CHARS, build_review_prompt,
-                                   llm_tier_for, parse_verdict, run_llm_judge)
+from ledger.g15_llm_review import (ACCEPTANCE_MAX_CHARS, DIFF_MAX_CHARS,
+                                   build_review_prompt,
+                                   extract_acceptance_criteria,
+                                   llm_review_card, llm_tier_for,
+                                   parse_acceptance_coverage,
+                                   parse_verdict, run_llm_judge)
 from ledger.change_risk import (FULL_DIFF_EXCLUDE, FULL_DIFF_MAX_CHARS,
                                 collect_full_diff)
 from ledger.merge_gate import MergeGate
@@ -98,7 +105,136 @@ class PureFnTest(unittest.TestCase):
         p = build_review_prompt(mr, report, data)
         self.assertIn("【diff 全量】", p)
         self.assertIn("+new", p)
-        self.assertNotIn("未提供", p)
+        self.assertNotIn("未提供——", p)
+
+
+    def test_extract_acceptance_criteria_field(self):
+        """合同 acceptance_criteria 字段直接取用（字符串/列表）。"""
+        self.assertEqual(
+            extract_acceptance_criteria({"acceptance_criteria": "A1: 迁移有 DEFAULT"}),
+            "A1: 迁移有 DEFAULT")
+        lst = ["A1 迁移有 DEFAULT", "A2 全量 diff 入库"]
+        self.assertEqual(extract_acceptance_criteria({"acceptance_criteria": lst}),
+                         "A1 迁移有 DEFAULT\nA2 全量 diff 入库")
+
+    def test_extract_acceptance_criteria_markdown_section(self):
+        """从 prompt 的 ## 验收 markdown 小节提取，至下一同级标题截止。"""
+        prompt = ("# 目标\n造迁移\n\n## 验收\n- A1 迁移有 DEFAULT\n"
+                  "- A2 对账脚本无漂移\n\n## 其他\n无关内容")
+        out = extract_acceptance_criteria({"prompt": prompt})
+        self.assertIn("A1 迁移有 DEFAULT", out)
+        self.assertIn("A2 对账脚本无漂移", out)
+        self.assertNotIn("无关内容", out)
+
+    def test_extract_acceptance_criteria_absent_returns_empty(self):
+        """两者皆无 → 空串。"""
+        self.assertEqual(extract_acceptance_criteria({}), "")
+        self.assertEqual(extract_acceptance_criteria({"prompt": "no acceptance"}),
+                         "")
+        self.assertEqual(extract_acceptance_criteria(None), "")
+
+    def test_extract_acceptance_criteria_truncates(self):
+        """超长截断并标注 …（截断）。"""
+        long = "A" * (ACCEPTANCE_MAX_CHARS + 100)
+        out = extract_acceptance_criteria({"acceptance_criteria": long})
+        self.assertEqual(len(out), ACCEPTANCE_MAX_CHARS + len("\n…（截断）"))
+        self.assertTrue(out.endswith("…（截断）"))
+
+    def test_build_prompt_includes_acceptance_section(self):
+        """build_review_prompt 带上【合同验收判据】及验收文本。"""
+        mr = {"merge_request_id": "mr" + "0" * 30, "task_id": "t" * 32,
+              "target_branch": "main", "target_base_sha": "b" * 40,
+              "head_sha": "h" * 40}
+        report = {"tier": "low", "blocking": False, "hits": []}
+        data = {"files": [], "diff_text": "",
+                "acceptance": "验收A: 迁移有 DEFAULT"}
+        p = build_review_prompt(mr, report, data)
+        self.assertIn("【合同验收判据】", p)
+        self.assertIn("验收A: 迁移有 DEFAULT", p)
+        self.assertNotIn("（未提供）", p)
+
+    def test_build_prompt_acceptance_not_provided_marked(self):
+        """未提供验收判据时明确标注（未提供），不静默省略。"""
+        mr = {"merge_request_id": "mr" + "0" * 30, "task_id": "t" * 32,
+              "target_branch": "main", "target_base_sha": "b" * 40,
+              "head_sha": "h" * 40}
+        report = {"tier": "low", "blocking": False, "hits": []}
+        data = {"files": [], "diff_text": ""}
+        p = build_review_prompt(mr, report, data)
+        self.assertIn("【合同验收判据】（未提供）", p)
+
+    def test_parse_acceptance_coverage(self):
+        """ACCEPTANCE: 行解析成逐项覆盖判断；非法/缺失返回 []。"""
+        text = ("VERDICT: REJECT\nREJECTION_CLASS: OBJECTIVE_GAP\n"
+                "ACCEPTANCE: [{\"item\": \"迁移 DEFAULT\", \"status\": \"missing\"}]")
+        cov = parse_acceptance_coverage(text)
+        self.assertEqual(cov, [{"item": "迁移 DEFAULT", "status": "missing"}])
+        self.assertEqual(parse_acceptance_coverage("no acceptance line"), [])
+        self.assertEqual(parse_acceptance_coverage("ACCEPTANCE: []"), [])
+        self.assertEqual(parse_acceptance_coverage(""), [])
+
+    def test_rejection_class_parsing(self):
+        """REJECTION_CLASS 经 run_llm_judge 落入返回值。"""
+        class _R:
+            def __init__(self, text):
+                self.ok = True
+                self.text = text
+                self.model_id = "m"
+                self.reason = None
+                self.attempt_log = []
+        class _Router:
+            def route(self, prompt, system=None, risk_tier=None, **kw):
+                return _R("VERDICT: REJECT\nREJECTION_CLASS: OBJECTIVE_GAP\n"
+                          "REASON: 迁移无 DEFAULT\nACCEPTANCE: []")
+        mr = {"merge_request_id": "mr" + "0" * 30, "task_id": "t" * 32,
+              "target_branch": "main", "target_base_sha": "b" * 40,
+              "head_sha": "h" * 40}
+        out = run_llm_judge(None, mr, {"tier": "high"},
+                            {"files": [], "diff_text": ""}, router=_Router())
+        self.assertEqual(out["verdict"], "REJECT")
+        self.assertEqual(out["rejection_class"], "OBJECTIVE_GAP")
+        self.assertEqual(out["acceptance_coverage"], [])
+
+
+    def test_build_second_pass_prompt_carries_acceptance(self):
+        """二审重建 prompt 带上合同验收判据。"""
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        gj.ensure_g15_jobs_schema(conn)
+        job_id = gj.enqueue(
+            conn, "mr" + "1" * 30, "t" * 32,
+            head_sha="h" * 40, diff_text="+def hello():",
+            objective="obj", risk_report={"tier": "high"},
+            prompt_json={"first_pass": {"model_id": "m", "verdict": "APPROVE"},
+                         "acceptance": "验收A: 迁移必须带 DEFAULT"},
+            files=[("ledger/a.py", "M")], file_list=["ledger/a.py"],
+            binary_list=[], tier="high",
+            policy_version=gj.G15_POLICY_VERSION)
+        self.assertIsNotNone(job_id)
+        job = dict(conn.execute("SELECT * FROM g15_jobs WHERE g15_job_id=?",
+                                (job_id,)).fetchone())
+        prompt = gj.build_second_pass_prompt(job)
+        self.assertIn("【合同验收判据】", prompt)
+        self.assertIn("验收A: 迁移必须带 DEFAULT", prompt)
+
+    def test_build_second_pass_prompt_marks_acceptance_absent(self):
+        """未提供验收判据时二审 prompt 明确标注。"""
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        gj.ensure_g15_jobs_schema(conn)
+        job_id = gj.enqueue(
+            conn, "mr" + "2" * 30, "t" * 32,
+            head_sha="h" * 40, diff_text="+x",
+            objective="obj", risk_report={"tier": "high"},
+            prompt_json={"first_pass": {"model_id": "m", "verdict": "APPROVE"}},
+            files=[("a.py", "M")], file_list=["a.py"],
+            binary_list=[], tier="high",
+            policy_version=gj.G15_POLICY_VERSION)
+        self.assertIsNotNone(job_id)
+        job = dict(conn.execute("SELECT * FROM g15_jobs WHERE g15_job_id=?",
+                                (job_id,)).fetchone())
+        prompt = gj.build_second_pass_prompt(job)
+        self.assertIn("【合同验收判据】（未提供）", prompt)
 
 
 # ---------- mock router ----------
@@ -134,8 +270,14 @@ def _approve(text="VERDICT: APPROVE\nREASON: 七项全过且无红线"):
     return _FakeResult(True, text=text)
 
 
-def _reject(reason="越界写入 etc/passwd"):
-    return _FakeResult(True, text=f"VERDICT: REJECT\nREASON: {reason}")
+def _reject(reason="越界写入 etc/passwd", cls=None, acc=None):
+    lines = ["VERDICT: REJECT", f"REASON: {reason}"]
+    if cls:
+        lines.append(f"REJECTION_CLASS: {cls}")
+    if acc is not None:
+        import json as _json
+        lines.append("ACCEPTANCE: " + _json.dumps(acc, ensure_ascii=False))
+    return _FakeResult(True, text="\n".join(lines))
 
 
 def _failing():
@@ -212,10 +354,12 @@ class G15LlmReviewE2E(unittest.TestCase):
         self.tmp.cleanup()
 
     # -- 建 task/attempt/MR 并调 _run_g15 --
-    def _make_mr(self, tier):
+    def _make_mr(self, tier, contract_extra=None):
         """按 tier 取对应 head_sha（真实 analyze 路径）。"""
-        contract = json.dumps({"repo": self.repo, "host": "local",
-                               "prompt": "p", "target_branch": "main"})
+        base = {"repo": self.repo, "host": "local",
+                "prompt": "p", "target_branch": "main"}
+        base.update(contract_extra or {})
+        contract = json.dumps(base)
         t = self.L.create_task(f"G15-LLM {tier} 任务", contract)
         self.L.transition_task(t, "pending", actor_type="planner")
         aid = self.L.create_attempt(t, dispatch_id=f"{t}:a1")
@@ -368,6 +512,29 @@ class G15LlmReviewE2E(unittest.TestCase):
         self.assertEqual(self.L.get_task(t)["status"], "merged")
 
     # ---------- 路径 4：LLM 失败 fail-closed → ESCALATE_HUMAN ----------
+    def test_acceptance_gap_reject_objective_gap_and_card(self):
+        """一审：物资验收判据 + diff 缺项 + REJECT/OBJECTIVE_GAP。
+        验证 parse 出 verdict=REJECT、rejection_class=OBJECTIVE_GAP、
+        acceptance_coverage 解析成功，并透出到 llm_review_card。"""
+        t, aid, mr_id = self._make_mr(
+            "critical", {"acceptance_criteria": [
+                "迁移路径必须带 DEFAULT",
+                "新建 attempt 时 lifecycle_state 不落 NULL"]})
+        router = FakeRouter([(_reject(
+            "迁移没写 DEFAULT，对应第一条验收判据缺失",
+            cls="OBJECTIVE_GAP", acc=[
+                {"item": "迁移 DEFAULT", "status": "missing"},
+                {"item": "lifecycle_state", "status": "covered"}]), "low")])
+        self._run_g15_with(mr_id, router)
+        judge = self._decisions(mr_id, "llm_g15_judge")
+        self.assertEqual(judge[0]["verdict"], "REJECT")
+        self.assertEqual(judge[0]["rejection_class"], "OBJECTIVE_GAP")
+        self.assertEqual(judge[0]["acceptance_coverage"], [
+            {"item": "迁移 DEFAULT", "status": "missing"},
+            {"item": "lifecycle_state", "status": "covered"}])
+        card = llm_review_card(judge[0])
+        self.assertEqual(card["acceptance_coverage"], judge[0]["acceptance_coverage"])
+
     def test_llm_failure_fail_closed_escalate_human(self):
         _, _, mr_id = self._make_mr("high")
         router = FakeRouter([(_failing(), "high")])
@@ -430,7 +597,7 @@ class G15LlmReviewE2E(unittest.TestCase):
         prompt = router.prompts[0]
         self.assertIn("【diff 全量】", prompt)
         self.assertIn("def pay(): pass", prompt)      # payment.py 正文
-        self.assertNotIn("未提供", prompt)
+        self.assertNotIn("未提供——", prompt)
 
     def test_high_judge_prompt_marks_truncation(self):
         """截断路径断言 prompt 标注 truncated/截断。"""
@@ -604,7 +771,7 @@ class EvidenceDegradedGateTest(G15LlmReviewE2E):
         self.assertFalse(cont2, f"notices={self._notices}")
         self.assertEqual(router.calls, 1, "恢复后必须送审")
         self.assertIn("【diff 全量】", router.prompts[0])
-        self.assertNotIn("未提供", router.prompts[0])
+        self.assertNotIn("未提供——", router.prompts[0])
         self.assertIn("def pay", router.prompts[0])     # 全量正文在 prompt 里
         mr = self._mr(mr_id)
         self.assertEqual(mr["g15_status"], "blocked")   # 等异步二审

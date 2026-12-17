@@ -30,15 +30,83 @@ DECISION_AUTO = "llm_auto_merge"
 DIFF_MAX_CHARS = 6000        # diff 摘要截断上限（防撑爆 prompt）
 FILELIST_MAX = 50            # 文件清单截断上限
 REASON_MAX_CHARS = 500       # 理由落库截断上限
+ACCEPTANCE_MAX_CHARS = 2000  # 合同验收判据进 prompt 的长度上限
 
 _VERDICT_RE = re.compile(r"VERDICT\s*:\s*(APPROVE|REJECT)", re.IGNORECASE)
+_REJECTION_CLASS_RE = re.compile(r"REJECTION_CLASS\s*:\s*(\S+)", re.IGNORECASE)
+_ACCEPTANCE_RE = re.compile(r"ACCEPTANCE\s*:\s*(.+)", re.IGNORECASE)
+_ACCEPTANCE_HEADING_RE = re.compile(
+    r"^(#{1,3})\s*(验收|验收标准|验收（|Acceptance)", re.IGNORECASE)
 
 _SYSTEM_PROMPT_PATH = (Path(__file__).resolve().parent / "prompts"
-                       / "g15_recovery_judge_system.txt")
+                       / "g15_first_pass_system.txt")
 
 
 def load_system_prompt() -> str:
     return _SYSTEM_PROMPT_PATH.read_text(encoding="utf-8")
+
+
+def extract_acceptance_criteria(contract: dict) -> str:
+    """从任务合同提取验收判据文本。
+
+    1. contract["acceptance_criteria"]（字符串或字符串列表）→ 直接规范化；
+    2. 否则从 contract["prompt"] 的 markdown 小节（标题含 验收/验收标准/
+       验收（/Acceptance，#/##/### 开头，至下一同级或更高级标题或文末）提取；
+    3. 两者皆无 → 返回空串。
+    输出有长度上限（ACCEPTANCE_MAX_CHARS），超限截断并标注 …（截断）。
+    """
+    contract = contract or {}
+    if "acceptance_criteria" in contract:
+        text = _format_acceptance(contract["acceptance_criteria"]).strip()
+        if text:
+            return _truncate_acceptance(text)
+    prompt = contract.get("prompt") or ""
+    if prompt:
+        text = _extract_markdown_section(prompt).strip()
+        if text:
+            return _truncate_acceptance(text)
+    return ""
+
+
+def _format_acceptance(value) -> str:
+    """把 acceptance_criteria 字段值规范成文本（字符串/列表/dict 结构）。"""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (list, tuple)):
+        return "\n".join(str(x).strip() for x in value if str(x).strip())
+    if isinstance(value, dict):
+        for k in ("criteria", "acceptance", "items", "checklist"):
+            if k in value:
+                return _format_acceptance(value[k])
+        return json.dumps(value, ensure_ascii=False)
+    return ""
+
+
+def _extract_markdown_section(prompt: str) -> str:
+    lines = (prompt or "").splitlines()
+    start = level = None
+    for i, line in enumerate(lines):
+        m = _ACCEPTANCE_HEADING_RE.match(line.strip())
+        if m:
+            start = i
+            level = len(m.group(1))
+            break
+    if start is None:
+        return ""
+    out = []
+    for line in lines[start + 1:]:
+        stripped = line.strip()
+        hm = re.match(r"^(#{1,3})\s+", stripped)
+        if hm and len(hm.group(1)) <= level:
+            break
+        out.append(line)
+    return "\n".join(out)
+
+
+def _truncate_acceptance(text: str) -> str:
+    if len(text) <= ACCEPTANCE_MAX_CHARS:
+        return text
+    return text[:ACCEPTANCE_MAX_CHARS] + "\n…（截断）"
 
 
 def build_review_prompt(mr, report: dict, data: dict) -> str:
@@ -79,11 +147,17 @@ def build_review_prompt(mr, report: dict, data: dict) -> str:
     hit_lines = "\n".join(
         f"  - [{h.get('severity')}] {h.get('check')}: {h.get('detail')}"
         for h in hits) or "  （无命中）"
+    acceptance = (data.get("acceptance") or "").strip()
+    if acceptance:
+        acc_section = f"【合同验收判据】\n{acceptance}\n"
+    else:
+        acc_section = "【合同验收判据】（未提供）\n"
     prompt = (
         f"【MR】{mr['merge_request_id'][:8]}  任务 {mr['task_id'][:8]}\n"
         f"【目标分支】{mr['target_branch']}  "
         f"基线 {mr['target_base_sha'][:12]} → HEAD {mr['head_sha'][:12]}\n"
         f"【风险档位】{report.get('tier')}（blocking={report.get('blocking')}）\n"
+        f"{acc_section}"
         f"【文件清单】（{len(files)} 个）\n{file_list}\n"
         f"【G1.5 扫描命中】\n{hit_lines}\n"
         f"【diff 摘要】\n{diff_text or '（空 diff）'}"
@@ -118,6 +192,35 @@ def parse_verdict(text: str) -> tuple[str | None, str]:
     if not reason:
         reason = (text or "").strip().replace("\n", " ")[:REASON_MAX_CHARS]
     return verdict, reason[:REASON_MAX_CHARS]
+
+
+def parse_acceptance_coverage(text: str) -> list:
+    """容错解析 ACCEPTANCE: 行为逐项覆盖判断列表；失败返回 []（不丢 verdict）。"""
+    if not text:
+        return []
+    m = _ACCEPTANCE_RE.search(text)
+    if not m:
+        return []
+    raw = m.group(1).strip()
+    if not raw or raw.upper() == "[]":
+        return []
+    lb = raw.find("[")
+    rb = raw.rfind("]")
+    if lb != -1 and rb > lb:
+        try:
+            val = json.loads(raw[lb:rb + 1])
+            if isinstance(val, list):
+                return val
+        except json.JSONDecodeError:
+            pass
+    # 回退：逗号拆成 item 摘要（status 缺省 partial）
+    return [{"item": p.strip(' "'), "status": "partial"}
+            for p in raw.split(",") if p.strip(' "')]
+
+
+def _parse_rejection_class(text: str) -> str | None:
+    m = _REJECTION_CLASS_RE.search(text or "")
+    return m.group(1).upper() if m else None
 
 
 def llm_tier_for(risk_tier: str | None) -> str:
@@ -180,7 +283,8 @@ def run_llm_judge(conn, mr, report: dict, data: dict,
                 "model_id": None, "fail_closed": True,
                 "error": f"router_exception:{type(e).__name__}",
                 "elapsed_s": round(time.monotonic() - started, 3),
-                "attempt_log": []}
+                "attempt_log": [], "rejection_class": None,
+                "acceptance_coverage": []}
     elapsed = round(time.monotonic() - started, 3)
     if not result.ok:
         # 预算尽/降级链走完 → fail-closed 转人工（绝不静默放行）
@@ -190,15 +294,22 @@ def run_llm_judge(conn, mr, report: dict, data: dict,
                 "fail_closed": True,
                 "error": f"router_fail_closed:{result.reason}",
                 "elapsed_s": elapsed,
-                "attempt_log": result.attempt_log}
+                "attempt_log": result.attempt_log, "rejection_class": None,
+                "acceptance_coverage": []}
     verdict, reason = parse_verdict(result.text)
+    rejection_class = _parse_rejection_class(result.text)
+    acceptance_coverage = parse_acceptance_coverage(result.text)
     if verdict is None:
         return {"verdict": None, "reason": reason, "model_id": result.model_id,
                 "fail_closed": True, "error": "verdict_parse_failed",
-                "elapsed_s": elapsed, "attempt_log": result.attempt_log}
+                "elapsed_s": elapsed, "attempt_log": result.attempt_log,
+                "rejection_class": rejection_class,
+                "acceptance_coverage": acceptance_coverage}
     return {"verdict": verdict, "reason": reason, "model_id": result.model_id,
             "fail_closed": False, "error": None,
-            "elapsed_s": elapsed, "attempt_log": result.attempt_log}
+            "elapsed_s": elapsed, "attempt_log": result.attempt_log,
+            "rejection_class": rejection_class,
+            "acceptance_coverage": acceptance_coverage}
 
 
 def llm_review_card(evidence: dict) -> dict:
@@ -210,4 +321,5 @@ def llm_review_card(evidence: dict) -> dict:
         "fail_closed": bool(evidence.get("fail_closed")),
         "elapsed_s": evidence.get("elapsed_s"),
         "is_precheck": bool(evidence.get("is_precheck")),
+        "acceptance_coverage": evidence.get("acceptance_coverage") or [],
     }

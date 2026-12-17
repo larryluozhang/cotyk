@@ -25,7 +25,7 @@ from .change_risk import (POLICY_VERSION, analyze, collect_diff_via_ssh,
                           ensure_pipeline_schema, report_summary)
 from .gates import GateRunner
 from .g15_llm_review import (DECISION_AUTO, DECISION_JUDGE, judge_recorded,
-                             run_llm_judge)
+                             run_llm_judge, extract_acceptance_criteria)
 from .sha_norm import norm_sha
 from .observability import write_event
 from .tick_heartbeat import (STAGE_LLM_JUDGE, STAGE_MERGE, SlowStageWatchdog)
@@ -572,6 +572,7 @@ class MergeGate:
                     meta=data.get("full_diff_meta") or {},
                     tier=report["tier"])
                 return False
+            data["acceptance"] = extract_acceptance_criteria(contract)
             return self._g15_llm_review(mr, report, data)
         if report["blocking"]:
             self._send_g15_card(mr, report_summary(report))
@@ -706,6 +707,7 @@ class MergeGate:
             "is_precheck": tier == "critical",
             "scan_hits": [h.get("check") for h in report.get("hits") or []],
             "scan_passed": report.get("passed") or [],
+            "acceptance_coverage": judge.get("acceptance_coverage") or [],
             "suggested_action": ("ESCALATE_HUMAN" if judge["fail_closed"]
                                  else None),
         }
@@ -796,6 +798,7 @@ class MergeGate:
                 "objective": objective,
                 "tier": report.get("tier"),
                 "scan_hits": [h.get("check") for h in report.get("hits") or []],
+                "acceptance": data.get("acceptance") or "",
             }
             g15_jobs.ensure_g15_jobs_schema(self.L.conn)
             return g15_jobs.enqueue(

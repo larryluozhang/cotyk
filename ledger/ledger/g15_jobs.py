@@ -1018,6 +1018,7 @@ def build_second_pass_prompt(job: dict) -> str:
         "files": normalized,
         "diff_text": ev["diff_text"],
         "full_diff": ev["diff_text"],
+        "acceptance": prompt_json.get("acceptance") or "",
     }
     report = {
         "tier": ev["tier"],

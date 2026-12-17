@@ -2,6 +2,29 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.12.13] - 2026-12-18
+
+**G15 一审预审接入合同验收判据（消除「预审 APPROVE / 人工 REJECT」落差）。**
+
+- `ledger/g15_llm_review.py`：新增 `extract_acceptance_criteria(contract)`
+  （优先 contract.acceptance_criteria，否则从 prompt 的「验收 / 验收标准 /
+  Acceptance」markdown 小节提取，上限 2000 字并标注截断）；
+  `build_review_prompt` 注入【合同验收判据】小节（缺省显式标注「（未提供）」）。
+- 一审 system prompt（`ledger/prompts/g15_first_pass_system.txt`）：在四类红线
+  之外，要求按验收判据逐条判断覆盖；静态可判缺口必须 REJECT +
+  REJECTION_CLASS: OBJECTIVE_GAP 并在 REASON 指明对应验收项；新增
+  `ACCEPTANCE:` JSON 行输出逐项 covered/partial/missing。
+- 解析/透出：`parse_verdict` 扩展解析 rejection_class 与 acceptance_coverage
+  （容错，解析失败不影响 verdict）；`run_llm_judge` 返回与 merge_gate 审计
+  evidence 增加 acceptance_coverage；`llm_review_card` 透出到审批卡 llm_review。
+- 二审同步：`merge_gate._run_g15` 透传 acceptance，`_enqueue_g15_job` 的
+  prompt_json 带 acceptance，`g15_jobs.build_second_pass_prompt` 重建 prompt
+  时同样带【合同验收判据】（缺省标注未提供）。
+- 不改变 critical 永不自动批准、fail-closed 等红线行为。
+- 测试：ledger/tests/test_g15_llm_review.py 新增提取/注入/缺口 REJECT/
+  card 透出/二审带判据等 187 行用例；test_g15_llm_review + test_g15_llm_inbox
+  48 passed。
+
 ## [v0.12.12] - 2026-12-18
 
 **P3：Attempt 生命周期状态机 + 结构化进度输出（Devin 式）。**
