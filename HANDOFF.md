@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-17 19:20 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-18 00:20 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -65,24 +65,18 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 ## 6. 交班仪式（会话结束前）
 
 1. 改了 §1-§4 任何事实（版本、在途、问题状态）→ 当场改本文件。
-2. 有新教训/方法论 → `add_memory`（或 `add_messages`）进 MemOS，带日期 + 「北京时间」+ 路径/命令/验证。
-3. 有新的待办 → 进账本（或先写 §4 表）；完成的事从 §3/§4 移走或改状态。
-4. 未提交/未推送的改动在 §4 写明（仓 + 分支 + 一句话），别只留在对话里。
-5. 本文件 `git -C ~/cotyk add HANDOFF.md && git commit`（仅此文件，顺手带上快照改动一起提交可以，但别提交别人的未跟踪文件）。
+2. **条目解决即删行**：§3/§4 已完成/已修的条目直接从表里删掉或改状态，**不要留历史**——历史归 git log 和账本，不归本文件。
+3. 有新教训/方法论 → `add_memory`（或 `add_messages`）进 MemOS，带日期 + 「北京时间」+ 路径/命令/验证；**通用工具/环境知识（MemOS、hook、httpx 之类）一律不进本文件**，只进 MemOS 或全局 AGENTS.md。
+4. 有新的待办 → 进账本（或先写 §4 表）。
+5. 未提交/未推送的改动在 §4 写明（仓 + 分支 + 一句话），别只留在对话里。
+6. 本文件 `git -C ~/cotyk add HANDOFF.md && git commit`（仅此文件，顺手带上快照改动一起提交可以，但别提交别人的未跟踪文件）。
 
-## 7. 常见陷阱
+## 7. 常见陷阱（只写 cotyk 专属、反复踩的）
 
-- MemOS 搜索返回全 0 分（DEGRADED）或 0 条 ≠ 没有记录；`fast` 模式大量关键词噪声、召回不到近 3 天细节。用 `search_all_memories` 或 curl `/product/search` + `readable_cube_ids:["daike-user","shared","daike"]` 直接看。
-- kimi-code hooks（`~/.kimi-code/hooks/memos-sync.mjs`）：SessionEnd 不可靠，靠 `com.cherrot.memos-deliver-pending` launchd（DeliverPending，10 分钟静默、每次最多 3 条）兜底；Kimi 会话的轨迹和结论**不一定**进了 MemOS。
-- `/tmp/httpx.py` 会遮蔽真 httpx，让 `import memos_mcp` 报 `TransportError` 属性错——换目录或改 `PYTHONPATH`。
 - 146 上旧入口 `deck` 已废弃，一律 `ssh 146`。
 - 客户端与桥的「worktree」是两套东西：Kimi Code 自带 `~/.kimi-code/worktrees/<encodeWorkDirKey(repo)>/`（会话级，managed）；桥的 `~/.kimi-bridge/worktrees/<wsid>`（任务级，分支 `bridge/<wsid>`）。
-- MemOS token：`~/.claude/mcp/.memos_token`，地址 `http://192.168.2.146:8000`（备用 `100.111.255.71:8000`），cube `daike-user,shared,daike`。
-- 交接文档自动注入只在 Kimi Code / Claude Code / Codex 成立（`memos-sync.mjs` 在 SessionStart/UserPromptSubmit 从 cwd 向上找 `HANDOFF.md` 注入，到 `$HOME` 或 `/` 为止，`MEMOS_HANDOFF=off` 关闭）。**T3 Code 不支持**：它没有 hook 注入，server 只注入内置模板；它的 handoff 是会话级 ContextHandoff（线程历史压缩 16k token 注入下次 provider 调用）和跨机线程迁移，跨线程要靠手动 `@file` 或 provider 自己的 AGENTS.md（2026-12-17 子代理调研，快照 `/private/tmp/t3-review-notes/t3code`）。
+- 伞仓 `ledger/` `bridge/` 是只读快照，别直接改；改独立仓再重新同步（脚本见 `scripts/SNAPSHOT-SYNC.txt`）。
 
-## 8. MemOS 现状（2026-12-17 盘点）
+---
 
-- **写侧偏科**：发版/修复结论（12-07 前，如 1.1.21/1.1.22/1.1.24 dmg sha、v0.12.11 部署、COTYK 1.0.0、忙闲状态协议修复）都有；12-07 之后只有零星（如「bridge 1.7.7 升到 beelink」「v0.12.11 91 测试过关」）。
-- **近 3 天（12-15~12-17）高频会话结论基本缺失**：桌面 1.1.26 / 安卓 1.1.33(76) 发版、`__agent_dispatch__` 落错区、E2 收尾、MEMOS-A~FOLLOWUP 专项等，搜 `1.1.33`、`1.1.26 dmg`、`调度任务区 新建会话` 均无命中。
-- **读侧问题**：`fast` 模式返回条目 `score=None`（CLI 显示 DEGRADED）、大量通用「方法论」SkillMemory 与关键词噪声淹没结果；召回的 COTYK 记忆里版本号停在 11 月（1.0.0/1.1.21/1.1.24），容易误导。
-- **原因推测**：① 写入依赖会话主动 `add_memory` 或 SessionEnd hook，而 12-15~17 的会话多是 Kimi Code/桌面端对话，hook 投递链（DeliverPending 每 10 分钟 3 条、需静默）积压或未触达；且 16-17 日 MemOS 服务端本身在进行 MEMOS-A/B/C/C2 修复专项（WorkingMemory 全量拉取缺 limit 致搜索挂、SkillMemory 无向量、reranker_proxy 缺失），写入/索引可能受影响。**结论：MemOS 只能当经验库，不能当项目状态源。**
+**什么不该放进本文件**：全局工具知识（MemOS 查询/写入、kimi-code hook、/tmp 下的环境坑、服务地址与 token 路径）、已完成任务的历史、大段结论/methodology。这些放 MemOS 或全局 AGENTS.md。本文件上限：≤150 行、≤12KB（hook 超限会警告，并按「先保头」§0/§1/§3/§4 + 其余降级成目录的方式截断）。
