@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.12.11] - 2026-12-17
+
+**管理台「模型池」页加 Realm 选择器（跨 realm 查看与授权）。**
+
+此前模型池页（Policy / Catalog / Capabilities / Grants）只作用于服务器默认库
+（default realm），family 等其他 realm 的模型策略与授权只能靠 API 手工操作。
+
+- 页面顶部新增 `mp-realm` 下拉：选项来自 `GET /api/v1/admin/realms`，默认选中
+  default；切换后整页按所选 realm 重载（四个视图的请求都带 `?realm_id=`）。
+- 写操作同步跟随所选 realm：策略切换（已有）、Grants 三态（已有）、目录
+  添加/移出（`POST /admin/model-catalog` 带 `realm_id` 字段，
+  `DELETE /admin/model-catalog/{key}?realm_id=`）。
+- 后端补齐跨 realm：`GET /admin/model-capabilities?realm_id=` 按库返回并附
+  `realm_id`；`POST/PATCH/DELETE /admin/model-catalog` 接受 realm（POST
+  体字段 / PATCH、DELETE 查询参数），未注册 realm 仍 404。
+- 测试：test_model_pool.py 新增 realm 目录写入隔离与 capabilities realm 参数
+  用例；test_cp_web_verifier.py 新增 realm 下拉默认值/切换重载/写操作带 realm
+  三例。91 passed。
+
 ## [v0.12.10] - 2026-12-16
 
 **管理台「提供方 → 授权主机」面板改账本规范桥清单（修裸名/幽灵桥 + 生效提示）。**

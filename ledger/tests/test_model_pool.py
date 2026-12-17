@@ -567,7 +567,63 @@ class AdminPoolViewsTest(unittest.TestCase):
         missing = c.get("/api/v1/admin/model-catalog?realm_id=nope")
         self.assertEqual(missing.status_code, 404)
 
+    def test_catalog_writes_respect_realm_selector(self):
+        """模型池 realm 选择器：目录增/改/删都落到所选 realm 库（default 不串）。"""
+        self._provision_family_db()
+        c = self._client()
+        # POST 到 family
+        resp = c.post("/api/v1/admin/model-catalog",
+                      json={"realm_id": "family",
+                            "model_key": "kimi:unwalled/k3.1-pro",
+                            "display_name": "K3.1 Pro", "source": "manual"})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        fam_keys = [m["model_key"] for m in
+                    c.get("/api/v1/admin/model-catalog?realm_id=family").json()["models"]]
+        self.assertIn("kimi:unwalled/k3.1-pro", fam_keys)
+        default_keys = [m["model_key"] for m in
+                        c.get("/api/v1/admin/model-catalog").json()["models"]]
+        self.assertNotIn("kimi:unwalled/k3.1-pro", default_keys,
+                         "写 family 不得落到 default 库")
+        # PATCH 到 family（带 realm_id 查询参数）
+        resp = c.patch(
+            "/api/v1/admin/model-catalog/kimi:unwalled/k3.1-pro?realm_id=family",
+            json={"display_name": "改名"})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        fam_rows = {m["model_key"]: m for m in
+                    c.get("/api/v1/admin/model-catalog?realm_id=family").json()["models"]}
+        self.assertEqual(fam_rows["kimi:unwalled/k3.1-pro"]["display_name"], "改名")
+        # DELETE 到 family（带 realm_id 查询参数）
+        resp = c.delete(
+            "/api/v1/admin/model-catalog/kimi:unwalled/k3.1-pro?realm_id=family")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        fam_keys = [m["model_key"] for m in
+                    c.get("/api/v1/admin/model-catalog?realm_id=family").json()["models"]]
+        self.assertNotIn("kimi:unwalled/k3.1-pro", fam_keys)
+        # 未注册 realm 拒绝
+        bad = c.post("/api/v1/admin/model-catalog",
+                     json={"realm_id": "nope", "model_key": "kimi:x"})
+        self.assertEqual(bad.status_code, 404)
+
     # ---------- Capabilities 视图（全量只读） ----------
+
+    def test_capabilities_list_realm_param(self):
+        """Capabilities 视图也随 realm 选择器切库：family 库与 default 库隔离。"""
+        self._provision_family_db()
+        c = self._client()
+        c.post("/api/v1/runners/mac:codex/model-capabilities", json={
+            "models": [{"model_id": "gpt-x", "available": True,
+                        "source": "declared"}]})
+        resp = c.get("/api/v1/admin/model-capabilities?realm_id=default")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["realm_id"], "default")
+        self.assertEqual(len(resp.json()["capabilities"]), 1)
+        resp_fam = c.get("/api/v1/admin/model-capabilities?realm_id=family")
+        self.assertEqual(resp_fam.status_code, 200, resp_fam.text)
+        self.assertEqual(resp_fam.json()["realm_id"], "family")
+        self.assertEqual(resp_fam.json()["capabilities"], [],
+                         "family 库不应看到 default 的能力行")
+        self.assertEqual(
+            c.get("/api/v1/admin/model-capabilities?realm_id=nope").status_code, 404)
 
     def test_capabilities_list_all_runners(self):
         c = self._client()

@@ -90,6 +90,7 @@ class ModelCatalogBody(BaseModel):
     cost_tier: str = "unknown"
     source: str = "manual"
     routable_scope: Optional[str] = None  # None=按 model_id 推断
+    realm_id: str = "default"  # 管理台所选 realm（catalog 是 per-realm 库）
 
 
 class ModelCatalogUpdateBody(BaseModel):
@@ -283,15 +284,18 @@ def get_runner_capabilities(runner_id: str,
 
 @router.get("/admin/model-capabilities")
 def list_all_capabilities_ep(
+        realm_id: Optional[str] = None,
         principal: dict = Depends(global_admin_only("admin.ops"))) -> dict:
     """Capabilities 视图（只读）：全部桥上报行 bridge × model，附
     backend 推导段与生命周期状态；读前惰性 reconcile（超 TTL → stale
-    真值先落库再返回）。"""
-    conn = _connect_rw(_db_path())
+    真值先落库再返回）。realm_id 指定时读该 realm 库（管理台切换 realm 用）。"""
+    conn = _connect_rw(_open_realm_db(realm_id) if realm_id
+                       else _db_path())
     try:
         reconcile_capability_statuses(conn)
         conn.commit()
-        return {"capabilities": list_all_capabilities(conn)}
+        return {"capabilities": list_all_capabilities(conn),
+                "realm_id": realm_id_of(conn)}
     finally:
         conn.close()
 
@@ -354,7 +358,8 @@ def upsert_catalog_ep(body: ModelCatalogBody,
             status_code=400,
             detail=f"非法 routable_scope（gateway/native/both）:"
                    f" {body.routable_scope}")
-    conn = _connect_rw(_db_path())
+    conn = _connect_rw(_open_realm_db(body.realm_id) if body.realm_id
+                       else _db_path())
     try:
         try:
             upsert_catalog(conn, body.model_key,
@@ -373,8 +378,9 @@ def upsert_catalog_ep(body: ModelCatalogBody,
 
 @router.patch("/admin/model-catalog/{model_key:path}")
 def update_catalog_ep(model_key: str, body: ModelCatalogUpdateBody,
-                      principal: dict = Depends(global_admin_only("admin.ops"))) -> dict:
-    conn = _connect_rw(_db_path())
+                      principal: dict = Depends(global_admin_only("admin.ops")),
+                      realm_id: Optional[str] = None) -> dict:
+    conn = _connect_rw(_open_realm_db(realm_id) if realm_id else _db_path())
     try:
         row = conn.execute("SELECT 1 FROM model_catalog WHERE model_key=?",
                            (model_key,)).fetchone()
@@ -405,8 +411,9 @@ def update_catalog_ep(model_key: str, body: ModelCatalogUpdateBody,
 
 @router.delete("/admin/model-catalog/{model_key:path}")
 def delete_catalog_ep(model_key: str,
-                      principal: dict = Depends(global_admin_only("admin.ops"))) -> dict:
-    conn = _connect_rw(_db_path())
+                      principal: dict = Depends(global_admin_only("admin.ops")),
+                      realm_id: Optional[str] = None) -> dict:
+    conn = _connect_rw(_open_realm_db(realm_id) if realm_id else _db_path())
     try:
         conn.execute("DELETE FROM realm_model_grants WHERE model_key=?",
                      (model_key,))

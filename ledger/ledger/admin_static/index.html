@@ -376,6 +376,11 @@
         <h2>策略 · 当前 Realm</h2>
         <span id="mp-policy-version" class="badge">未加载</span>
       </div>
+      <div class="row">
+        <label for="mp-realm">Realm：</label>
+        <select id="mp-realm" title="选择要管理的 realm（本页所有读写都作用于所选 realm）"></select>
+        <span class="muted">本页以下全部操作（策略 / 目录 / 授权矩阵）都作用于所选 realm。</span>
+      </div>
       <p class="muted">优先级：显式 Deny &gt; 显式 Allow &gt; Realm 默认策略。策略切换只影响本 realm，version 自增供客户端缓存比对。</p>
       <div class="row">
         <span class="muted">模式：</span>
@@ -4028,12 +4033,47 @@ let mpState = {policy: null, catalog: [], caps: [], matrix: null, realmId: ''};
 function mpRealmParam(){
   return mpState.realmId ? ('?realm_id=' + encodeURIComponent(mpState.realmId)) : '';
 }
+// Realm 选择器：本页所有读写（Policy / Catalog / Capabilities / Grants）都按
+// 所选 realm 生效。选项来自 GET /api/v1/admin/realms；默认选中服务器当前库
+// （未选时 realmId 留空，服务端按请求绑定库回落）。切换后整页重载。
+async function loadMpRealms(){
+  const sel = document.getElementById('mp-realm');
+  try {
+    const d = await api('/api/v1/admin/realms');
+    const realms = d.realms || [];
+    if (!realms.length) {
+      sel.innerHTML = '<option value="default">default</option>';
+      if (!mpState.realmId) mpState.realmId = 'default';
+      return;
+    }
+    sel.innerHTML = realms.map(r =>
+      '<option value="' + esc(r.realm_id) + '">' +
+      esc(r.name || r.realm_id) +
+      (r.realm_display ? '（' + esc(r.realm_display) + '）' : '') +
+      '</option>').join('');
+    if (!mpState.realmId) {
+      // 默认选中 default（列表里以名字 default 为首选；没有就选第一项）
+      const def = realms.find(r => (r.name || r.realm_id) === 'default') || realms[0];
+      mpState.realmId = def ? (def.name || def.realm_id) : 'default';
+    }
+    if (mpState.realmId) sel.value = mpState.realmId;
+  } catch(e) {
+    sel.innerHTML = '<option value="default">default</option>';
+    if (!mpState.realmId) mpState.realmId = 'default';
+  }
+}
+document.getElementById('mp-realm').addEventListener('change', async event => {
+  mpState.realmId = event.target.value;
+  toast('已切换到 realm：' + mpState.realmId);
+  await loadModelPool();
+});
 function mpSourceLabel(s){
   return {declared: 'declared · 桥自报', discovered: 'discovered · 路由发现',
           manual: 'manual · 人工添加', 'legacy-migrated': 'legacy-migrated · 存量平移',
           legacy: 'legacy · 语义不明'}[s] || (s || '—');
 }
 async function loadModelPool(){
+  await loadMpRealms();
   try {
     const d = await api('/api/v1/admin/model-policy' + mpRealmParam());
     mpState.policy = d.policy || null;
@@ -4086,7 +4126,6 @@ async function loadMpCatalog(){
   try {
     const d = await api('/api/v1/admin/model-catalog' + mpRealmParam());
     mpState.catalog = d.models || [];
-    if (d.realm_id) mpState.realmId = d.realm_id;
     renderMpCatalog();
   } catch(e) {
     box.innerHTML = '<span class="badge err">目录读取失败（需 admin.ops）</span>';
@@ -4111,7 +4150,8 @@ document.getElementById('mp-catalog-form').addEventListener('submit', async even
   try {
     await api('/api/v1/admin/model-catalog', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({model_key: backend + ':' + modelId,
+      body: JSON.stringify({realm_id: mpState.realmId || 'default',
+                            model_key: backend + ':' + modelId,
                             display_name: document.getElementById('mp-display-name').value.trim(),
                             source: 'manual'})
     });
@@ -4124,7 +4164,7 @@ document.getElementById('mp-catalog-form').addEventListener('submit', async even
 async function removeMpCatalog(modelKey){
   if (!window.confirm('把 ' + modelKey + ' 移出目录？\n该模型的授权行会一并移除；桥再次上报时仍以 declared 回流目录。')) return;
   try {
-    await api('/api/v1/admin/model-catalog/' + encodeURIComponent(modelKey), {method: 'DELETE'});
+    await api('/api/v1/admin/model-catalog/' + encodeURIComponent(modelKey) + mpRealmParam(), {method: 'DELETE'});
     toast('已移出目录：' + modelKey);
     loadMpCatalog(); loadMpMatrix();
   } catch(e) {}
@@ -4132,7 +4172,7 @@ async function removeMpCatalog(modelKey){
 async function loadMpCapabilities(){
   const box = document.getElementById('mp-capabilities');
   try {
-    const d = await api('/api/v1/admin/model-capabilities');
+    const d = await api('/api/v1/admin/model-capabilities' + mpRealmParam());
     mpState.caps = d.capabilities || [];
     renderMpCapabilities();
   } catch(e) {
@@ -4159,7 +4199,6 @@ async function loadMpMatrix(){
   try {
     const d = await api('/api/v1/admin/model-grants/matrix' + mpRealmParam());
     mpState.matrix = d;
-    if (d.realm_id) mpState.realmId = d.realm_id;
     if (d.policy) { mpState.policy = d.policy; renderMpPolicy(); }
     renderMpMatrix();
   } catch(e) {

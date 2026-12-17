@@ -370,6 +370,118 @@ credState.grants = {'cred-1':[]};
 })();
 """)
 
+    def test_modelpool_realm_selector_loads_realms_and_defaults(self):
+        """模型池页 Realm 选择器：选项取自 /api/v1/admin/realms，默认选中 default。"""
+        self.run_js(r"""
+(async () => {
+  mpState.realmId = '';
+  responses = [{status:200, data:{realms:[
+    {name:'default', realm_id:'default', realm_display:''},
+    {name:'family', realm_id:'family', realm_display:'家人（X1）'},
+    {name:'test', realm_id:'test', realm_display:'测试'}
+  ]}}];
+  await loadMpRealms();
+  const sel = document.getElementById('mp-realm');
+  assert.ok(sel.innerHTML.indexOf('value="family"') >= 0, '下拉必须含 family：' + sel.innerHTML);
+  assert.ok(sel.innerHTML.indexOf('家人（X1）') >= 0, '下拉须带展示名：' + sel.innerHTML);
+  assert.strictEqual(mpState.realmId, 'default', '默认选中 default：' + mpState.realmId);
+  assert.strictEqual(sel.value, 'default', 'select 值须为 default：' + sel.value);
+  // 已有选择（family）时不得被默认值覆盖
+  mpState.realmId = 'family';
+  responses = [{status:200, data:{realms:[
+    {name:'default', realm_id:'default'},
+    {name:'family', realm_id:'family', realm_display:'家人'}
+  ]}}];
+  await loadMpRealms();
+  assert.strictEqual(mpState.realmId, 'family', '已有选择不得被覆盖：' + mpState.realmId);
+  assert.strictEqual(sel.value, 'family', 'select 须回显 family：' + sel.value);
+})();
+""")
+
+    def test_modelpool_switch_realm_reloads_all_views_with_realm_param(self):
+        """切换 Realm：Policy/Catalog/Capabilities/Grants 四请求全部带 ?realm_id=所选。"""
+        self.run_js(r"""
+(async () => {
+  mpState.realmId = 'default';
+  const sel = document.getElementById('mp-realm');
+  sel.value = 'family';
+  requests.length = 0;
+  responses = [
+    // loadMpRealms
+    {status:200, data:{realms:[
+      {name:'default', realm_id:'default'},
+      {name:'family', realm_id:'family', realm_display:'家人'}
+    ]}},
+    // model-policy?realm_id=family
+    {status:200, data:{policy:{realm_id:'family', mode:'allowlist', version:2}}},
+    // model-catalog?realm_id=family
+    {status:200, data:{realm_id:'family', models:[
+      {model_key:'kimi:unwalled/k3.1-pro', backend:'kimi', model_id:'unwalled/k3.1-pro',
+       display_name:'', source:'manual'}]}},
+    // model-capabilities?realm_id=family
+    {status:200, data:{realm_id:'family', capabilities:[]}},
+    // model-grants/matrix?realm_id=family
+    {status:200, data:{realm_id:'family', policy:{mode:'allowlist', version:2},
+      rows:[{model_key:'kimi:unwalled/k3.1-pro', backend:'kimi',
+             decision:'allow', enabled:true, granted_by:'x', source:'manual'}]}}
+  ];
+  await sel.listeners['change'][0]({target:{value:'family'}});
+  assert.strictEqual(mpState.realmId, 'family', '切换后 realmId 必须是 family：' + mpState.realmId);
+  const urls = requests.map(r => r.path);
+  assert.ok(urls.includes('/api/v1/admin/model-policy?realm_id=family'), 'policy 必须带 realm：' + JSON.stringify(urls));
+  assert.ok(urls.includes('/api/v1/admin/model-catalog?realm_id=family'), 'catalog 必须带 realm：' + JSON.stringify(urls));
+  assert.ok(urls.includes('/api/v1/admin/model-capabilities?realm_id=family'), 'capabilities 必须带 realm：' + JSON.stringify(urls));
+  assert.ok(urls.includes('/api/v1/admin/model-grants/matrix?realm_id=family'), 'matrix 必须带 realm：' + JSON.stringify(urls));
+  // 响应里的 d.realm_id 不得覆盖所选 realm（family 库 realm_state 真源即 'family'，此处主要防回归）
+  assert.strictEqual(sel.value, 'family');
+  assert.ok(document.getElementById('mp-grants').innerHTML.indexOf('unwalled/k3.1-pro') >= 0,
+    '矩阵须展示所选 realm 的行：' + document.getElementById('mp-grants').innerHTML);
+})();
+""")
+
+    def test_modelpool_writes_carry_selected_realm(self):
+        """所选 realm 下的写操作全部落到该 realm：授权/策略/目录增删都带 realm。"""
+        self.run_js(r"""
+(async () => {
+  mpState.realmId = 'family';
+  requests.length = 0;
+  responses = [{status:200, data:{ok:true}},
+               {status:200, data:{grants:[{bridge_id:'x', decision:'allow', enabled:true}]}}];
+  await setMpDecision('kimi:unwalled/k3.1-pro', 'allow');
+  const grant = requests.find(r => r.path === '/api/v1/admin/model-grants');
+  assert.ok(grant, '必须 POST /admin/model-grants：' + JSON.stringify(requests.map(r=>r.path)));
+  const gbody = JSON.parse(grant.opts.body);
+  assert.strictEqual(gbody.realm_id, 'family', '授权写入必须带 realm_id=family：' + grant.opts.body);
+
+  requests.length = 0;
+  responses = [{status:200, data:{policy:{realm_id:'family', mode:'open', version:3,
+                                          updated_at:'2026-12-17T00:00:00Z', updated_by:'x'}}}];
+  // setPoolMode 会弹 confirm；window.confirm 测试桩恒 true
+  mpState.policy = {mode:'allowlist', version:2};
+  await setPoolMode('open');
+  const pol = requests.find(r => r.path === '/api/v1/admin/model-policy');
+  assert.ok(pol, '必须 POST /admin/model-policy');
+  assert.strictEqual(JSON.parse(pol.opts.body).realm_id, 'family', '策略写入必须带 realm：' + pol.opts.body);
+
+  requests.length = 0;
+  responses = [{status:200, data:{ok:true}}];
+  document.getElementById('mp-backend').value = 'kimi';
+  document.getElementById('mp-model-id').value = 'unwalled/k3.1-pro';
+  document.getElementById('mp-display-name').value = '';
+  await document.getElementById('mp-catalog-form').listeners['submit'][0]({preventDefault(){}});
+  const cat = requests.find(r => r.path === '/api/v1/admin/model-catalog' && r.opts.method === 'POST');
+  assert.ok(cat, '必须 POST /admin/model-catalog');
+  assert.strictEqual(JSON.parse(cat.opts.body).realm_id, 'family', '目录写入必须带 realm：' + cat.opts.body);
+
+  requests.length = 0;
+  responses = [{status:200, data:{ok:true}}];
+  await removeMpCatalog('kimi:unwalled/k3.1-pro');
+  const del = requests.find(r => (r.opts.method || '') === 'DELETE');
+  assert.ok(del && del.path.indexOf('/api/v1/admin/model-catalog/') === 0, '必须 DELETE catalog：' + JSON.stringify(requests.map(r=>r.path)));
+  assert.ok(del.path.indexOf('?realm_id=family') >= 0, '目录删除必须带 realm 参数：' + del.path);
+})();
+""")
+
     def test_script_has_valid_syntax(self):
         proc = subprocess.run(
             [self.node, "--check"], input=admin_script(), text=True,
