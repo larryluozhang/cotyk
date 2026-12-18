@@ -51,7 +51,6 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 - **pending（deps `30c1d3bd` merged）**：`babd8f59` NATIVE-FIRST-CREATE v1.7.12（方案 A：用户手建会话优先原生 `:58627` + 防双 ID 回落，账本 worker/存量 SDK 会话留 SDK；origin 新标 `bridge_native`；开关 `KIMI_NATIVE_FIRST_CREATE`）。
 - **awaiting_merge**：`2482a0c9` Backlog 波次五 P3 Attempt 生命周期状态机（依赖 W4 + 影子期）。
 - **draft 待定**：`8476531d` 派单静默悬挂零可观测；`d87656c7` compact 独立 turn 语义（**实际已在桥 1.7.6 落地，状态没更新**）；`c8d2d61e` compact 进度提示；`2f178437` 短 attempt 携旧 head 复活；`abc7939d` 批2→合并原子性。（以上均 12-07/08 生成，已 stale，入场时先判断是关单还是重派）
-- 12-17 已 merged 一批：E2 收尾 B1-B3、/compact 超时误报根治、配置中心双后端实测、MEMOS-A/B/C/C2/FOLLOWUP、Unwalled P1 等（见账本）。
 
 ## 4. 已知问题 / 下一步（按优先级）
 
@@ -62,7 +61,6 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
 | 3b | 桥 kimi SDK 会话 9557653c 异常被吞 → v1.7.9 已修并重启生效。子代理只读对话面板（类 kimi-web）：后端 `30c1d3bd` v1.7.11 在途；**后续方向（方案 A）**：用户手建会话走原生 `:58627`、账本 worker 留 SDK（存量 24 个 SDK 会话保留 SDK，原生 2.9.0 读其 state.json 回 40401） | v1.7.11 `30c1d3bd` + v1.7.12 `babd8f59` 在途 | `bridge/api_interactions.py:253`；`api_sessions.py:535-625`；`kimi_native_proxy.py` |
 | 4 | `~/kimi-desktop` 本地落后 origin 4 提交 | 待 `git pull --rebase` | — |
-| 4b | `~/cotyk-bridge` 本地 HEAD 0c87a5f（v1.7.8，含 1.7.8 workspaces 改动）未推 origin/github | 待推 | 规则见 §5 |
 | 5 | 伞仓快照漂移：`~/cotyk/bridge` 残留已删的 memos_recall.py / docs/20261207-acp-memos-recall.md / tests/test_memos_recall.py；`~/cotyk/ledger` 残留 feishu_dispatch.py、docs/feishu-dispatch.service | 同步要用 `tar --delete` 等价方式（先清目录再 `git archive \| tar -x`） | `~/cotyk/scripts/SNAPSHOT-SYNC.txt` |
 | 6 | 146 上 `cotyk-bridge-t-key-heartbeat.service`（ExecStart=`/tmp/tmpmaz8x0ct/d/bridge-heartbeat.py`，11-23 创建）failed/auto-restart、`cotyk-bridge-t-idem-heartbeat.service` 在跑——都是 `/tmp` 临时测试残留，脚本已不存在；本机有对应 launchd `ai.cotyk.*` 两枚 | 待用户确认后清理 | `systemctl --user disable --now cotyk-bridge-t-key-heartbeat cotyk-bridge-t-idem-heartbeat`；本机 `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/ai.cotyk.*.plist` |
 | 7 | 账本 `d87656c7` 状态应更新（已落地） | 待办 | 账本 API |
