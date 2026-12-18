@@ -1,5 +1,6 @@
 package com.kimi.desktop
 
+import java.io.IOException
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -153,6 +154,10 @@ object Api {
     const val DEFAULT_INBOX_URL = "http://127.0.0.1:9300"
     const val DEFAULT_REGISTRY_URL = "http://127.0.0.1:9400"
 
+    /** 压缩会话历史请求超时：压缩是把长历史 LLM 摘要成单条，耗时随历史长度增长，
+     *  默认 30s 在长会话上经常误报（超时误报根治），统一提到 180s，抽成常量不硬编码在调用点。 */
+    const val COMPACT_TIMEOUT_MS = 180_000L
+
     /**
      * 拉取待处理收件箱：GET {baseUrl}/api/v1/inbox（无鉴权），响应顶层为 {counts, items}（非 checkAuth 的 {code,data} 包裹）。
      * severity ∈ high|medium|low
@@ -265,11 +270,13 @@ object Api {
     }
 
     /**
-     * 任务动作：POST {baseUrl}/api/v1/tasks/{taskPrefix}/action，body {action}。
+     * 任务动作：POST {baseUrl}/api/v1/tasks/{taskPrefix}/action，body {action, note?}。
      * action ∈ cancel（终止）/ redispatch（重派）/ takeover（接管失联/超时任务）。
+     * note：人工重派附言，服务端注入工人下一轮 prompt（FIX-NOTE-REPLAY）。
      */
-    fun taskAction(baseUrl: String, taskPrefix: String, action: String) {
+    fun taskAction(baseUrl: String, taskPrefix: String, action: String, note: String = "") {
         val payload = JSONObject().put("action", action)
+        if (note.isNotBlank()) payload.put("note", note.trim())
         val resp = MiniHttp.post("${baseUrl.trimEnd('/')}/api/v1/tasks/${ledgerPathSegment(taskPrefix)}/action", ledgerHeaders(), payload.toString(), timeoutMs = 15_000)
         checkInboxAction(resp.code, resp.body)
     }
@@ -310,7 +317,7 @@ object Api {
         )
     }
 
-    fun performOwnerInboxAction(baseUrl: String, item: InboxItem, action: OwnerInboxAction, input: String = "") {
+    fun performOwnerInboxAction(baseUrl: String, item: InboxItem, action: OwnerInboxAction, input: String = "", note: String = "") {
         // g15_approval 固定走 /approve + kind 契约（风险二次确认凭据），不走 actions 声明的地址
         if (item.kind == "g15_approval") {
             when (action.name) {
@@ -353,7 +360,7 @@ object Api {
                 val payload = JSONObject().put("action", "approve").put("token", item.batchToken)
                 postLedgerAction(baseUrl, "/api/v1/plans/${ledgerPathSegment(item.planPrefix.ifEmpty { item.planId })}/merge-batch", payload)
             }
-            action.name in setOf("redispatch", "takeover", "cancel") && item.taskId.isNotEmpty() -> taskAction(baseUrl, item.taskId, action.name)
+            action.name in setOf("redispatch", "takeover", "cancel") && item.taskId.isNotEmpty() -> taskAction(baseUrl, item.taskId, action.name, note)
             else -> throw ApiException(501, "账本尚未提供「${action.label}」接口，请通过来源会话或飞书处理")
         }
     }
@@ -426,13 +433,13 @@ object Api {
     private fun authHeader(token: String): Map<String, String> =
         if (token.isBlank()) emptyMap() else mapOf("Authorization" to "Bearer $token")
 
-    private fun getData(server: String, token: String, path: String): JSONObject {
-        val resp = MiniHttp.get("$server$path", authHeader(token))
+    private fun getData(server: String, token: String, path: String, timeoutMs: Long = 30_000): JSONObject {
+        val resp = MiniHttp.get("$server$path", authHeader(token), timeoutMs = timeoutMs)
         return checkAuth(resp.code, resp.body)
     }
 
-    private fun postData(server: String, token: String, path: String, payload: JSONObject): JSONObject {
-        val resp = MiniHttp.post("$server$path", authHeader(token), payload.toString())
+    private fun postData(server: String, token: String, path: String, payload: JSONObject, timeoutMs: Long = 30_000): JSONObject {
+        val resp = MiniHttp.post("$server$path", authHeader(token), payload.toString(), timeoutMs)
         return checkAuth(resp.code, resp.body)
     }
 
@@ -448,9 +455,10 @@ object Api {
         return e.httpCode == 200 && e.message?.contains("unsupported action") == true
     }
 
-    fun listSessions(server: String, token: String): List<SessionItem> {
+    /** timeoutMs：侧栏独立拉取传 8s 短超时（FIX-SIDEBAR-ISOLATION；默认 30s 保旧调用方行为） */
+    fun listSessions(server: String, token: String, timeoutMs: Long = 30_000): List<SessionItem> {
         // 不传 busy 过滤：busy=false 会把运行中/卡审批的会话从列表滤掉（用户感知为“会话丢失”）
-        val data = getData(server, token, "/api/v1/sessions?page_size=50&include_archive=false&exclude_empty=false&archived_only=false")
+        val data = getData(server, token, "/api/v1/sessions?page_size=50&include_archive=false&exclude_empty=false&archived_only=false", timeoutMs)
         return parseSessions(data)
     }
 
@@ -482,8 +490,8 @@ object Api {
     }
 
     /** 已归档会话列表（archived_only 查询；bridge 已支持，官方 kimi 服务端行为以其实际响应为准） */
-    fun listArchivedSessions(server: String, token: String): List<SessionItem> {
-        return parseSessions(getData(server, token, "/api/v1/sessions?page_size=50&archived_only=true"))
+    fun listArchivedSessions(server: String, token: String, timeoutMs: Long = 30_000): List<SessionItem> {
+        return parseSessions(getData(server, token, "/api/v1/sessions?page_size=50&archived_only=true", timeoutMs))
     }
 
     /** 已删除（软删除）会话列表；仅 bridge 服务端支持 */
@@ -524,8 +532,8 @@ object Api {
         return out.values.toList()
     }
 
-    fun listWorkspaces(server: String, token: String): List<WorkspaceItem> {
-        val data = getData(server, token, "/api/v1/workspaces")
+    fun listWorkspaces(server: String, token: String, timeoutMs: Long = 30_000): List<WorkspaceItem> {
+        val data = getData(server, token, "/api/v1/workspaces", timeoutMs)
         val items = data.optJSONArray("items") ?: JSONArray()
         val out = ArrayList<WorkspaceItem>()
         for (i in 0 until items.length()) {
@@ -932,17 +940,24 @@ object Api {
         return out to minOrdinal
     }
 
-    /** prompt 队列快照：queued=排队中；active=当前正在执行的 prompt（实测 v0.37.2 起 active 不在 queued[] 里） */
-    data class QueuedPrompt(val text: String, val createdAt: String, val id: String = "")
+    /**
+     * prompt 队列快照：queued=排队中；active=当前正在执行的 prompt（实测 v0.37.2 起 active 不在 queued[] 里）。
+     * activeSystem=true：服务端 active 的文本是系统注入（<notification> 后台任务回调 / <system-reminder> /
+     * <cron-fire>，如 kimi 原生后台任务失败通知 task:bash-xxx:failed）。这是真实占用 turn 的 active，
+     * 但文本不该显示成用户气泡（FIX-ACTIVE-SYSTEM，2026-12-16：此前 promptText 把幻影文本滤空 → active=null →
+     * 轮询误判 busy 消失，对话页「工作中」被误清、忙闲两信号分叉）。
+     */
+    data class QueuedPrompt(val text: String, val createdAt: String, val id: String = "", val system: Boolean = false)
     data class PromptQueue(val queued: List<QueuedPrompt>, val active: QueuedPrompt?)
 
     /**
-     * 服务端排队/执行中的 prompt 快照（会话 busy 时 POST /prompts 排队，不进 GET /messages 历史）。
-     * queued 取 data.queued[] 每条 prompt 的 prompt_id（兼容 id）+ text + created_at；active 取 data.active。
-     * 多 text 块以换行拼接，与 getMessages 口径一致。
+     * 纯函数：解析 GET /sessions/{id}/prompts?status=queued 的 data 负载 → PromptQueue。
+     * 规则：
+     * - queued[]：文本取非幻影 text 块拼接（幻影纯文本条目跳过，保持旧行为不显示）；
+     * - active：**存在即忙**——只要 active 是对象，即使文本全为幻影系统注入，也产出 QueuedPrompt(system=true)，
+     *   绝不因文本被滤空而返回 null（忙闲判定的真相来源是 active 对象是否存在）。
      */
-    fun listQueuedPrompts(server: String, token: String, sessionId: String): PromptQueue {
-        val data = getData(server, token, "/api/v1/sessions/$sessionId/prompts?status=queued")
+    fun parsePromptQueue(data: JSONObject): PromptQueue {
         val items = data.optJSONArray("queued") ?: JSONArray()
         val out = ArrayList<QueuedPrompt>()
         for (i in 0 until items.length()) {
@@ -954,9 +969,22 @@ object Api {
         val activeObj = data.optJSONObject("active")
         val activeText = promptText(activeObj)
         val activeId = activeObj?.let { prompt -> prompt.optString("prompt_id", "").ifEmpty { prompt.optString("id", "") } }.orEmpty()
-        val active = if (activeText.isEmpty()) null
-            else QueuedPrompt(activeText, activeObj?.optString("created_at", "") ?: "", activeId)
+        val active = when {
+            activeObj == null -> null
+            activeText.isNotEmpty() -> QueuedPrompt(activeText, activeObj.optString("created_at", ""), activeId)
+            else -> QueuedPrompt("", activeObj.optString("created_at", ""), activeId, system = true)
+        }
         return PromptQueue(out, active)
+    }
+
+    /**
+     * 服务端排队/执行中的 prompt 快照（会话 busy 时 POST /prompts 排队，不进 GET /messages 历史）。
+     * queued 取 data.queued[] 每条 prompt 的 prompt_id（兼容 id）+ text + created_at；active 取 data.active。
+     * 多 text 块以换行拼接，与 getMessages 口径一致。
+     */
+    fun listQueuedPrompts(server: String, token: String, sessionId: String): PromptQueue {
+        val data = getData(server, token, "/api/v1/sessions/$sessionId/prompts?status=queued")
+        return parsePromptQueue(data)
     }
 
     /** 提取单条 prompt 的 text 内容（多 text 块以换行拼接；幻影系统注入文本剔除） */
@@ -1057,13 +1085,31 @@ object Api {
         }
     }
 
-    /** 压缩会话历史（空历史时服务端报业务错误，如实测 40910） */
-    fun compactSession(server: String, token: String, sessionId: String) {
-        try {
-            postData(server, token, "/api/v1/sessions/$sessionId:compact", JSONObject())
+    /** 压缩会话历史（空历史时服务端报业务错误，如实测 40910）。
+     *  超时不再直接判失败（超时误报根治）：若请求本身超时，重拉一次历史复核——
+     *  历史明显缩短（压缩已把长历史摘要成单条）则按成功返回 true，否则抛 ApiException。
+     *  @return true=压缩完成或超时但复核确认已压缩；不抛 = 成功 */
+    fun compactSession(server: String, token: String, sessionId: String, timeoutMs: Long = COMPACT_TIMEOUT_MS): Boolean {
+        // 压缩前记录历史规模，作为"是否已压缩"的复核基线
+        val before = runCatching { getMessages(server, token, sessionId).messages.size }.getOrNull()
+        return try {
+            postData(server, token, "/api/v1/sessions/$sessionId:compact", JSONObject(), timeoutMs)
+            true
         } catch (e: ApiException) {
             if (!isRouteUnsupported(e)) throw e
             throw ApiException(e.httpCode, "当前服务端不支持压缩会话历史")
+        } catch (e: IOException) {
+            // 请求超时：不直接判失败，重拉历史确认压缩是否已实际完成
+            val after = runCatching { getMessages(server, token, sessionId).messages.size }.getOrNull()
+            if (before != null && after != null && after < before) {
+                AppLog.log("SLASH", "压缩请求超时但历史已缩短（${before} 条 → ${after} 条），判定压缩已完成")
+                return true
+            }
+            val msg = when {
+                before == null || after == null -> "压缩请求超时，且无法复核历史状态，请稍后重试"
+                else -> "压缩请求超时，历史未见缩短（$before 条 → $after 条），请稍后重试"
+            }
+            throw ApiException(0, msg)
         }
     }
 
@@ -1188,9 +1234,9 @@ object Api {
     }
 
     /** 服务端元信息（GET /api/v1/meta）；失败返回 null，调用方按 kimi 文案回退，不得阻塞会话打开 */
-    fun getMeta(server: String, token: String): JSONObject? {
+    fun getMeta(server: String, token: String, timeoutMs: Long = 30_000): JSONObject? {
         return try {
-            getData(server, token, "/api/v1/meta")
+            getData(server, token, "/api/v1/meta", timeoutMs)
         } catch (e: Throwable) {
             AppLog.error("HTTP", "GET /api/v1/meta 失败", e)
             null

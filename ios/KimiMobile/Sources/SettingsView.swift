@@ -34,7 +34,7 @@ struct SettingsView: View {
                 Section {
                     Text("首次使用请先在下方选中一台主机并填写 API Token。")
                         .font(.callout)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(DesignTokens.textSecondary)
                 }
             }
 
@@ -47,13 +47,14 @@ struct SettingsView: View {
                             HStack {
                                 Image(systemName: p.id == store.activeProfile?.id
                                       ? "largecircle.fill.circle" : "circle")
-                                    .foregroundColor(Theme.primary)
+                                    .foregroundColor(DesignTokens.brandAccent)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(p.name)
-                                        .foregroundColor(.primary)
+                                        .font(.system(size: 17, weight: .medium))
+                                        .foregroundColor(DesignTokens.textPrimary)
                                     Text(p.url)
                                         .font(.caption)
-                                        .foregroundColor(.secondary)
+                                        .foregroundColor(DesignTokens.textSecondary)
                                     if store.token(for: p).isEmpty {
                                         Text("未填写 Token")
                                             .font(.caption2)
@@ -68,7 +69,7 @@ struct SettingsView: View {
                             showEditor = true
                         } label: {
                             Image(systemName: "pencil.circle")
-                                .foregroundColor(Theme.primary)
+                                .foregroundColor(DesignTokens.brandAccent)
                         }
                         .buttonStyle(.borderless)
                     }
@@ -89,13 +90,19 @@ struct SettingsView: View {
                     Label("导入服务器", systemImage: "square.and.arrow.down")
                 }
             } header: {
-                Text("主机档案")
+                settingsGroupHeader("主机档案")
             } footer: {
                 Text("点圆圈切换当前主机；Token 只保存在本机 Keychain。")
             }
 
             Section {
                 Toggle("语音输入", isOn: $store.voiceEnabled)
+                Picker("空闲自动刷新", selection: $store.refreshIntervalSec) {
+                    Text("关闭").tag(0)
+                    Text("30 秒").tag(30)
+                    Text("1 分钟（默认）").tag(60)
+                    Text("5 分钟").tag(300)
+                }
                 HStack {
                     Text("模型")
                     Spacer()
@@ -103,7 +110,7 @@ struct SettingsView: View {
                         // 模型列表拉取失败/为空（或主机未连通）：回退手动输入
                         TextField(Constants.defaultModel, text: $store.model)
                             .multilineTextAlignment(.trailing)
-                            .foregroundColor(.secondary)
+                            .foregroundColor(DesignTokens.textSecondary)
                             .autocapitalization(.none)
                             .disableAutocorrection(true)
                     } else {
@@ -114,24 +121,49 @@ struct SettingsView: View {
                             }
                         }
                         .pickerStyle(.menu)
-                        .tint(.secondary)
+                        .tint(DesignTokens.brandAccent)
                     }
                 }
             } header: {
-                Text("偏好")
+                settingsGroupHeader("偏好")
+            }
+
+            Section {
+                // 账本（task-ledger）地址：空=跟随当前主机换 :9300（对齐 Android inboxUrl）
+                TextField("账本地址（留空跟随当前主机 :9300）", text: $store.inboxUrlOverride)
+                    .keyboardType(.URL)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                NavigationLink {
+                    KpiDebugView()
+                } label: {
+                    Text("KPI 调试")
+                }
+            } header: {
+                settingsGroupHeader("账本与调试")
             } footer: {
-                HStack {
-                    Text("版本 \(Self.appVersion)")
-                    Spacer()
-                    if updateChecking {
-                        ProgressView()
-                    } else {
-                        Button("检查更新", action: checkUpdate)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("COTYK · One Human. Many Agents.\n人类主控的 AI Agent 协作工作台")
+                    Text("通知仅在 app 运行期间送达。")
+                    HStack {
+                        Text("版本 \(Self.appVersion)")
+                        Spacer()
+                        if updateChecking {
+                            ProgressView()
+                        } else {
+                            Button("检查更新", action: checkUpdate)
+                        }
                     }
                 }
             }
         }
         .navigationTitle("设置")
+        // 设置页分组：页面底（深靛渐变）+ 系统分组卡片（明度差天然可见）+ 组间距加大；
+        // 开关/下拉等控件选中态用品牌纯色小面积点缀
+        .listSectionSpacing(.custom(24))
+        .scrollContentBackground(.hidden)
+        .background(DesignTokens.pageBackground.ignoresSafeArea())
+        .tint(DesignTokens.brandAccent)
         .sheet(isPresented: $showEditor) {
             ProfileEditorSheet(profile: editing)
                 .environmentObject(store)
@@ -211,6 +243,13 @@ struct SettingsView: View {
     }
 }
 
+/// 设置页分组标题：14sp 半粗 + 次级色（T3 式层级，替代系统大写灰标题）
+private func settingsGroupHeader(_ title: String) -> some View {
+    Text(title)
+        .font(.system(size: 14, weight: .semibold))
+        .foregroundColor(DesignTokens.textSecondary)
+}
+
 /// 档案编辑弹窗：新增或编辑（名称 / URL / Token）
 struct ProfileEditorSheet: View {
     @EnvironmentObject private var store: ProfileStore
@@ -226,17 +265,21 @@ struct ProfileEditorSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("主机") {
+                Section {
                     TextField("名称（如：我的服务器）", text: $name)
                     TextField("http://100.x.x.x:58627", text: $url)
                         .keyboardType(.URL)
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
+                } header: {
+                    settingsGroupHeader("主机")
                 }
-                Section("API Token") {
+                Section {
                     SecureField("Bearer Token", text: $token)
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
+                } header: {
+                    settingsGroupHeader("API Token")
                 }
                 if let error = error {
                     Section {
@@ -244,6 +287,8 @@ struct ProfileEditorSheet: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(DesignTokens.pageBackground.ignoresSafeArea())
             .navigationTitle(profile == nil ? "添加主机" : "编辑主机")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -304,13 +349,13 @@ struct ImportServerSheet: View {
                     .padding(4)
                     .overlay(
                         RoundedRectangle(cornerRadius: 8)
-                            .stroke(Color.secondary.opacity(0.3))
+                            .stroke(DesignTokens.glassStroke)
                     )
                     .overlay(alignment: .topLeading) {
                         if text.isEmpty {
                             Text("粘贴 kimi-mobile://connect 链接或 JSON 卡片")
                                 .font(.callout)
-                                .foregroundColor(.secondary)
+                                .foregroundColor(DesignTokens.textTertiary)
                                 .padding(.top, 12)
                                 .padding(.leading, 9)
                                 .allowsHitTesting(false)
@@ -324,6 +369,7 @@ struct ImportServerSheet: View {
                 Spacer()
             }
             .padding()
+            .background(DesignTokens.pageBackground.ignoresSafeArea())
             .navigationTitle("导入服务器")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -1,6 +1,59 @@
-# COTYK 版本记录
+## 1.1.33 (2026-12-17)
+- 对话页忙/闲回归根治（与桌面端 1.1.26 同源）：kimi 原生服务把后台任务回调通知（`<notification id="task:bash-…:failed" …>`）当会话 `active` prompt 下发时，`active` 文本被系统注入判定滤空 → `active=null` → 轮询误判「busy 消失」把「工作中」误清（桌面实证 body=951B → active=null）。修：`Api.parsePromptQueue(data)` 纯函数——**`active` 对象存在即忙**，文本全为系统注入时产出 `QueuedPrompt(system=true, text="")` 绝不返回 null；`queued[]` 幻影仍跳过（旧行为）；`ChatActivity` 的闲→忙/忙→闲判定只认 `active != null || queued 非空`（system active 算忙），但 system active 不匹配本地回显文本、不建「执行中」用户气泡、不显示幻影文本
+- 测试：新增 `ActiveSystemPromptTest` 7 用例（Robolectric）；全量 159 用例绿
+- 另含工作树既有未提交的 FIX-SCROLL-FOLLOW 复发修复（`nextAutoFollow` 重锁条件改严格贴底 `isAtBottom()`、键盘弹出受手势锁门控；AutoFollowActivityTest/AutoFollowScrollTest 补用例）
 
-## Unreleased（攒批发版，未 bump 版本号）
+## 1.1.32 (2026-12-13)
+- versionCode 74→75 顺延（1.1.31 已发布，本版补齐同一组修复的最终形态）
+- **失败主机冷却 + 沿用上次成功快照**：连续失败 60s→120s→240s→480s
+  （上限 600s）退避，冷却期内不发请求、直接用上次快照——目录条目不会因
+  主机掉线凭空消失，刷新也不再每轮为离线主机白等一轮预算。
+- 被新一轮刷新打断的请求（`InterruptedIOException`）**不记失败**：否则打断
+  会一路推高失败 streak，冷却形同失效（实测记了 240s 冷却却在 18s 后又
+  发起请求）。
+- 增量渲染阶段不覆盖「待处理」角标（pendingCount=null 时保持原样）。
+- 新增 `SessionsLoadIsolationTest` 第二例（冷却跳过后第二轮刷新不再白等）；
+  全量单测 147 passed。
+
+## 1.1.31 (2026-12-13)
+- versionCode 73→74 顺延
+- **会话目录"一直在转"根治**（mi-9 实测：1.1.30 上 X1 挂死后目录卡死）：
+  `loadAll` 原先对每台主机 `future.get()` 串行等待，一台离线主机的
+  `readTimeout(30s)` 会把整个目录拖到 30s 后才渲染；60s 后自动刷新又重来，
+  表现就是转圈不停。改为**增量渲染**：任一主机结果一到就立刻合并渲染，
+  并给整轮加载加 12s 总预算——超预算的主机取消在飞请求、按失败提示，
+  不再阻断其他主机。
+- **`serverType()` 锁内网络请求移除**：原 `synchronized` 块里调 `getMeta`，
+  同一轮其他主机的线程被串行阻塞（mi-9 日志实测 11s "Long monitor
+  contention"），主机越多越慢。改为锁外探测、锁内只做缓存写入。
+- **失败主机冷却 + 沿用上次快照**：连续失败按 60s→120s→240s→480s（上限
+  600s）退避，冷却期内不再发请求、直接复用上次成功快照，目录条目不会因
+  主机掉线凭空消失；成功即清零冷却与失败计数。被新一轮刷新打断的请求
+  （`InterruptedIOException`）**不记失败**——否则打断会一路推高 streak，
+  冷却形同失效（实测记了 240s 冷却却 18s 后又发请求）。
+- 新增 `SessionsLoadIsolationTest` 两例：慢主机排前 + NO_RESPONSE 时快主机
+  会话 12s 内渲染（实测 0.8s，旧实现 ≥30s）；第二轮刷新不再为离线主机白等。
+  全量单测 147 passed。
+
+## 1.1.30 (2026-12-13)
+- versionCode 72→73、versionName 1.1.29→1.1.30 顺延（线上安卓实为 1.1.27(70)）
+- **1.1.28 / 1.1.29 从未发布**：两者的代码改动自本版起一并生效。此前 CHANGELOG 里
+  「线上安卓 1.1.28(71)」的说法不成立——`versionCode` 当年是从 70 直接跳到 72 的，
+  71 这一号从未使用；两个版本都只提交进仓，未走 `scripts/release-upload.sh` 发版，
+  所以 `latest.json` 的 android 段仍停在 1.1.27(70)。
+- 模型池 grants[] 解析补 model_key 形态：账本下发的是
+  `{realm_id, model_key, decision, enabled}`，没有 `model_id` 字段，原解析只读
+  `model_id` → 每行被丢弃 → `deniedModelIds()` 恒空，显式 Deny 在选择器上完全
+  失效（服务端 v0.12.7 与桥 1.7.5 同步修复同一链路）。新增
+  `ModelPoolGrant.modelIdOf()`：model_id → model → model_key 去 backend 前缀；
+  新增 ModelPoolTest 1 例（30 passed）
+
+## 1.1.29 (2026-12-08)
+- versionCode 71→72 顺延
+- FIX-SCROLL-FOLLOW：上滑阅读最近几条内容时被闲时刷新（15s 轮询/WS 帧）拽底根治——原 `isNearBottom()` 阈值「倒数第 3 条内即算在底部」在阅读尾部时必然命中，刷新走 `atBottom -> scrollToBottom()`。改 `autoFollowBottom` 手势锁：`onScrolled(dy<0)` 或 `DRAGGING` 时解锁，`dy>0 && isNearBottom()` 回底重锁；刷新决策改 `autoFollowBottom && atBottom -> scrollToBottom()`，首进与发送后滚底行为不变。新增 AutoFollowScrollTest / AutoFollowActivityTest 回归
+
+## 1.1.28 (2026-12-07)
+- versionCode 70→71 顺延
 - MODEL-POOL-ROUTABLE-SCOPE（客户端侧，配套服务端 model-pool-routable-scope-01）：模型池条目解析 `routable_scope`（`gateway`=仅网关路由别名 auto:*、`native`=仅原生真名、`both`=皆可；旧服务端无该字段时为空串，一律不过滤，向后兼容）；会话页模型选择器在 origin=native 的会话（kimi 原生服务持有，CLI 原生进程直连）剔除 `routable_scope=gateway` 条目——这类别名经桥边界会被剥离，native 会话选了不生效且会显示不实模型名；bridge 会话/未知 origin 不过滤，设置页「新会话默认值·模型」不改动（新建会话走 SDK/网关路径，别名合法）；过滤与既有主机后端收敛合并为 `ModelPool.forSelector(origin, backend)`（锁定/拒绝判定仍用未过滤池），当前值恰为被剔条目时沿用既有兜底保留「自定义（值）」不静默切换；新增 ModelPoolTest 6 例 + ChatModelPoolUiTest 4 例回归
 - FIX-POOL-HOST-RACE（G0 连续打回的真正根因）：ChatActivity.hostBackend 由 `by lazy` 改计算属性——
   serverType 默认 "kimi"（meta 未回的占位），lazy 若在 loadModels 先求值会缓存成 ""，meta 回到 claude
@@ -62,7 +115,7 @@
 ## 1.1.17 (2026-11-26)
 - Android 1.1.17(60) 正式发版：批2 审批 kind 修正为 g15_approval + 409 detail 原样展示；G15 批2 CP-ANOMALY 异常确认弹窗（owner 手动批2 不再被 409 卡）；服务端版本联动——设置页版本行 + 兼容性横幅；release APK 正式 keystore 签名构建通过（versionCode=60 versionName=1.1.17）
 
-## Unreleased (2026-11-26)
+## 1.1.31 (2026-12-13)
 - 服务端版本联动（server-version 客户端侧）：设置页「服务端」卡片显示已配对服务端版本（来源优先 Realm Manifest 的 server_version/min_client_version，回落 GET {账本}/api/v1/meta；两处都没有则隐藏该行）；兼容性横幅——服务端 min_client_version 高于本客户端时收件箱顶部提示「请到 GitHub 升级」，服务端版本低于客户端声明的 min_server_version（常量 0.1.0）时提示「请联系管理员升级服务端」；判定在进 app / inbox 刷新时做一次并缓存到本次会话；旧服务端（无 meta 端点 404）无任何横幅、行为与现状一致。
 - 批2 G15 审批卡接入服务端 approval-harden-01 CP-ANOMALY 异常门槛：inbox 解析 `anomaly_flags`（兼容字符串数组与 {flag,name,check,detail} 对象数组）；命中非空时批准按钮变「批准（需确认）」，点击弹「该单命中交付异常启发式」确认框——flag 列表（单行截断点击展开）+ 理由输入（≥10字，不足本地拦截）+「确认合并/再想想」；确认后 POST /api/v1/approve 带 `kind=g15_approval` + `confirm_anomaly=true` + `confirm_note`，409 服务端 detail 原样展示在对话框底部可改理由重试；无 anomaly_flags 保持现有一键批准。批2 请求始终带 kind=g15_approval（服务端对 approved 态 MR 收 merge_approval 会 409），无裸批缺 kind 问题。
 

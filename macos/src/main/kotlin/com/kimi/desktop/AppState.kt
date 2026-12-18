@@ -125,6 +125,22 @@ class AppState {
 
     /** 各主机已归档会话（loadSidebar 每次刷新；供侧边栏「已归档」折叠区） */
     var archivedSessions = mutableStateListOf<SessionItem>()
+
+    // ---- FIX-SIDEBAR-ISOLATION（2026-12-17）：每主机独立拉取/发布 + 退避 + 快照保留 ----
+    /** 每台主机的最后一次侧栏快照（成功或失效保留；失败时 isStale=true，不再把该主机会话从列表删光） */
+    val hostSnapshots = mutableStateMapOf<String, HostSidebarSnapshot>()
+    /** 每台主机连续失败次数（退避用：成功清零；BLOCKED 不计数，置 authBlocked 停自动重试） */
+    val hostFailureCounts = mutableMapOf<String, Int>()
+    /** 每台主机下次允许重试的时间（epoch ms；0/缺失 = 立即可试） */
+    val hostNextRetryAt = mutableMapOf<String, Long>()
+    /** 每台主机当前是否 authBlocked（手动刷新/凭据变更时清除） */
+    val hostAuthBlocked = mutableMapOf<String, Boolean>()
+    /** 侧栏过期主机的 profileId 集合（拉取失败/退避中，显示的是旧数据）——UI 变暗+标注「离线 · 数据截至…」 */
+    var staleProfiles by mutableStateOf<Set<String>>(emptySet())
+    /** 主机侧栏拉取进行中数量（用于 loading 指示：任一在拉即 true） */
+    var hostFetchesInFlight by mutableStateOf(0)
+    internal val hostFetchMutex = Mutex()
+
     var activeSessionId by mutableStateOf("")
     var sessionsLoading by mutableStateOf(false)
     var sidebarError by mutableStateOf<String?>(null)
@@ -200,6 +216,8 @@ class AppState {
     /** 各会话最近一次调和结果的内容指纹（无变化不刷新，见 reconcileHistory）；切会话时随 resetOlderHistory 清空 */
     private val historyFingerprints = HashMap<String, String>()
     var busy by mutableStateOf(false)
+    /** 本地正执行 /compact 压缩会话历史（进行中在顶部状态条回显「压缩中…」，不另造 UI） */
+    var compacting by mutableStateOf(false)
     /** 最近一次 reconcileHistory 是否应用了变化（busy 轮询据此做 15s→30s 退避） */
     var lastReconcileChanged by mutableStateOf(false)
     var phase by mutableStateOf("")
@@ -299,6 +317,19 @@ class AppState {
         sidebarRefreshRequests.trySend(Unit)
     }
 
+    /**
+     * 对话页轮询/WS 得到的实时忙闲，同步回侧栏会话项：
+     * 此前侧栏 SessionItem.busy 只由整表 loadSidebar 覆盖，launch 一受慢主机拖雷
+     * （beelink 离线 4×30s 超时 ≈121s）就跑在实时状态后面 → 侧栏徽标跟对话页不一致。
+     * 只改 busy；不改排序/其他字段。找不到该会话（未加载）时无操作。
+     */
+    fun setSessionBusy(sessionId: String, busy: Boolean) {
+        val idx = sessions.indexOfFirst { it.id == sessionId && it.profileId == activeProfileId }
+        if (idx >= 0 && sessions[idx].busy != busy) {
+            sessions[idx] = sessions[idx].copy(busy = busy)
+        }
+    }
+
     fun updateLedgerUrl(url: String) {
         val normalized = url.trim().trimEnd('/')
         if (normalized == ledgerUrl) return
@@ -387,6 +418,7 @@ class AppState {
      * - 历史中已出现相同文本的 user 消息 → 回显确认移除；
      * - 服务端队列里有的 → 回显标记为排队中；本地没有回显的队列条目（其他端提交/重启后）→ 直接显示为排队中气泡；
      * - activePrompt（data.active，当前执行中）匹配的回显 → 标记"执行中"（不再是排队中）；执行中的消息绝不标"未送达"；
+     *   active 为系统注入文本（system=true）时仍计为会话忙（sessionBusy），但不参与回显文本匹配/不建气泡；
      *   无本地回显的 active 条目 → 重建为"执行中"气泡；
      * - 既不在历史也不在队列/执行中的本地回显：存在未超 60s（POST 在途）→ 原样保留；
      *   超 60s → 视为被服务端丢弃（幻影 busy 丢队列 prompt，上游 MoonshotAI/kimi-code#3127），标记"未送达"；
@@ -425,7 +457,7 @@ class AppState {
         val sessionBusy = activePrompt != null || queuedPrompts.isNotEmpty()
         for (p in mine) {
             val inQueue = queuedPrompts.any { sameText(it.text, p.text) }
-            val isActive = activePrompt != null && sameText(activePrompt.text, p.text)
+            val isActive = activePrompt != null && !activePrompt.system && sameText(activePrompt.text, p.text)
             val awaitingTurn = !inQueue && !isActive && now - p.createdAt > 60_000 && sessionBusy
             val undelivered = !inQueue && !isActive && now - p.createdAt > 60_000 && !sessionBusy
             val queued = inQueue && !isActive && !undelivered && !awaitingTurn
@@ -444,7 +476,8 @@ class AppState {
             out.add(ChatMessage(p.id, "user", p.text, queued = p.queued, executing = p.executing, undelivered = p.undelivered, awaitingTurn = p.awaitingTurn, timeMillis = p.createdAt, imageFileIds = p.imageFileIds, localImageBytes = p.localImageBytes, promptId = promptId))
         }
         // active 里有、历史与本地回显都没有的条目（其他端提交的执行中 prompt）→ 执行中气泡
-        if (activePrompt != null) {
+        // FIX-ACTIVE-SYSTEM：system=true 的 active（后台任务通知等幻影注入文本）不重建用户气泡，只参与忙闲判定
+        if (activePrompt != null && !activePrompt.system) {
             val confirmed = history.any { it.role == "user" && sameText(it.text, activePrompt.text) }
             val echoed = pendingEchoes.any { it.sessionId == sessionId && sameText(it.text, activePrompt.text) }
             if (!confirmed && !echoed) {

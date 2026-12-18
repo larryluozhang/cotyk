@@ -194,6 +194,23 @@ class ModelPoolTest {
     }
 
     @Test
+    fun fetchModelPool_parsesGrantsWithModelKeyOnly() {
+        // 账本 grants[] 真实形态：{realm_id, model_key, decision, enabled}，
+        // 没有 model_id。只读 model_id 会把每行丢弃 → Deny 在选择器上失效。
+        val data = poolData()
+            .put("policy_mode", "ALLOWLIST")
+            .put("grants", JSONArray()
+                .put(JSONObject().put("model_key", "kimi:m-a")
+                    .put("decision", "allow").put("enabled", true))
+                .put(JSONObject().put("model_key", "kimi:m-b")
+                    .put("decision", "deny").put("enabled", true)))
+        server.enqueue(envelope(data))
+        val pool = Api.fetchModelPool(base(), "tok")!!
+        assertEquals(setOf("m-a", "m-b"), pool.grants.map { it.modelId }.toSet())
+        assertEquals(setOf("m-b"), pool.deniedModelIds())
+    }
+
+    @Test
     fun fetchModelPool_policyFieldsAbsent_defaultOpen() {
         server.enqueue(envelope(poolData()))
         val pool = Api.fetchModelPool(base(), "tok")!!

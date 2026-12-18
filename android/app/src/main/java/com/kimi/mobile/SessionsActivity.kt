@@ -32,6 +32,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 
 /** 调度工作区是跨主机虚拟入口：各主机中 id 为此值的工作区合并展示为一个「🤖 调度任务」 */
 private const val AGENT_DISPATCH_WORKSPACE_ID = "__agent_dispatch__"
@@ -96,6 +97,13 @@ class SessionsActivity : CotykActivity() {
 
     private val serverTypeCache = ConcurrentHashMap<String, String>()
     private val serverTypeLocks = ConcurrentHashMap<String, Any>()
+
+    /** 上次成功拿到的各主机会话快照：某主机失败/超时时先沿用，避免目录条目凭空消失 */
+    private val lastGoodByProfile = HashMap<String, ProfileSnapshot>()
+    /** 失败主机冷却截止时刻：冷却期内跳过该主机（直接用上次快照），
+     *  避免每轮刷新都为挂死的主机耗满预算（2026-12-13 mi-9 实证）。 */
+    private val profileCooldownUntil = HashMap<String, Long>()
+    private val profileFailStreak = HashMap<String, Int>()
 
     private val searchRunnable = Runnable {
         val query = searchInput.text.toString().trim()
@@ -593,20 +601,80 @@ class SessionsActivity : CotykActivity() {
         if (profile.proxy && profile.route.isNotEmpty()) LedgerProxy.clientToken(this)
         else Prefs.sanitizeToken(profile.token)
 
+    /** 单轮加载的总超时上限（毫秒）：某台主机挂死不得拖住整个目录。
+     *  超出后该主机按失败处理，其余主机结果照常渲染。 */
+    private val loadBudgetMs = 12_000L
+    /** 失败冷却基数（毫秒）：连续失败按 2 倍递增，上限 10 分钟。
+     *  冷却期内不发起该主机请求，直接用上次快照，避免每轮都白等一轮预算。 */
+    private val cooldownBaseMs = 60_000L
+    private val cooldownMaxMs = 600_000L
+
     private fun loadAll() {
         val generation = ++loadGeneration
         loadPool?.shutdownNow()
         val profiles = Prefs.profiles(this)
         swipeRefresh.isRefreshing = true
         Thread {
+            val now = System.currentTimeMillis()
+            // 冷却中的主机直接复用上次快照（不占线程、不占预算）
+            val cooling = profiles.filter { (profileCooldownUntil[it.id] ?: 0L) > now }
+            val active = profiles.filter { (profileCooldownUntil[it.id] ?: 0L) <= now }
             val pool = Executors.newFixedThreadPool(3)
             loadPool = pool
+            val completion = java.util.concurrent.ExecutorCompletionService<Pair<HostProfile, ProfileSnapshot>>(pool)
             try {
-                val futures = profiles.map { profile ->
-                    pool.submit<ProfileSnapshot> { loadProfile(profile) }
+                for (profile in active) {
+                    completion.submit {
+                        profile to loadProfile(profile)
+                    }
                 }
-                val snapshots = futures.mapNotNull { future ->
-                    try { future.get() } catch (e: Exception) { null }
+                // 完成即渲染（CompletionService）：此前是 futures 按序 future.get()，
+                // 一台离线主机（readTimeout 30s）就把整个目录卡住 30s，且排序靠前的
+                // 慢主机会连带拖住其后已就绪的主机。现在谁先回来先渲染谁，
+                // 整轮再加 12s 总预算兜底（2026-12-13 mi-9 实证"一直在转"）。
+                val snapshots = ArrayList<ProfileSnapshot>(profiles.size)
+                for (profile in cooling) {
+                    // 冷却期：沿用上次成功快照；从未成功过则只报一行失败
+                    snapshots.add(
+                        lastGoodByProfile[profile.id] ?: ProfileSnapshot(
+                            profile, emptyList(), emptyList(),
+                            java.net.SocketTimeoutException("主机不可达（冷却中）")
+                        )
+                    )
+                }
+                val pending = active.toMutableSet()
+                val deadline = System.currentTimeMillis() + loadBudgetMs
+                while (pending.isNotEmpty()) {
+                    val remain = deadline - System.currentTimeMillis()
+                    val future = if (remain > 0) completion.poll(remain, TimeUnit.MILLISECONDS)
+                                 else completion.poll()
+                    if (future == null) break  // 预算耗尽：剩余主机按失败收口
+                    val pair = try {
+                        future.get()
+                    } catch (e: Exception) {
+                        // 被新一轮 loadAll 打断（shutdownNow）/当前轮已过期：不是主机
+                        // 的错，绝不记失败——否则打断会把冷却 streak 一路推高，冷却
+                        // 形同失效（2026-12-13 mi-9 实测：记 240s 冷却却 18s 后又发请求）
+                        future.cancel(true)
+                        continue
+                    }
+                    if (generation != loadGeneration) return@Thread
+                    pending.remove(pair.first)
+                    snapshots.add(recordOutcome(pair.first, pair.second))
+                    renderSnapshots(generation, profiles, snapshots, null)
+                }
+                if (generation != loadGeneration) return@Thread
+                // 预算耗尽仍未回来的主机：取消在飞请求、记失败，其余照常渲染
+                for (profile in pending) {
+                    snapshots.add(
+                        recordOutcome(
+                            profile,
+                            ProfileSnapshot(
+                                profile, emptyList(), emptyList(),
+                                java.net.SocketTimeoutException("主机响应超时")
+                            )
+                        )
+                    )
                 }
                 // MOB-1.4：顺带拉待处理收件箱计数，high/medium 角标挂到顶栏 btnInbox（失败静默，不阻塞会话加载）
                 val pendingCount = try {
@@ -614,57 +682,7 @@ class SessionsActivity : CotykActivity() {
                         .count { it.severity == "high" || it.severity == "medium" }
                 } catch (e: Exception) { null }
                 if (generation != loadGeneration) return@Thread
-
-                val merged = LinkedHashMap<String, SessionItem>()
-                for (snapshot in snapshots) {
-                    for (session in snapshot.sessions) {
-                        merged[sessionKey(snapshot.profile.id, session.id)] = session
-                    }
-                }
-                val sessions = sortSessions(merged.values)
-                val workspaceMap = snapshots.associate { it.profile.id to it.workspaces }
-                val failures = snapshots.mapNotNull { snapshot ->
-                    snapshot.error?.let { snapshot.profile to it }
-                }
-
-                for (s in sessions) {
-                    ApprovalNotifier.sync(
-                        this@SessionsActivity, s.id, s.title,
-                        approvalIds = if (s.pendingInteraction == "approval") listOf("flag") else emptyList(),
-                        questionIds = if (s.pendingInteraction == "question") listOf("flag") else emptyList(),
-                        profileId = s.profileId
-                    )
-                }
-                if (generation != loadGeneration) return@Thread
-                handler.post {
-                    if (generation != loadGeneration) return@post
-                    hostProfiles = profiles
-                    // 待处理角标：仅 high/medium 计数，0 或拉取失败时回退纯文字
-                    if (pendingCount != null && pendingCount > 0) {
-                        btnInbox.text = "待处理($pendingCount)"
-                    } else {
-                        btnInbox.text = "待处理"
-                    }
-                    workspacesByProfile = workspaceMap
-                    allSessions.clear()
-                    allSessions.addAll(sessions)
-                    setupSecondaryFilters()
-                    refreshNewTarget()
-                    showLoadErrors(failures)
-                    applyFilter()
-                    renderDispatchSection()
-                    swipeRefresh.isRefreshing = false
-                    if (profiles.size == 1 && failures.size == 1) {
-                        when (val error = failures[0].second) {
-                            is ApiException -> handleError(error)
-                            else -> Toast.makeText(
-                                this,
-                                "加载失败：${error.message}",
-                                Toast.LENGTH_LONG
-                            ).show()
-                        }
-                    }
-                }
+                renderSnapshots(generation, profiles, snapshots, pendingCount, done = true)
             } catch (e: Exception) {
                 handler.post {
                     if (generation != loadGeneration) return@post
@@ -680,13 +698,98 @@ class SessionsActivity : CotykActivity() {
         }.start()
     }
 
+    /** 记一次主机结果：成功→清冷却、留快照；失败→升冷却，展示沿用上次快照的会话。 */
+    private fun recordOutcome(profile: HostProfile, snapshot: ProfileSnapshot): ProfileSnapshot {
+        if (snapshot.error == null) {
+            profileFailStreak.remove(snapshot.profile.id)
+            profileCooldownUntil.remove(snapshot.profile.id)
+            lastGoodByProfile[snapshot.profile.id] = snapshot
+            return snapshot
+        }
+        val streak = (profileFailStreak[snapshot.profile.id] ?: 0) + 1
+        profileFailStreak[snapshot.profile.id] = streak
+        val wait = (cooldownBaseMs shl (streak - 1).coerceAtMost(4))
+            .coerceAtMost(cooldownMaxMs)
+        profileCooldownUntil[snapshot.profile.id] = System.currentTimeMillis() + wait
+        android.util.Log.w(
+            "SessionsActivity",
+            "${profile.name} 第 ${streak} 次失败，冷却 ${wait / 1000}s：${snapshot.error.message}"
+        )
+        // 展示层沿用上次成功快照（错误仍保留，顶部提示不丢）
+        val last = lastGoodByProfile[snapshot.profile.id]
+        return if (last != null) {
+            last.copy(error = snapshot.error)
+        } else snapshot
+    }
+
+    /** 已到手的各主机快照 → 合并列表并渲染；done=false 时保留刷新指示器。 */
+    private fun renderSnapshots(
+        generation: Int,
+        profiles: List<HostProfile>,
+        snapshots: List<ProfileSnapshot>,
+        pendingCount: Int?,
+        done: Boolean = false
+    ) {
+        if (generation != loadGeneration) return
+        val merged = LinkedHashMap<String, SessionItem>()
+        for (snapshot in snapshots) {
+            for (session in snapshot.sessions) {
+                merged[sessionKey(snapshot.profile.id, session.id)] = session
+            }
+        }
+        val sessions = sortSessions(merged.values)
+        val workspaceMap = snapshots.associate { it.profile.id to it.workspaces }
+        val failures = snapshots.mapNotNull { snapshot ->
+            snapshot.error?.let { snapshot.profile to it }
+        }
+        for (s in sessions) {
+            ApprovalNotifier.sync(
+                this@SessionsActivity, s.id, s.title,
+                approvalIds = if (s.pendingInteraction == "approval") listOf("flag") else emptyList(),
+                questionIds = if (s.pendingInteraction == "question") listOf("flag") else emptyList(),
+                profileId = s.profileId
+            )
+        }
+        if (generation != loadGeneration) return
+        handler.post {
+            if (generation != loadGeneration) return@post
+            hostProfiles = profiles
+            // 待处理角标：仅 high/medium 计数；pendingCount=null（增量渲染阶段
+            // 还没拉到）时保持原样，避免中途把数字刷成纯文字再刷回来
+            if (pendingCount != null) {
+                btnInbox.text = if (pendingCount > 0) "待处理($pendingCount)" else "待处理"
+            }
+            workspacesByProfile = workspaceMap
+            allSessions.clear()
+            allSessions.addAll(sessions)
+            setupSecondaryFilters()
+            refreshNewTarget()
+            showLoadErrors(failures)
+            applyFilter()
+            renderDispatchSection()
+            if (done) {
+                swipeRefresh.isRefreshing = false
+                if (profiles.size == 1 && failures.size == 1) {
+                    when (val error = failures[0].second) {
+                        is ApiException -> handleError(error)
+                        else -> Toast.makeText(
+                            this,
+                            "加载失败：${error.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+        }
+    }
+
     private fun loadProfile(profile: HostProfile): ProfileSnapshot {
         val type = serverType(profile)
         val sessions = try {
             Api.listSessions(server(profile), token(profile))
         } catch (e: Exception) {
             android.util.Log.e("SessionsActivity", "loadProfile ${profile.name} listSessions failed: ${e.javaClass.name}: ${e.message}", e)
-            return ProfileSnapshot(profile, emptyList(), loadWorkspaces(profile), e)
+            return ProfileSnapshot(profile, emptyList(), emptyList(), e)
         }
         val ws = loadWorkspaces(profile)
         return ProfileSnapshot(
@@ -702,22 +805,24 @@ class SessionsActivity : CotykActivity() {
         emptyList()
     }
 
+    /** 主机类型探测。锁内**绝不发网络请求**：此前 synchronized 块里调 getMeta，
+     *  同一轮其他主机的线程被串行卡住（mi-9 实测 11s "Long monitor
+     *  contention"），叠加 hosts 多时等于按主机数倍增等待。 */
     private fun serverType(profile: HostProfile): String {
         serverTypeCache[profile.id]?.let { return it }
-        val lock = serverTypeLocks.computeIfAbsent(profile.id) { Any() }
-        return synchronized(lock) {
-            serverTypeCache[profile.id]?.let { return@synchronized it }
-            val type = try {
-                Api.getMeta(server(profile), token(profile))
-                    .optString("server", "")
-                    .trim()
-                    .lowercase()
-                    .ifEmpty { "kimi" }
-            } catch (e: Exception) {
-                ""
-            }
-            serverTypeCache[profile.id] = type
-            type
+        val type = try {
+            Api.getMeta(server(profile), token(profile))
+                .optString("server", "")
+                .trim()
+                .lowercase()
+                .ifEmpty { "kimi" }
+        } catch (e: Exception) {
+            ""
+        }
+        // 仅缓存写入加锁（并发探测同一主机最多重复一次请求，代价远小于串行化）
+        synchronized(serverTypeLocks.computeIfAbsent(profile.id) { Any() }) {
+            serverTypeCache.putIfAbsent(profile.id, type)
+            return serverTypeCache[profile.id] ?: type
         }
     }
 

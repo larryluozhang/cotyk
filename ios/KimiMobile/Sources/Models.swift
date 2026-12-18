@@ -13,6 +13,12 @@ struct SessionItem: Identifiable, Equatable, Hashable {
     let updatedAt: String
     let busy: Bool
     let workspaceId: String
+    /// 待交互状态（列表项 pending_interaction 字段）："none" / "approval" / "question"
+    let pendingInteraction: String
+    var lastPrompt: String? = nil
+
+    /// 是否有待审批/待回答（列表徽标与全局横幅用）；任何非 none 状态都优先展示
+    var hasPending: Bool { pendingInteraction != "none" }
 }
 
 struct WorkspaceItem: Identifiable, Equatable {
@@ -29,6 +35,8 @@ struct ChatMessage: Identifiable, Equatable {
     var isStreaming: Bool = false
     /// 排队中的用户消息（busy 时服务端 status="queued"，轮到执行前不进历史）
     var isQueued: Bool = false
+    /// 排队 prompt 的服务端 id（prompt_id），用于实时注入；尚未拉取到时为空
+    var queuedPromptId: String = ""
     /// 执行中：文本与 GET /prompts?status=queued 的 data.active 匹配
     /// （v0.37.2：active 是当前正在执行的 prompt，不在 queued[] 里），UI 显示"执行中"而非"排队中"
     var isExecuting: Bool = false
@@ -51,7 +59,7 @@ struct ApprovalItem: Identifiable, Equatable {
     let summary: String // tool_input_display.summary
     /// tool_input_display.kind（如 "plan_review"；缺省 ""）
     var displayKind: String = ""
-    /// 方案正文（tool_input_display.plan，方案审批 sheet 用 MarkdownContent 渲染）
+    /// 方案正文（tool_input_display.plan，方案审批 sheet 用 MarkdownUI 渲染）
     var plan: String = ""
     /// 方案选项（tool_input_display.options，批准时随 selected_label 上报；复用问卷选项模型）
     var options: [QuestionOption] = []

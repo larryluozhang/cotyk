@@ -111,10 +111,10 @@ def gt(a, b):
 sys.exit(0 if gt(parts(sys.argv[1]), parts(sys.argv[2])) else 1)
 ' "$BUILD_VER" "$REMOTE_VER" 2>/dev/null; then
   echo "== $PLATFORM 发版闸门通过 =="
-  ok "本地 $PLATFORM=$BUILD_VER（packageVersion=$EXPECT_PKG）> 远端 $PLATFORM=$REMOTE_VER"
+  ok "本地 $PLATFORM=${BUILD_VER}（packageVersion=${EXPECT_PKG}）> 远端 $PLATFORM=$REMOTE_VER"
   exit 0
 else
   err "本地 $PLATFORM=$BUILD_VER 未严格大于远端 $PLATFORM=$REMOTE_VER"
-  err "远端已发布 $PLATFORM=$REMOTE_VER（可能其他会话已发版），请 git pull 后重新 bump"
+  err "远端已发布 $PLATFORM=${REMOTE_VER}（可能其他会话已发版），请 git pull 后重新 bump"
   exit 1
 fi

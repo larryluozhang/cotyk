@@ -4,6 +4,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import java.io.File
@@ -184,6 +185,107 @@ class CliConfigBackendTest {
         // 清单不含该模型（自定义值）时无法判定归属，不误报
         assertNull(FederationApi.providerMismatchWarning(models, "gpt-99-turbo", "anthropic"))
         assertNull(FederationApi.providerMismatchWarning(models, "gpt-5", ""))
+    }
+
+    // ---- B3：字段表按后端分派 + 空清单不假警告 + 越界本地拒写（owner 2026-12-14）----
+
+    @Test
+    fun `editable fields differ per backend - codex full kimi claude trimmed`() {
+        val codex = FederationApi.editableFieldsFor("codex")
+        val kimi = FederationApi.editableFieldsFor("kimi")
+        val claude = FederationApi.editableFieldsFor("claude")
+
+        assertEquals(
+            listOf("model", "model_provider", "sandbox_mode", "approval_policy", "model_context_window"), codex
+        )
+        assertEquals(listOf("model", "model_provider"), kimi)
+        assertEquals(listOf("model", "model_provider"), claude)
+        // codex 专有键不得出现在 kimi/claude 可编辑集
+        for (codexOnly in listOf("sandbox_mode", "approval_policy", "model_context_window")) {
+            assertTrue("kimi 不应含 $codexOnly", codexOnly !in kimi)
+            assertTrue("claude 不应含 $codexOnly", codexOnly !in claude)
+        }
+    }
+
+    @Test
+    fun `codex field set unchanged - regression anchor for B3`() {
+        // B3 契约：codex 可编辑字段与改动前完全一致，防回归
+        assertEquals(FederationApi.codexEditableFields(),
+            listOf("model", "model_provider", "sandbox_mode", "approval_policy", "model_context_window"))
+        // visible == editable（codex 无只读字段）
+        assertEquals(FederationApi.visibleFieldsFor("codex"), FederationApi.editableFieldsFor("codex"))
+    }
+
+    @Test
+    fun `claude provider is read-only but model stays editable`() {
+        assertEquals(listOf("model_provider"), FederationApi.readOnlyFieldsFor("claude"))
+        assertTrue(FederationApi.readOnlyFieldsFor("codex").isEmpty())
+        assertTrue(FederationApi.readOnlyFieldsFor("kimi").isEmpty())
+        // claude 可编辑（model）+ 只读（model_provider）均为可见字段
+        assertEquals(listOf("model", "model_provider"), FederationApi.visibleFieldsFor("claude"))
+    }
+
+    @Test
+    fun `load cli config only surfaces backend-scoped fields into values`() {
+        LedgerTestServer { req ->
+            when (req.path) {
+                "/api/v1/cli-config" -> LedgerTestResponse(
+                    """{"code":0,"msg":"ok","data":{"backend":"kimi","config":{
+                        "model":"auto:kimi","model_provider":"kimi",
+                        "sandbox_mode":"workspace-write","approval_policy":"never","model_context_window":"272000"}}}"""
+                )
+                "/api/v1/config" -> LedgerTestResponse("""{"code":0,"msg":"ok","data":{"restart_pending":false}}""")
+                else -> LedgerTestResponse("""{"code":0,"msg":"ok","data":{}}""")
+            }
+        }.use { server ->
+            val kimi = HostProfile("p", "mac:kimi", server.url, "", type = "kimi")
+            val cfg = FederationApi.loadCliConfig(kimi, "kimi")
+            // values 只含 kimi 可见字段；codex 专有键进 nested（脱敏只读）
+            assertEquals(setOf("model", "model_provider"), cfg.values.keys)
+            assertEquals("auto:kimi", cfg.values["model"])
+            assertTrue("sandbox_mode" in cfg.nested)
+            assertTrue("approval_policy" in cfg.nested)
+            assertTrue("model_context_window" in cfg.nested)
+        }
+    }
+
+    @Test
+    fun `save rejects out-of-scope codex field for kimi locally without request`() {
+        LedgerTestServer { req ->
+            // 越界字段本地拒绝，不应发请求；到达即为失败
+            error("kimi 保存 codex 专有字段不应发请求，实际 ${req.path}")
+        }.use { server ->
+            val kimi = HostProfile("p", "mac:kimi", server.url, "", type = "kimi")
+            try {
+                FederationApi.saveCliConfig(kimi, "kimi", mapOf("sandbox_mode" to "workspace-write"))
+                fail("应本地拒绝越界字段")
+            } catch (e: IllegalArgumentException) {
+                assertTrue(e.message!!.contains("sandbox_mode"))
+            }
+        }
+    }
+
+    @Test
+    fun `kimi save allows only model and provider`() {
+        var calls = 0
+        LedgerTestServer { req ->
+            if (req.path == "/api/v1/config") LedgerTestResponse("""{"code":0,"msg":"ok","data":{"restart_pending":false}}""")
+            else { calls++; LedgerTestResponse("""{"code":0,"msg":"ok","data":{"backend":"kimi","config":{"model":"auto:kimi","model_provider":"kimi"}}}""") }
+        }.use { server ->
+            val kimi = HostProfile("p", "mac:kimi", server.url, "", type = "kimi")
+            FederationApi.saveCliConfig(kimi, "kimi", mapOf("model" to "auto:kimi"))
+            // saveCliConfig = PATCH /cli-config + 内部 loadCliConfig 的 GET /cli-config（=2）；/config 读不计
+            assertEquals(2, calls)
+        }
+    }
+
+    @Test
+    fun `empty model list does not produce custom warning`() {
+        // 清单空（拉取失败/后端无清单）：不把当前 codex 值当「不在可用清单」假警告
+        val (options, custom) = FederationApi.modelOptions(emptyList(), "auto:codex")
+        assertEquals(listOf("auto:codex"), options)
+        assertNull(custom)
+        assertNull(FederationApi.modelWarning(emptyList(), "auto:codex"))
     }
 
     // ---- proxy 档案：模型清单经账本 bridge-proxy 拉取 ----

@@ -18,6 +18,19 @@ final class ProfileStore: ObservableObject {
     @Published var model: String {
         didSet { defaults.set(model, forKey: Keys.model) }
     }
+    /// 空闲自动刷新间隔（秒）：0=关闭，30/60（默认）/300；
+    /// 驱动空闲历史调和轮询与会话列表定时刷新（busy 轮询固定 15s、审批/问答轮询不受影响）
+    @Published var refreshIntervalSec: Int {
+        didSet { defaults.set(refreshIntervalSec, forKey: Keys.refreshInterval) }
+    }
+    /// 搜索范围：false=仅标题（默认，快），true=标题+消息内容（慢，逐会话拉消息）
+    @Published var searchContent: Bool {
+        didSet { defaults.set(searchContent, forKey: Keys.searchContent) }
+    }
+    /// 账本（task-ledger）地址覆写：空=跟随当前主机（同 host 换 :9300 端口，对齐 Android Prefs.inboxUrl）
+    @Published var inboxUrlOverride: String {
+        didSet { defaults.set(inboxUrlOverride, forKey: Keys.inboxUrl) }
+    }
     var lastWorkspaceId: String? {
         get { defaults.string(forKey: Keys.workspace) }
         set { defaults.set(newValue, forKey: Keys.workspace) }
@@ -35,14 +48,17 @@ final class ProfileStore: ObservableObject {
         static let active = "active_profile_id"
         static let voice = "voice_enabled"
         static let model = "model"
+        static let refreshInterval = "refresh_interval_sec"
+        static let searchContent = "search_content"
         static let workspace = "last_workspace_id"
         static let updateCheck = "last_update_check"
+        static let inboxUrl = "inbox_url"
         static let seeded = "seeded_v3"
     }
 
     static let presets: [HostProfile] = [
         HostProfile(id: "preset-server", name: "我的服务器", url: "http://127.0.0.1:58627"),
-        HostProfile(id: "preset-mac", name: "Mac 笔记本", url: "http://100.73.220.23:58627"),
+        HostProfile(id: "preset-mac", name: "我的 Mac", url: "http://127.0.0.1:58627"),
         HostProfile(id: "preset-backup", name: "备用主机", url: "http://127.0.0.1:58627")
     ]
 
@@ -71,6 +87,32 @@ final class ProfileStore: ObservableObject {
         voiceEnabled = defaults.object(forKey: Keys.voice) as? Bool ?? true
         let m = defaults.string(forKey: Keys.model) ?? ""
         model = m.trimmingCharacters(in: .whitespaces).isEmpty ? Constants.defaultModel : m
+        // 非法/缺失值回退默认 60s
+        let r = defaults.object(forKey: Keys.refreshInterval) as? Int ?? 60
+        refreshIntervalSec = [0, 30, 60, 300].contains(r) ? r : 60
+        searchContent = defaults.object(forKey: Keys.searchContent) as? Bool ?? false
+        inboxUrlOverride = defaults.string(forKey: Keys.inboxUrl) ?? ""
+    }
+
+    /// 运行时账本基址：覆写优先；默认跟随当前主机 URL，端口换成账本服务端口 :9300
+    var inboxURL: String {
+        let override = inboxUrlOverride.trimmingCharacters(in: .whitespaces)
+        if !override.isEmpty {
+            var o = override
+            while o.hasSuffix("/") { o.removeLast() }
+            return o
+        }
+        var u = serverURL
+        // 去掉 "http://" 前缀里唯一可能的其他冒号位置：端口段
+        if let schemeEnd = u.range(of: "://") {
+            let hostPart = u[schemeEnd.upperBound...]
+            if let colon = hostPart.lastIndex(of: ":"),
+               let _ = Int(hostPart[u.index(after: colon)...]) {
+                u = String(u[..<colon]) // hostPart 的 colon 与 u 下标同源（Substring）
+            }
+        }
+        if !u.hasSuffix(":9300") { u += ":9300" }
+        return u
     }
 
     var activeProfile: HostProfile? {
@@ -83,13 +125,20 @@ final class ProfileStore: ObservableObject {
         return u
     }
 
+    /// Token 清洗：去掉所有空白字符（含 \n \r \t 空格）。
+    /// trimmingCharacters 只去首尾，从卡片/终端复制常把换行带进 token 中段，
+    /// 会导致 Authorization 请求头非法（Unexpected char 0x0a）。
+    static func sanitizeToken(_ s: String) -> String {
+        String(s.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) })
+    }
+
     var token: String {
         guard let id = activeProfile?.id else { return "" }
-        return KeychainStore.token(for: id).trimmingCharacters(in: .whitespacesAndNewlines)
+        return Self.sanitizeToken(KeychainStore.token(for: id))
     }
 
     func token(for profile: HostProfile) -> String {
-        KeychainStore.token(for: profile.id)
+        Self.sanitizeToken(KeychainStore.token(for: profile.id))
     }
 
     func upsert(_ profile: HostProfile, token: String) {
@@ -101,7 +150,7 @@ final class ProfileStore: ObservableObject {
         }
         saveProfiles(list)
         profiles = list
-        KeychainStore.setToken(token, for: profile.id)
+        KeychainStore.setToken(Self.sanitizeToken(token), for: profile.id)
         if activeProfileId == nil { activeProfileId = profile.id }
         revision += 1
     }
@@ -134,6 +183,12 @@ final class ProfileStore: ObservableObject {
     func setActive(_ profile: HostProfile) {
         activeProfileId = profile.id
         revision += 1
+    }
+
+    /// 统一会话列表打开跨主机会话：只切换凭据上下文，不 bump revision 重建 MainView。
+    /// 设置页手动切主机仍走 setActive，保留重新门控行为。
+    func setActiveForSession(_ profile: HostProfile) {
+        activeProfileId = profile.id
     }
 
     // MARK: - 持久化

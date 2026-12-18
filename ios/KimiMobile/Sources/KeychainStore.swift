@@ -3,7 +3,7 @@ import Security
 
 /// 极简 Keychain 封装：按 profile id 存取 API token（kSecClassGenericPassword）。
 enum KeychainStore {
-    private static let service = "com.kimimobile.app.token"
+    private static let service = "com.cherrot.kimimobile.token"
 
     static func token(for account: String) -> String {
         let query: [String: Any] = [

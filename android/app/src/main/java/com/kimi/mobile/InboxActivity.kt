@@ -706,19 +706,46 @@ class InboxActivity : CotykActivity() {
         }
     }
 
-    /** 任务动作前二次确认，确认后调 POST /api/v1/tasks/{prefix}/action，结果 Toast 并刷新 */
+    /** 任务动作前二次确认，确认后调 POST /api/v1/tasks/{prefix}/action，结果 Toast 并刷新。
+     *  重派类动作额外收集一句可选附言（note），服务端注入工人下一轮 prompt。 */
     private fun confirmTaskAction(item: InboxItem, action: String, label: String) {
         val prefix = item.mrPrefix.ifEmpty { item.taskId }
         if (prefix.isEmpty()) {
             Toast.makeText(this, "缺少任务前缀，无法执行", Toast.LENGTH_SHORT).show()
             return
         }
-        confirmDialog(
-            label,
-            "确认对「${item.taskTitle.ifEmpty { prefix }}」执行 $label？",
-            prefix,
-            label
-        ) { runAction(label) { Api.taskAction(prefix, action) } }
+        if (action == "cancel") {
+            confirmDialog(
+                label,
+                "确认对「${item.taskTitle.ifEmpty { prefix }}」执行 $label？",
+                prefix,
+                label
+            ) { runAction(label) { Api.taskAction(prefix, action) } }
+            return
+        }
+        val etNote = EditText(this).apply {
+            hint = "重派附言（可选，如「先 rebase 到当前 main」）"
+            setSingleLine(false)
+            minLines = 2
+        }
+        AlertDialog.Builder(this)
+            .setTitle(label)
+            .setMessage("对「${item.taskTitle.ifEmpty { prefix }}」执行 $label？附言会写进工人下一轮的指令。")
+            .setView(etNote)
+            .setPositiveButton(label) { _, _ ->
+                val note = etNote.text.toString().trim()
+                runAction(label) { Api.taskAction(prefix, action, note) }
+            }
+            .setNegativeButton("取消", null)
+            .setNeutralButton("复制单号", null)
+            .create()
+            .also { dlg ->
+                dlg.setOnShowListener {
+                    dlg.getButton(AlertDialog.BUTTON_NEUTRAL)
+                        .setOnClickListener { copyToClipboard(this, prefix) }
+                }
+            }
+            .show()
     }
 
     private fun loadInbox() {

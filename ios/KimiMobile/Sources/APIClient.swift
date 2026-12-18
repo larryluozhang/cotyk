@@ -61,6 +61,33 @@ enum APIClient {
 
     // MARK: - 业务接口
 
+    /// 会话 worktree 变更摘要（GET /api/v1/sessions/{id}/worktree?files_only=true，合并证据页用）
+    struct WorktreeFile {
+        let path: String
+        let add: Int
+        let del: Int
+    }
+    struct WorktreeSummary {
+        let files: [WorktreeFile]
+        let totalAdd: Int
+        let totalDel: Int
+    }
+    static func worktreeSummary(server: String, token: String, sessionId: String) async throws -> WorktreeSummary {
+        let req = try request(server: server, token: token,
+                              path: "/api/v1/sessions/\(sessionId)/worktree?files_only=true")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let d = try unwrap(data, resp)
+        let summary = d["summary"] as? [String: Any] ?? [:]
+        let files = (summary["changed_files"] as? [[String: Any]] ?? []).map {
+            WorktreeFile(path: $0["path"] as? String ?? "",
+                         add: ($0["additions"] as? NSNumber)?.intValue ?? ($0["add"] as? NSNumber)?.intValue ?? 0,
+                         del: ($0["deletions"] as? NSNumber)?.intValue ?? ($0["del"] as? NSNumber)?.intValue ?? 0)
+        }
+        return WorktreeSummary(files: files,
+                               totalAdd: (summary["total_additions"] as? NSNumber)?.intValue ?? 0,
+                               totalDel: (summary["total_deletions"] as? NSNumber)?.intValue ?? 0)
+    }
+
     /// 服务器元信息（GET /api/v1/meta）→ data.server（"kimi"/"claude"/"codex" 桥接等）。
     /// 桥接端点可能无该接口/字段，调用方需容错（失败/缺失按 "kimi" 处理）
     static func getMeta(server: String, token: String) async throws -> String {
@@ -105,7 +132,11 @@ enum APIClient {
         let req = try request(server: server, token: token, path: path)
         let (data, resp) = try await URLSession.shared.data(for: req)
         let d = try unwrap(data, resp)
-        let items = d["items"] as? [[String: Any]] ?? []
+        return parseSessionItems(d["items"] as? [[String: Any]] ?? [])
+    }
+
+    /// 解析会话列表 items[]（listSessions / listArchivedSessions / listDeletedSessions 共用）
+    private static func parseSessionItems(_ items: [[String: Any]]) -> [SessionItem] {
         return items.map { s in
             var title = s["title"] as? String ?? ""
             if title.isEmpty { title = s["last_prompt"] as? String ?? "" }
@@ -114,7 +145,53 @@ enum APIClient {
                                title: title,
                                updatedAt: s["updated_at"] as? String ?? "",
                                busy: s["busy"] as? Bool ?? false,
-                               workspaceId: s["workspace_id"] as? String ?? "")
+                               workspaceId: s["workspace_id"] as? String ?? "",
+                               pendingInteraction: s["pending_interaction"] as? String ?? "none")
+        }
+    }
+
+    /// 已归档会话列表（GET /api/v1/sessions?archived_only=true，官方 kimi 服务端与桥均支持）
+    static func listArchivedSessions(server: String, token: String) async throws -> [SessionItem] {
+        let req = try request(server: server, token: token,
+                              path: "/api/v1/sessions?page_size=50&archived_only=true")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let d = try unwrap(data, resp)
+        return parseSessionItems(d["items"] as? [[String: Any]] ?? [])
+    }
+
+    /// 已删除会话列表（GET /api/v1/sessions?deleted_only=true，仅桥端点支持，可 :restore 恢复）
+    static func listDeletedSessions(server: String, token: String) async throws -> [SessionItem] {
+        let req = try request(server: server, token: token,
+                              path: "/api/v1/sessions?page_size=50&deleted_only=true")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let d = try unwrap(data, resp)
+        return parseSessionItems(d["items"] as? [[String: Any]] ?? [])
+    }
+
+    /// scope 非空时随请求下发（bridge 支持 "title"=仅标题；官方 kimi 服务端不传该字段，由调用方过滤结果）
+    static func searchSessions(server: String, token: String, query: String, scope: String = "") async throws -> [SessionItem] {
+        var body: [String: Any] = ["query": query, "page_size": 20]
+        if !scope.isEmpty { body["scope"] = scope }
+        let req = try request(server: server, token: token, path: "/api/v1/search",
+                              method: "POST", body: body)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let d = try unwrap(data, resp)
+        let items = d["items"] as? [[String: Any]] ?? []
+        return items.compactMap { item in
+            let session = item["session"] as? [String: Any] ?? item
+            let id = session["id"] as? String ?? item["session_id"] as? String ?? ""
+            guard !id.isEmpty else { return nil }
+            var title = session["title"] as? String ?? item["session_title"] as? String ?? ""
+            if title.isEmpty { title = session["last_prompt"] as? String ?? "" }
+            if title.isEmpty { title = "（未命名会话）" }
+            let snippet = item["snippet"] as? String ?? ""
+            return SessionItem(id: id,
+                               title: title,
+                               updatedAt: session["updated_at"] as? String ?? "",
+                               busy: session["busy"] as? Bool ?? false,
+                               workspaceId: session["workspace_id"] as? String ?? "",
+                               pendingInteraction: session["pending_interaction"] as? String ?? "none",
+                               lastPrompt: snippet.isEmpty ? title : snippet)
         }
     }
 
@@ -131,7 +208,8 @@ enum APIClient {
                            title: (d["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "（新会话）",
                            updatedAt: d["updated_at"] as? String ?? "",
                            busy: false,
-                           workspaceId: d["workspace_id"] as? String ?? workspace.id)
+                           workspaceId: d["workspace_id"] as? String ?? workspace.id,
+                           pendingInteraction: "none")
     }
 
     /// 一页历史消息：messages 为过滤后可见消息；oldestId/oldestDate 为本页最旧「原始」消息
@@ -200,10 +278,17 @@ enum APIClient {
                             hasMore: items.count >= 100)
     }
 
-    /// prompt 队列条目：text + created_at（服务端时间戳，调和后按时间排序用）
+    /// prompt 队列条目：prompt_id + text + created_at（服务端时间戳，调和后按时间排序用）
     struct QueuedPrompt {
+        let id: String
         let text: String
         let createdAt: Date?
+
+        init(id: String = "", text: String, createdAt: Date?) {
+            self.id = id
+            self.text = text
+            self.createdAt = createdAt
+        }
     }
 
     /// 拉服务端 prompt 队列（GET /sessions/{id}/prompts?status=queued）：
@@ -220,15 +305,28 @@ enum APIClient {
         if let a = d["active"] as? [String: Any] {
             let text = promptText(a)
             if !text.isEmpty {
-                active = QueuedPrompt(text: text, createdAt: parseISO(a["created_at"] as? String ?? ""))
+                active = QueuedPrompt(id: (a["prompt_id"] as? String) ?? (a["id"] as? String) ?? "",
+                                      text: text, createdAt: parseISO(a["created_at"] as? String ?? ""))
             }
         }
         let items = d["queued"] as? [[String: Any]] ?? []
         let queued = items.compactMap { p -> QueuedPrompt? in
             let text = promptText(p)
-            return text.isEmpty ? nil : QueuedPrompt(text: text, createdAt: parseISO(p["created_at"] as? String ?? ""))
+            let id = (p["prompt_id"] as? String) ?? (p["id"] as? String) ?? ""
+            return text.isEmpty ? nil : QueuedPrompt(id: id, text: text,
+                                                     createdAt: parseISO(p["created_at"] as? String ?? ""))
         }
         return (active, queued)
+    }
+
+    /// 将排队 prompt 注入当前 turn（POST /sessions/{id}/prompts:steer）。
+    static func steerPrompt(server: String, token: String, sessionId: String, promptId: String) async throws -> Bool {
+        let req = try request(server: server, token: token,
+                              path: "/api/v1/sessions/\(sessionId)/prompts:steer",
+                              method: "POST", body: ["prompt_ids": [promptId]])
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let d = try unwrap(data, resp)
+        return d["steered"] as? Bool ?? false
     }
 
     /// 从 prompt 对象提取文本：text 块拼接，系统注入块过滤（与 getMessages 一致）
@@ -409,6 +507,24 @@ enum APIClient {
                               method: "POST", body: body)
         let (data, resp) = try await URLSession.shared.data(for: req)
         return try unwrap(data, resp)
+    }
+
+    /// 归档会话（POST /sessions/{id}:archive，官方 kimi 服务端与桥均支持）
+    static func archiveSession(server: String, token: String, sessionId: String) async throws {
+        _ = try await sessionAction(server: server, token: token, sessionId: sessionId,
+                                    action: "archive", body: [:])
+    }
+
+    /// 删除会话（POST /sessions/{id}:delete，仅桥端点支持）；可从 deleted_only 列表 :restore 恢复
+    static func deleteSession(server: String, token: String, sessionId: String) async throws {
+        _ = try await sessionAction(server: server, token: token, sessionId: sessionId,
+                                    action: "delete", body: [:])
+    }
+
+    /// 恢复会话（POST /sessions/{id}:restore，仅桥端点支持，回到主列表）
+    static func restoreSession(server: String, token: String, sessionId: String) async throws {
+        _ = try await sessionAction(server: server, token: token, sessionId: sessionId,
+                                    action: "restore", body: [:])
     }
 
     /// 撤销会话末尾 count 条 user 消息（POST /sessions/{id}:undo，body {"count":N}，已实测有效）；

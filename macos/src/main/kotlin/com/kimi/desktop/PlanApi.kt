@@ -81,7 +81,8 @@ data class PlanItem(
     val revision: Int = 0,
     val startedAt: String = "",
     val materialized: Boolean = false,
-    val objective: String = ""
+    val objective: String = "",
+    val statusLabelWire: String = ""
 ) {
     /** 关联 attempts 的事件流水，含 attempt 自身事件与 node 内嵌事件。 */
     val history: List<PlanAttemptEvent> get() = attempts.flatMap { attempt ->
@@ -94,7 +95,15 @@ data class PlanItem(
         }
     }.sortedByDescending { ledgerInstant(it.createdAt)?.toEpochMilli() ?: Long.MIN_VALUE }
 
-    val planStatus: PlanStatus? get() = PlanStatus.from(status.trim().lowercase())
+    /** 账本 /plans 在已启动未完成的调度单上仍返回 status="materialized"，真实运行态在 status_label 或节点状态。 */
+    private val effectiveStatus: String
+        get() = if (PlanStatus.from(status) == null && startedAt.isNotEmpty()) {
+            val fromLabel = PlanStatus.from(statusLabelWire)
+            if (fromLabel != null) statusLabelWire
+            else if (nodes.any { PlanStatus.from(it.status) == PlanStatus.Running }) PlanStatus.Running.wireValue else status
+        } else status
+
+    val planStatus: PlanStatus? get() = PlanStatus.from(effectiveStatus.trim().lowercase())
     val statusLabel: String get() = planStatus?.label ?: status.ifEmpty { "未知状态" }
     val parked: Boolean get() = planStatus == PlanStatus.Parked
     /** 运行中或已完成的计划不能改派；待批准/已停放/就绪/阻塞且尚未运行的计划可以。 */
@@ -107,8 +116,9 @@ data class PlanItem(
     /** 调度单（disp- 前缀）与 DAG 计划在列表里用不同角标区分。 */
     val dispatchPlan: Boolean get() = id.startsWith("disp-") || objective.startsWith("disp-")
 
-    /** materialized + started_at 非空是调度单真正跑起来的组合。 */
-    val dispatchRunning: Boolean get() = materialized && startedAt.isNotEmpty()
+    /** materialized + started_at 非空，或账本以 status_label / 节点状态报告 running。 */
+    val dispatchRunning: Boolean get() = (materialized && startedAt.isNotEmpty()) ||
+        (planStatus == PlanStatus.Running && dispatchPlan)
 
     /** 定时时间已过且从未启动的 scheduled 计划。 */
     val expired: Boolean get() = scheduledAt.isNotEmpty() && !started && planStatus != PlanStatus.Completed &&
@@ -282,7 +292,8 @@ object PlanApi {
             revision = entry.optInt("revision", entry.optInt("plan_revision", 0)),
             startedAt = entry.firstLedgerString("started_at", "start_at"),
             materialized = entry.optBoolean("materialized"),
-            objective = entry.firstLedgerString("objective")
+            objective = entry.firstLedgerString("objective"),
+            statusLabelWire = entry.firstLedgerString("status_label")
         )
     }
 

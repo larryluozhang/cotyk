@@ -4,17 +4,22 @@ import SwiftUI
 struct KimiMobileApp: App {
     @StateObject private var store = ProfileStore()
 
+    init() {
+        // 尽早挂上通知 delegate：冷启动点通知能进会话 + 前台横幅展示（willPresent）
+        _ = PendingNotificationCenter.shared
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environmentObject(store)
-                .tint(Theme.primary)
+                .tint(DesignTokens.axisBlue)
         }
     }
 }
 
 /// 启动门控：先探测服务器（GateView），通了且无 token 先进设置页，否则进主界面。
-/// 切换/编辑主机档案会 bump revision，触发重新探测。
+/// 设置页切换/编辑主机档案会 bump revision，触发重新探测；统一列表打开会话的自动切换不重建主界面。
 struct RootView: View {
     @EnvironmentObject private var store: ProfileStore
     @State private var connected = false

@@ -18,15 +18,33 @@
 | 安全上传 | `scripts/release-upload.sh` | 先跑硬闸 → 上传资产 → 读-改-写 latest.json（只替换本平台段）→ 发布后回读校验 |
 | 文档 | 本文件 | 发版流程入口与约定 |
 
+## 0. `scripts/version-bump.sh`（版本号自动推导，发版前先跑）
+
+```bash
+scripts/version-bump.sh              # 只推导并打印建议版本（人类可读，含版本来源清单）
+scripts/version-bump.sh --json       # 机器可读 JSON（next_version / next_code）
+scripts/version-bump.sh --apply      # 确认后写入 build.gradle.kts + CHANGELOG 首条转正
+scripts/version-bump.sh --skip-remote # 网络不可达时跳过远端 latest.json
+```
+
+发版前**先跑** `scripts/version-bump.sh`：它自动推导下一个版本号，打印建议版本，确认后加 `--apply` 写入。**不要手填版本号。**
+
+- 真相同时扫多个来源取最大值 +1：① 当前工作区 `build.gradle.kts` 顶层 `version`；② 所有本地/remote 分支上同一文件的版本（排除 `origin/HEAD`）；③ 远端 latest.json 的 macOS/windows 两段取大者。只看单一来源会撞号。
+- 桌面端**无 versionCode**，JSON 输出里 `next_code` 为 `null`。
+- macOS/Windows 的 `packageVersion` 由 `val pkgVer` 单一来源联动（`0.*` → `1.<rest>`），`--apply` 后脚本自检 pkgVer 与顶层 version 是否一致。
+- CHANGELOG 是 `## x.y.z (日期)` 结构（无 Unreleased 标题），`--apply` 把首条转正为新版本；首条已是目标版本则跳过。
+
 ## 发版标准流程（唯一允许通道）
 
 ```bash
-# 1. bump 版本（build.gradle.kts 顶层 version；packageVersion 经 pkgVer 单一来源联动）
-# 2. 预检：本地三处版本一致性
+# 0. 自动推导并确认版本号（打印建议版本 → 确认后 --apply）
+scripts/version-bump.sh
+scripts/version-bump.sh --apply
+# 1. 预检：本地三处版本一致性
 scripts/pre-release.sh
-# 3. 发版（macos 例）
+# 2. 发版（macos 例）
 scripts/release-upload.sh macos <path>/COTYK-<version>.dmg [--notes "..."]
-# 4. 发版（windows 例）
+# 3. 发版（windows 例）
 scripts/release-upload.sh windows <path>/COTYK-<version>.msi [--notes "..."]
 ```
 

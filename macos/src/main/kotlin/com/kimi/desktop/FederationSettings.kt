@@ -96,13 +96,25 @@ private fun ChoiceField(label: String, value: String, options: List<String>, onC
     }
 }
 
-private val CONFIG_LABELS = mapOf(
-    "model" to "模型 model",
-    "model_provider" to "模型提供方 model_provider",
-    "sandbox_mode" to "沙箱模式 sandbox_mode",
-    "approval_policy" to "审批策略 approval_policy",
-    "model_context_window" to "上下文窗口 model_context_window"
-)
+/** 字段标签表按后端分组：codex 含沙箱/审批/上下文窗口专有键；
+ *  kimi/claude 只渲染 model 与 model_provider，不再硬套 codex 通用表。 */
+private fun configLabels(backend: String): Map<String, String> = when (backend) {
+    "kimi" -> mapOf(
+        "model" to "模型 model",
+        "model_provider" to "模型提供方 model_provider"
+    )
+    "claude" -> mapOf(
+        "model" to "模型 model",
+        "model_provider" to "模型提供方 model_provider（只读）"
+    )
+    else -> mapOf(
+        "model" to "模型 model",
+        "model_provider" to "模型提供方 model_provider",
+        "sandbox_mode" to "沙箱模式 sandbox_mode",
+        "approval_policy" to "审批策略 approval_policy",
+        "model_context_window" to "上下文窗口 model_context_window"
+    )
+}
 
 @Composable
 fun CliConfigPanel(state: AppState) {
@@ -198,30 +210,49 @@ fun CliConfigPanel(state: AppState) {
         if (config == null && !loading && error == null) Text("暂无配置", style = CotykTypography.body, color = TextSecondary)
 
         config?.let { loaded ->
-            val currentModel = drafts["model"] ?: ""
-            val currentProvider = drafts["model_provider"] ?: ""
-            loaded.values.forEach { (key, value) ->
-                val current = drafts[key] ?: value
+            val labels = configLabels(backend)
+            val visible = FederationApi.visibleFieldsFor(backend)
+            // 模型清单空（拉取失败/后端无清单）时中性提示，不把当前值当「不在可用清单」假警告
+            val modelListUnavailable = availableModels.isEmpty() && modelsError == null
+            if (modelListUnavailable) {
+                Text("该主机的模型清单暂不可用（模型下拉仅显示当前值）", style = CotykTypography.metadata, color = StatusInfo)
+            }
+            visible.forEach { key ->
+                val current = drafts[key] ?: loaded.values[key].orEmpty()
+                val readOnly = key in FederationApi.readOnlyFieldsFor(backend)
+                val label = labels[key] ?: key
                 when (key) {
                     "model" -> {
-                        val (options, custom) = FederationApi.modelOptions(availableModels, currentModel)
-                        ChoiceField(CONFIG_LABELS.getValue(key), currentModel, options) { drafts[key] = it }
-                        if (custom != null) {
-                            Text("该值不在可用清单，保存后 CLI 可能无法识别", style = CotykTypography.metadata, color = StatusWarning)
+                        val (options, _) = FederationApi.modelOptions(availableModels, current)
+                        if (readOnly) {
+                            Text(label, style = CotykTypography.label, color = TextSecondary)
+                            Text(current.ifEmpty { "未设置" }, style = CotykTypography.body, color = TextPrimary)
+                        } else {
+                            ChoiceField(label, current, options) { drafts[key] = it }
                         }
-                        FederationApi.providerMismatchWarning(availableModels, currentModel, currentProvider)?.let {
+                        // 清单为空时 modelWarning 已返回 null（不误报）；仅真越界才警告
+                        FederationApi.modelWarning(availableModels, current)?.let {
+                            Text(it, style = CotykTypography.metadata, color = StatusWarning)
+                        }
+                        val currentProvider = drafts["model_provider"] ?: loaded.values["model_provider"].orEmpty()
+                        FederationApi.providerMismatchWarning(availableModels, current, currentProvider)?.let {
                             Text(it, style = CotykTypography.metadata, color = StatusWarning)
                         }
                     }
                     "model_provider" -> {
-                        ChoiceField(CONFIG_LABELS.getValue(key), currentProvider,
-                            FederationApi.providerOptions(backend, availableModels, currentProvider)) { drafts[key] = it }
+                        if (readOnly) {
+                            Text(label, style = CotykTypography.label, color = TextSecondary)
+                            Text(current.ifEmpty { "未设置" }, style = CotykTypography.body, color = TextPrimary)
+                        } else {
+                            ChoiceField(label, current,
+                                FederationApi.providerOptions(backend, availableModels, current)) { drafts[key] = it }
+                        }
                     }
-                    "sandbox_mode" -> ChoiceField(CONFIG_LABELS.getValue(key), current,
+                    "sandbox_mode" -> ChoiceField(label, current,
                         (listOf(current, "read-only", "workspace-write", "danger-full-access")).distinct()) { drafts[key] = it }
-                    "approval_policy" -> ChoiceField(CONFIG_LABELS.getValue(key), current,
+                    "approval_policy" -> ChoiceField(label, current,
                         (listOf(current, "untrusted", "on-failure", "on-request", "never")).distinct()) { drafts[key] = it }
-                    else -> FederationTextField(current, { drafts[key] = it }, CONFIG_LABELS.getValue(key))
+                    else -> FederationTextField(current, { drafts[key] = it }, label)
                 }
             }
             val changed = loaded.values.any { (key, value) -> drafts[key] != value } ||

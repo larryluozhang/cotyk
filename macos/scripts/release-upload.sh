@@ -44,7 +44,7 @@ ok()  { echo "✅ $1"; }
 warn(){ echo "⚠️  $1"; }
 
 # ---------- ① 版本硬闸 ----------
-echo "== [1/6] 发版版本硬闸（release-gate.sh $PLATFORM） =="
+echo "== [1/6] 发版版本硬闸（release-gate.sh ${PLATFORM}） =="
 if ! "$SCRIPT_DIR/release-gate.sh" "$PLATFORM"; then
   err "版本闸门未通过，中止发版。"
   exit 1
@@ -112,7 +112,7 @@ data[platform] = newseg          # 只替换本平台段，android/其他平台�
 json.dump(data, open(path, 'w'), ensure_ascii=False, indent=2)
 PY
 [ $? -ne 0 ] && { err "latest.json 段替换失败"; rm -rf "$TMPDIR"; exit 1; }
-ok "已把 $PLATFORM 段替换为 $BUILD_VER（sha256=$SHA256），其他段原样保留"
+ok "已把 $PLATFORM 段替换为 ${BUILD_VER}（sha256=${SHA256}），其他段原样保留"
 
 gh release upload "$TAG" --repo "$REPO" --clobber "$TMPDIR/latest.json"
 [ $? -ne 0 ] && { err "gh release upload latest.json 失败"; rm -rf "$TMPDIR"; exit 1; }
@@ -132,7 +132,7 @@ if [ -s "$TMPDIR2/latest.json" ]; then
   if [ "$READBACK" = "$BUILD_VER" ] && [ "$READBACK_SHA" = "$SHA256" ]; then
     ok "回读校验通过：远端 $PLATFORM version=$READBACK sha256=$READBACK_SHA 与本地一致"
   else
-    err "回读校验失败：本地 version=$BUILD_VER sha256=$SHA256，远端 $PLATFORM version=$READBACK sha256=$READBACK_SHA"
+    err "回读校验失败：本地 version=$BUILD_VER sha256=${SHA256}，远端 $PLATFORM version=$READBACK sha256=$READBACK_SHA"
     err "发版被并发覆盖，请人工核查 latest.json 与 release 资产"
     rm -rf "$TMPDIR2"; exit 1
   fi
@@ -144,5 +144,5 @@ rm -rf "$TMPDIR2"
 # ---------- ⑥ hotfix 登记提示 ----------
 echo ""
 echo "== 发版完成 =="
-ok "$PLATFORM $BUILD_VER 已发布（$ASSET_NAME / sha256=$SHA256）"
+ok "$PLATFORM $BUILD_VER 已发布（$ASSET_NAME / sha256=${SHA256}）"
 echo "如本次为 hotfix 重发（版本未递增），请按既有流程登记 hotfix 记录，避免线上版本溯源混淆。"

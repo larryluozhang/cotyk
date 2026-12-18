@@ -1,5 +1,32 @@
 # 版本记录
 
+## 1.1.26 (2026-12-17)
+- **多主机侧栏刷新故障隔离**：旧 `loadSidebar` 一轮 `awaitAll` 等最慢主机（beelink 离线 4×30s 超时 ≈121s，6 主机 `limitedParallelism(3)` 分 2 波最坏 ~240s）且失败主机的会话被 `reconcileSessions` 删光。改为**每主机独立拉取 + 先完成先发布**（任一台回来即合并全部主机快照上屏，不等 `awaitAll`）；单请求超时 30s→**8s**（仅列表端点 `listSessions/listWorkspaces/listArchivedSessions/getMeta` 新增 `timeoutMs` 参数，聊天长接口不动）、单主机本轮总预算 **12s**（`withTimeoutOrNull`）、主机并发度 **8**（全并行取消分波）
+- **失败保留旧快照 + 过期标注**：`HostSidebarSnapshot` 进程内保存每台主机上次成功数据（sessions/workspaces/archived/serverType/fetchedAtMs），失败时 `isStale=true` 保留旧会话（不消失、标 `staleProfiles`）；侧栏行透明度 0.65、状态显示「离线」且 busy 呼吸绿点降为静态灰点（防把旧数据的「运行中」当真）、行内标注「离线 · 数据截至 HH:mm」；横幅改按主机分组「主机名：离线/认证失效（原因）」（`sidebarErrorText`）
+- **退避 + 失败分层**（`SidebarBackoff`/`HostFailureKind`）：瞬断（超时/5xx/连接拒绝）按 **2s→4s→8s→16s→32s→60s 封顶、±25% 抖动** 退避，到达 `nextRetryAt` 前本轮跳过该主机不发请求；`sessions` 成功即清零；**401/403/URL 缺失 → BLOCKED**：不进退避、停止自动轮询，等用户手动刷新（侧栏刷新按钮 / 已归档恢复传 `manual=true` 清 blocked 与退避后立即重试）；当前主机 401 仍触发 `onAuthFailure`
+- **窗口焦点唤醒**：桌面窗口重新获得焦点（`LocalWindowInfo.isWindowFocused` false→true 边沿，5s 防抖）立即 `loadSidebar(manual=true, silent=true)`——无视退避与 authBlocked 逼退避/过期主机马上重试（对齐 T3 的 wakeup/network-changed 打断退避），切回 app 或睡醒恢复不再等 60s 退避
+- **测试**：新增 `SidebarSnapshotMergeTest` 8 用例（合并排序/失败保留旧快照标 stale/fetchedAt 不变/主机移除清会话/成功后失败保留最后成功数据/401·403·URL缺失 BLOCKED 与超时·502 TRANSIENT 分类/退避阶梯+抖动/错误横幅按主机且仅含过期主机/已归档合并）；全量 572 用例绿
+
+### FIX-ACTIVE-SYSTEM：对话目录忙/闲回归根治（owner 2026-12-16 报障）
+- FIX-ACTIVE-SYSTEM 对话目录忙/闲回归根治：kimi 原生服务把后台任务回调通知（`<notification id="task:bash-…:failed" …>`）作为会话 `active` prompt 下发时，客户端 `promptText()` 按幻影文本规则把它滤成空串 → `active=null` → 对话页轮询误判「busy 消失」清掉「工作中」并再戳一次整表刷新（app.log 实证：`prompts?status=queued code=200 body=951B` 紧接着 `RECONCILE … active=null` + `轮询发现 busy 消失`，同刻 WS `reset 快照 phase=running`）
+- 解析层：`Api.parsePromptQueue(data)` 抽成纯函数——**active 对象存在即忙**，文本全为系统注入时产出 `QueuedPrompt(system=true)`，绝不返回 null；`queued[]` 幻影纯文本条目仍跳过不显示（旧行为不变）
+- 调和层：`reconcileHistory` 的 system active 仍计 `sessionBusy=true`（不标未送达），但不参与回显文本匹配、不重建「执行中」用户气泡（幻影文本不显示成用户消息）
+- 同步层：新增 `AppState.setSessionBusy(sessionId, busy)`——对话页 busy 轮询（服务端 prompts 快照）与 WS `onWorkChanged`/`onPhase`/`onTurnState` 实时状态直接写回侧栏 `SessionItem.busy`，不再等被慢主机拖住的整表 `loadSidebar`（beelink:kimi 100.93.61.49:9102 离线、单主机 4×30s 超时 → 整表刷新约 121s 才落地，期间侧栏徽标与对话页相反；空闲刷新档为 300s 时最长滞后 ~7 分钟）
+- 测试：`ActiveSystemPromptTest` 7 用例（native 通知 active 判忙 system=true / system-reminder与cron-fire 同判忙 / 普通用户 active 原样透传 / active=null 才空闲 / 空 active 对象按忙 / queued 幻影不显示 / reconcileHistory 遇 system active 计忙且不建执行中气泡不标未送达）
+
+### E2-B3：桌面配置中心按后端裁剪字段（owner 2026-12-12 立项）
+- 桌面配置中心按后端裁剪字段（B3，owner 2026-12-12 立项；实证：选 mac:kimi 配置中心出现 codex 专有项——模型下拉只有 auto:codex、提示「该值不在可用清单」、沙箱/审批/上下文窗口全显未设置）：
+- `FederationApi.editableFieldsFor(backend)` 取代常量 `editableFields`：codex 全量（model/model_provider/sandbox_mode/approval_policy/model_context_window，防回归锚点 `codexEditableFields()`）；kimi 与 claude 只保留 model/model_provider，codex 专有键一律不渲染为可编辑字段（进脱敏只读 nested）
+- claude 的 model_provider 只读展示（`readOnlyFieldsFor`）；`visibleFieldsFor` 去重（editable+readOnly 并集）防 model_provider 重复渲染；字段标签表 `configLabels(backend)` 按后端分组，claude/kimi 不再硬套 codex 通用表
+- 空模型清单不再假警告：`modelOptions` 清单空时不把当前值当「自定义项」、`modelWarning` 清单空时返回 null，UI 改显示中性提示「该主机的模型清单暂不可用」——根治「该值不在可用清单」的误导警告
+- `saveCliConfig` 保存白名单改用 `editableFieldsFor(backend)` 前置校验：kimi/claude 越界（沙箱/审批/上下文窗口）本地直接拒绝、不发请求
+- 实测脚本 `scripts/verify-federation-field-matrix.py`（task 748f2943e677）：对 9100(claude)/9102(kimi) 双桥实调 /models、/cli-config，代入客户端决策逻辑输出「字段 x 后端 -> 渲染决策」对照表，不可达端点/不支持字段标 N/A 不报错
+- 测试：`CliConfigBackendTest` 增 8 用例（三后端字段集合差异 / codex 字段集合与改动前完全一致防回归 / claude provider 只读 / kimi load 只收可见字段 / 越界本地拒写不发请求 / kimi save 白名单 / 空清单不假警告）
+
+## 1.1.25 (2026-12-14)
+- `/compact` 超时误报根治：`MiniHttp readUntil` 由 O(n²) 改为增量环形窗口（仍逐字节读取，只消费到分隔符，不吞响应体）；compact 超时 30s → 180s（`Api.COMPACT_TIMEOUT_MS` 常量，调用点不硬编码）；超时后重拉一次历史，若已压缩（消息数明显下降）按成功处理，不再报假失败。测试 `CompactTimeoutTest` 2 用例覆盖「超时但实际成功」与「重拉未缩短仍失败」。
+- `/compact` 进行中状态回显：复用既有 busy/工作中 状态条，显示「压缩中…」，`/compact` 协程置位、`finally` 复位，不另造 UI。
+
 ## 1.1.24 (2026-12-07)
 - MSI 升级表配置核查（owner 2026-12-05 立项；背景：用户反馈 Windows 点更新无法替换/无法安装；按门禁范围只动打包配置 build.gradle.kts）：核查确认 MSI major upgrade 链完好——`upgradeUuid = C1DFF16D-D7E2-4598-9556-E7ACE97E0EC5` 为固定字面量（jpackage 生成固定 UpgradeCode 并传 `--win-upgrade-uuid`，其 WiX 模板带 MajorUpgrade：同版本重装幂等、跨版本清旧、同用户静默升版无需先卸载，故 upgrade table 侧无需补 RemoveOldVersions）；ProductVersion 仍由顶部 `version` 经 pkgVer 单一来源联动，发版必须递增否则 MajorUpgrade 不触发替换（"点了更新装不上"的另一实证路径）。决策：显式保留 perMachine——新增 `windows { perUserInstall = false }`，perUser（装 %LOCALAPPDATA%）虽免 UAC，但存量用户是 perMachine 安装（C:\Program Files\COTYK），MSI major upgrade 不跨 per-user/per-machine 安装上下文，切换会留旧残装 + 双副本并存；UAC 由 AppUpdater 接力的 `msiexec /passive` 吸收（另一单）。验证方式（同时写入 gradle 注释作为改动守卫）：Windows 主机 `gradlew.bat packageMsi` 构建成功后，用 PowerShell 读 MSI 属性表核对 ProductVersion 与 `version` 一致（步骤见 docs/WINDOWS-MSI-RUNBOOK.md 既有章节，本次未改该文件）；**同版本重装幂等 / 跨版本清旧 / 升级全链路（含一次 UAC）三项需 owner 在 Windows 实机执行**——构建机 jpackage 不跨平台无法产 MSI，本地无法实证，已标记人工验收项
 - 品牌资产校验根治（owner 2026-12-05 立项）：基线 `verifyBrandAssets` 恒红（实证 17 项 STALE + 4 项 MISSING）——①按文件字节 SHA-256 比对，PNG 编码输出随 Pillow/zlib 版本漂移，像素逐字节一致仍判 STALE；②把 `build/generated/brand/tray/` 不入库产物也算进校验，干净检出必 MISSING；③校验任务声明了 outputs，Gradle 判 UP-TO-DATE 直接跳过；④只挂 `check`，打包不带校验。修：脚本改**像素级比对**（1024 主尺寸须完全一致，重采样尺寸容差 8；ico 逐帧、icns 取最大尺寸解码比对），tray 改 generate-only，无 iconutil 的平台跳过 icns 不误红；gradle 去掉 verify 的 outputs 保证每次实跑，并挂入 `packageImage`——资源层 `icon.png` 与打包层 icns/ico 任一与 brand/ 单源不一致，msi/exe/dmg 构建即失败

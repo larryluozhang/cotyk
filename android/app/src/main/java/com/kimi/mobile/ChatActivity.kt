@@ -62,6 +62,14 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
         fun fallbackDelayMs(runs: Int): Long =
             (FALLBACK_POLL_START_MS + (runs - 1).coerceAtLeast(0) * FALLBACK_POLL_STEP_MS)
                 .coerceAtMost(FALLBACK_POLL_MAX_MS)
+
+        /** FIX-SCROLL-FOLLOW：滚动事件驱动的 auto-follow 锁转移（纯函数，单测锁定）。
+         *  上滑（dy<0）即解锁——用户正在向上阅读，慢滑也即时；只有真正滑到最底部
+         *  （dy>0 且严格贴底 atBottom，非 isNearBottom 容差）才重新锁定；其余保持现值。
+         *  2026-12-15 复发修复：原重锁用 isNearBottom 倒数第 3 条容差，上滑解锁后稍往下滑
+         *  （或内容追加触发的小幅合法滚动）仍在容差内就被重新钉回跟随态，下轮刷新又拽底。 */
+        fun nextAutoFollow(autoFollow: Boolean, dy: Int, atBottom: Boolean): Boolean =
+            if (dy < 0) false else if (dy > 0 && atBottom) true else autoFollow
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -134,6 +142,11 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
     private var keepScrollOnNextRefresh = false
     /** 打开会话后的首次刷新无条件滚到底（空列表 isNearBottom=true 时首帧滚动与首布局竞态可能落空） */
     private var needInitialScrollToBottom = true
+    /** FIX-SCROLL-FOLLOW：auto-follow 手势锁——true=用户停留在底部附近，新内容跟随滚到底；
+     *  上滑（onScrolled dy<0）即解锁，刷新只保持锚点位置；滑回底部重新锁定。
+     *  纯位置判定无法表达"用户正在向上阅读"，阅读最近几轮内容时 isNearBottom 恒为 true，
+     *  每轮轮询都会把阅读位置拽回底部 */
+    private var autoFollowBottom = true
     /** 上次 setAll 的内容指纹：本轮调和结果一致则跳过重建，避免无变化时整表重绘 */
     private var lastHistoryFingerprint: String? = null
     /** 进入 busy 会话后的首次调和（busy 首刷）：窗口只露尾部，滚到底展示最新内容，随后转正常逻辑 */
@@ -300,6 +313,14 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
         adapter.serverUrl = Prefs.serverUrl(this)
         adapter.authToken = Prefs.token(this)
         recycler.adapter = adapter
+        // FIX-SCROLL-FOLLOW：auto-follow 手势锁——用户上滑阅读（哪怕只滑到倒数第 2 条，
+        // isNearBottom 容差内）后所有刷新只做锚点保持，不再拽底；滑回底部自动恢复跟随。
+        // 默认 true：首进首刷/内容不足一屏（无滚动事件）行为同现状。
+        recycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
+                autoFollowBottom = nextAutoFollow(autoFollowBottom, dy, isAtBottom())
+            }
+        })
 
         btnSend.setOnClickListener { sendCurrentText() }
         btnSteer.setOnClickListener { steerCurrentText() }
@@ -1228,10 +1249,12 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
                     null
                 }
                 handler.post {
-                    Log.d(TAG, "reconcile: history=${history.size} queued=${pq?.queued?.size ?: -1} active=${pq?.active?.text?.take(30)} pendingEcho=${pendingLocal.size}")
+                    Log.d(TAG, "reconcile: history=${history.size} queued=${pq?.queued?.size ?: -1} active=${pq?.active?.let { (if (it.system) "[system]" else "") + it.text.take(30) }} pendingEcho=${pendingLocal.size}")
                     // 闲→忙对称检测（2026-11-28 owner 实证"打开的对话看不到回复"）：
                     // 外部启动的 turn（CLI/cron/他端）无 WS 事件，靠轮询队列发现；
                     // 本轮不 early-return，走全量刷新让已有回复立即上屏
+                    // FIX-ACTIVE-SYSTEM：忙闲只认 pq.active != null || queued 非空——system active（内部通知/
+                    // system-reminder/cron-fire）同样是非空 QueuedPrompt，算忙，绝不因此误判空闲
                     var justActivated = false
                     if (!turnActive && pq != null && (pq.active != null || pq.queued.isNotEmpty())) {
                         turnActive = true
@@ -1252,7 +1275,8 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
                             // busy 轮询轮：禁止全量重渲（大会话 busy 时 setAll 全量重建 + Markwon 渲染会把
                             // 首屏渲染饿死）。本轮不触碰列表（不 setAll/不派发通知），仅同步"执行中"标记；
                             // turn 结束（上方分支）落到下面统一刷新一次性出屏。
-                            markActiveEcho(pq?.active?.text)
+                            // system active 的 text 为空，不拿来做本地回显文本匹配
+                            markActiveEcho(pq?.active?.takeIf { !it.system }?.text)
                             return@post
                         }
                     }
@@ -1270,7 +1294,9 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
                         // 无本地回显（重进会话）→ 由服务端气泡渲染，排在 queued 气泡之前
                         val activePrompt = pq.active
                         var activeMatched = false
-                        if (activePrompt != null) {
+                        // FIX-ACTIVE-SYSTEM：system active 是真实占用 turn 的内部注入（<notification> 等），
+                        // 只计忙；不匹配本地回显、不建「执行中」用户气泡（不显示幻影文本）
+                        if (activePrompt != null && !activePrompt.system) {
                             pendingLocal.forEach { p ->
                                 if (p.text.trim() == activePrompt.text.trim()) {
                                     activeMatched = true
@@ -1411,7 +1437,10 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
                             // 「加载更早消息」触发的前插刷新：保持当前阅读位置，不跳到底部
                             keepScrollOnNextRefresh = false
                         }
-                        atBottom -> scrollToBottom()
+                        // FIX-SCROLL-FOLLOW：位置判定（atBottom）叠加手势锁——用户上滑阅读后
+                        // autoFollowBottom=false，此分支不再触发；滑回底部（onScrolled dy>0
+                        // 且 isNearBottom）或发送/turn 结束回到底部时自动恢复跟随
+                        shouldFollowBottom(atBottom) -> scrollToBottom()
                         else -> {
                             // 用户正在阅读历史：按锚点 id 找新下标恢复位置，轮询不再把阅读位置顶掉
                             val newIdx = messages.indexOfFirst { it.id == anchorId }
@@ -1726,6 +1755,8 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
         pendingLocal.add(local)
         adapter.add(local)
         scrollToBottom()
+        // 发送即明确回到跟随态：即便此前上滑解锁，自己的消息+后续回复都跟着滚到底
+        engageAutoFollow()
         showStatus("正在思考…")
         Thread {
             try {
@@ -2251,8 +2282,9 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
                 adapter.updateText(idx, text)
             } else {
                 toolItems[frameId] = adapter.add(ChatMsg("tool-$frameId", "tool", text, timeMillis = System.currentTimeMillis()))
-                // FIX-SCROLL-ANCHOR：工具帧新增同样加位置守卫（agent 跑工具时用户上滑阅读不被打断）
-                if (isNearBottom()) scrollToBottom()
+                // FIX-SCROLL-FOLLOW：工具帧新增同样受手势锁门控（用户上滑阅读后即便在
+                // isNearBottom 容差内也不得拽底，只按锚点保持阅读位置）
+                if (shouldFollowBottom(isNearBottom())) scrollToBottom()
             }
             if (state == "running") showStatus("工作中：$name")
         }
@@ -2277,6 +2309,10 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
                     startHistoryPoll() // AND-RT-06：健康则零轮询，断连才兜底
                     loadHistory()
                     KpiRecorder.markRendered("bridge", "turn.state")
+                    // FIX-SCROLL-FOLLOW：turn 结束内容归历史走 poll 轮渲染。此处不再按位置强制
+                    // engageAutoFollow——isNearBottom 是倒数第 3 条容差，用户上滑阅读最近 2~3 条时
+                    // 也恒为 true，若在此重锁会把上一轮解锁顶掉（复发根因）。用户真正滑回底部由
+                    // onScrolled dy>0 && isNearBottom 同步锁上，无需这里补锁。
                 }
                 "failed", "cancelled" -> {
                     turnActive = false
@@ -2287,7 +2323,8 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
                     startHistoryPoll() // AND-RT-06：健康则零轮询，断连才兜底
                     val msg = if (error.isNullOrEmpty()) "本轮对话失败（$state）" else "出错了：$error"
                     adapter.add(ChatMsg("err-" + System.currentTimeMillis(), "assistant", msg, isError = true, timeMillis = System.currentTimeMillis()))
-                    scrollToBottom()
+                    // FIX-SCROLL-FOLLOW：失败/取消回显同样受手势锁门控，用户上滑阅读后不拽底
+                    if (shouldFollowBottom(isNearBottom())) scrollToBottom()
                 }
             }
         }
@@ -2362,8 +2399,8 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
         } else {
             adapter.updateText(streamingIndex, full)
         }
-        // 在底部附近才跟随新帧，用户上翻阅读时不打断
-        if (isNearBottom()) scrollToBottom()
+        // 在底部附近才跟随新帧；手势锁门控——用户上翻阅读（含容差内）时不打断
+        if (shouldFollowBottom(isNearBottom())) scrollToBottom()
     }
 
     // ---------- UI 辅助 ----------
@@ -2446,6 +2483,29 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
         return lm.findLastVisibleItemPosition() >= last - 2
     }
 
+    /** 严格贴底（仅用于 auto-follow 重新锁定）：末条消息可见且底边不超出可视区。
+     *  与 isNearBottom() 的倒数第 3 条容差不同——容差只适合"是否该跟随"的宽判，
+     *  用作重新锁定会把上滑后仍停在尾部的阅读状态误判回跟随态。 */
+    private fun isAtBottom(): Boolean {
+        val last = messages.size - 1
+        if (last < 0) return true
+        val lm = recycler.layoutManager as? LinearLayoutManager ?: return true
+        if (lm.findLastVisibleItemPosition() < last) return false
+        val v = lm.findViewByPosition(last) ?: return false
+        return v.bottom <= recycler.height - recycler.paddingBottom + 1
+    }
+
+    /** FIX-SCROLL-FOLLOW 语义判据：用户当前是否"跟随底部"（手势锁 + 位置双重条件）。
+     *  autoFollowBottom 默认 true（含内容不足一屏/无滚动事件），与 atBottom 组合后等价旧行为；
+     *  上滑解锁后即便仍在 isNearBottom 容差内也不再跟随，直到滑回底部。atBottom 取本轮已算的
+     *  isNearBottom()（见调和块），避免重复布局查询 */
+    private fun shouldFollowBottom(atBottom: Boolean): Boolean = autoFollowBottom && atBottom
+
+    /** 用户回到底部时（滑回/发送）恢复 auto-follow 锁，后续新内容恢复跟随滚底 */
+    private fun engageAutoFollow() {
+        autoFollowBottom = true
+    }
+
     /** 键盘遮挡加固（adjustResize 之上再兜底，兼容 MIUI 等第三方输入法 insets 异常）：
      *  IME 可见时滚到底保证最后消息+输入框不被遮；
      *  IME 底边盖过输入栏时给输入栏手动补 paddingBottom（差值>0 才加），IME 关闭复位 */
@@ -2461,7 +2521,9 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
                 basePaddingBottom + if (diff > 0) diff else 0
             )
             if (insets.isVisible(WindowInsetsCompat.Type.ime())) {
-                scrollToBottom()
+                // FIX-SCROLL-FOLLOW：键盘弹出也受手势锁门控——用户上滑阅读历史时打开键盘
+                // 不再被拽回底部，阅读位置按锚点保持；发送/滑回底部仍由 onScrolled/engage 恢复跟随
+                if (shouldFollowBottom(isNearBottom())) scrollToBottom()
             }
             insets
         }

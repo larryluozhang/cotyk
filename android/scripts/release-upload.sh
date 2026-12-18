@@ -159,7 +159,7 @@ echo "✅ 校验通过：远端 android.version_code=$VER_CODE sha256 匹配"
 # ---------- ⑥ hotfix 登记提示 ----------
 echo ""
 echo "== ⑥ 完成 =="
-echo "已发布：$APK_BASE / $APK_NAMED（versionName=$LOCAL_NAME versionCode=$LOCAL_CODE）"
+echo "已发布：$APK_BASE / ${APK_NAMED}（versionName=$LOCAL_NAME versionCode=${LOCAL_CODE}）"
 echo "线上最新: https://github.com/$REPO/releases/tag/$TAG"
 echo "提示：若本版是 hotfix，请按惯例在 CHANGELOG.md 顶部登记，并确保 build.gradle.kts/CHANGELOG 已随提交入库。"
 exit 0

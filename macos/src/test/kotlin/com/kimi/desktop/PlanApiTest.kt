@@ -9,6 +9,22 @@ import kotlin.test.assertTrue
 
 class PlanApiTest {
     @Test
+    fun materializedPlanWithStartedAtAndRunningLabelIsRecognizedAsRunning(): Unit {
+        // 账本 /plans 实际返回：status="materialized"、status_label="running"、无 materialized 布尔字段
+        val plan = PlanApi.parsePlan(JSONObject("""{
+          "id":"disp-79987305","objective":"dir_drift 诊断链根治",
+          "status":"materialized","status_label":"running",
+          "started_at":"2026-12-15T17:44:07.628915+08:00",
+          "nodes":[{"id":"main","status":"running","agent":"codex","host":"146"}]
+        }"""))
+        assertEquals(PlanStatus.Running, plan.planStatus)
+        assertEquals("运行中", plan.statusLabel)
+        assertTrue(plan.dispatchRunning)
+        assertTrue(plan.started)
+        assertFalse(plan.canReassign)
+    }
+
+    @Test
     fun plansParseDependenciesAndAttemptEventStreams(): Unit {
         val plans = PlanApi.parsePlans(JSONObject("""{
           "items":[{

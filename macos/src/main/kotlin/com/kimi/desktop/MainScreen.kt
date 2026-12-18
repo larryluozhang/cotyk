@@ -72,9 +72,11 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
@@ -117,6 +119,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 /** 输入区待发图片：选中后立即上传拿到 file_id（发送时图文一起走）；本地字节用于预览与回显 */
@@ -157,6 +160,21 @@ private suspend fun scrollListToEnd(listState: LazyListState, lastIndex: Int) {
     val last = info.visibleItemsInfo.lastOrNull() ?: return
     val overflow = last.offset + last.size - info.viewportEndOffset
     if (overflow > 0) listState.scrollBy(overflow.toFloat())
+}
+
+/**
+ * 是否应当自动跟随滚底（纯逻辑，便于单测）：跟随锁已开且用户位于底部附近时才跟随。
+ * 用户上滑离开底部 → autoFollowBottom=false，即使 listNearBottom 因新内容暂归真也不会被拽回；
+ * 用户滑回底部 / 发消息 / 点回底钮 → autoFollowBottom=true 重新跟随。
+ */
+internal fun shouldFollowBottom(autoFollowBottom: Boolean, listNearBottom: Boolean): Boolean =
+    autoFollowBottom && listNearBottom
+
+/** 滚动方向判定（纯逻辑，便于单测）：返回 1=向下滚向底部、-1=向上滚开底部、0=位置未变 */
+internal fun scrollDirection(fromIndex: Int, fromOffset: Int, toIndex: Int, toOffset: Int): Int = when {
+    toIndex != fromIndex -> if (toIndex > fromIndex) 1 else -1
+    toOffset != fromOffset -> if (toOffset > fromOffset) 1 else -1
+    else -> 0
 }
 
 /** 运行方式漂移确认内容：权限/模型漂移文案（已合并）+ 本次待发送负载 */
@@ -289,6 +307,20 @@ fun MainScreen(state: AppState) {
             state.sidebarRefreshRequests.tryReceive()
             loadSidebar(state, silent = true)
         }
+    }
+
+    // FIX-SIDEBAR-ISOLATION：桌面窗口重新获得焦点即唤醒刷新（对齐 T3 的 wakeup/network-changed 立即打断退避）。
+    // 切回 app 最常见的场景是"刚在别处操作完回来"或"睡醒后恢复"，此时退避/过期主机应立即重试而非等 60s。
+    // 用 LocalWindowInfo.isWindowFocused 边沿检测（false→true）；命中即 manual 刷新（无视退避/authBlocked），防抖 5s。
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
+    val focusWakeup = remember { longArrayOf(0L) }
+    LaunchedEffect(windowFocused) {
+        if (!windowFocused) return@LaunchedEffect
+        val now = System.currentTimeMillis()
+        if (now - focusWakeup[0] < 5_000L) return@LaunchedEffect
+        focusWakeup[0] = now
+        AppLog.log("MAIN", "窗口重新获得焦点，唤醒侧栏刷新（manual）")
+        loadSidebar(state, silent = true, manual = true)
     }
 
     // 定时刷新侧边栏（间隔取设置「空闲自动刷新」，默认 60s；0=关闭）：其他会话的 busy 徽标需要周期对齐
@@ -447,126 +479,208 @@ private fun formatContextUsage(contextTokens: Long, limit: Long): String {
     return "${formatTokenCount(contextTokens)}/${formatTokenCount(limit)} ($pct%)"
 }
 
-private data class ProfileSidebarResult(
-    val profile: HostProfile,
-    val sessions: List<SessionItem>,
-    val workspaces: List<WorkspaceItem>,
-    val serverType: String?,
-    val error: Throwable? = null,
-    val archived: List<SessionItem> = emptyList()
-)
+/** epoch ms → 本地 HH:mm（过期主机「数据截至」标注用） */
+private fun fmtHm(ms: Long): String =
+    java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(ms))
 
-private val sessionOrder = compareByDescending<SessionItem> { it.pendingInteraction != "none" }
+internal val sessionOrder = compareByDescending<SessionItem> { it.pendingInteraction != "none" }
     .thenByDescending { isoToMillis(it.updatedAt) }
     .thenByDescending { it.updatedAt }
     .thenBy { it.consoleKey }
 
-private suspend fun loadSidebar(state: AppState, silent: Boolean = false) = state.sidebarLoadMutex.withLock {
-    if (!silent) state.sessionsLoading = true
-    state.sidebarError = null
-    val profiles = state.profiles.toList()
-    val knownTypes = state.serverTypes.toMap()
-    AppLog.log("MAIN", "loadSidebar 开始: profiles=${profiles.size}")
-    try {
-        val results = withContext(Dispatchers.IO.limitedParallelism(3)) {
-            profiles.map { profile ->
-                async {
-                    var failure: Throwable? = null
-                    val workspaces = try {
-                        Api.listWorkspaces(state.server(profile), state.token(profile))
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Throwable) {
-                        failure = e
-                        emptyList()
+/**
+ * 侧栏刷新（FIX-SIDEBAR-ISOLATION，2026-12-17）。
+ *
+ * 旧实现一轮拉全部主机 + awaitAll 等最慢一台（beelink 离线 4×30s 超时 ≈121s；6 主机
+ * limitedParallelism(3) 分 2 波最坏 ~240s），且失败主机的会话被 reconcileSessions 删光。
+ * 新实现：每台主机独立拉取（8s 单请求超时 / 12s 主机预算 / 全并行）、**先完成先发布**
+ * （不等 awaitAll）；失败保留上次成功快照并标 isStale/authBlocked；
+ * 连续失败按 2s→60s ±25% 抖动退避（BLOCKED=401/403 不再自动重试，等手动刷新/凭据变更）。
+ * 数据源 = state.hostSnapshots 合并（mergeSidebarSnapshots）。
+ */
+private suspend fun loadSidebar(state: AppState, silent: Boolean = false, manual: Boolean = false) {
+    // 同一时刻只允许一轮 loadSidebar（旧行为保留：避免定时+事件重入），但轮内不等所有主机
+    state.sidebarLoadMutex.withLock {
+        if (!silent) state.sessionsLoading = true
+        val profiles = state.profiles.toList()
+        val knownTypes = state.serverTypes.toMap()
+        AppLog.log("MAIN", "loadSidebar 开始: profiles=${profiles.size}")
+        try {
+            withContext(Dispatchers.IO.limitedParallelism(SidebarBackoff.HOST_CONCURRENCY)) {
+                profiles.map { profile ->
+                    async {
+                        val now = System.currentTimeMillis()
+                        val blocked = state.hostAuthBlocked[profile.id] == true
+                        val nextRetry = state.hostNextRetryAt[profile.id] ?: 0L
+                        // 退避中（未到期）或 authBlocked：本轮跳过，不发请求；manual=用户显式刷新则无视退避
+                        if (!manual && (blocked || nextRetry > now)) {
+                            AppLog.log("MAIN", "主机 ${profile.name} 退避中（${if (blocked) "authBlocked" else "${nextRetry - now}ms 后重试"}），本轮跳过")
+                            return@async
+                        }
+                        if (manual) {
+                            state.hostAuthBlocked.remove(profile.id)
+                            state.hostNextRetryAt.remove(profile.id)
+                        }
+                        state.hostFetchesInFlight += 1
+                        try {
+                            val prev = state.hostSnapshots[profile.id]
+                            val result: Result<FetchedHostData> = try {
+                                Result.success(fetchProfileSidebar(state, profile, knownTypes[profile.id] ?: prev?.serverType))
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Throwable) {
+                                Result.failure(e)
+                            }
+                            val snap = applyHostFetchResult(profile.id, prev, System.currentTimeMillis(), result)
+                            state.hostSnapshots[profile.id] = snap
+                            if (result.isSuccess) {
+                                state.hostFailureCounts[profile.id] = 0
+                                state.hostNextRetryAt.remove(profile.id)
+                                state.hostAuthBlocked.remove(profile.id)
+                                snap.serverType?.let { state.serverTypes[profile.id] = it }
+                            } else {
+                                val err = result.exceptionOrNull()!!
+                                AppLog.error("MAIN", "主机 ${profile.name} 加载失败", err)
+                                when (HostFailureKind.classify(err)) {
+                                    HostFailureKind.BLOCKED -> {
+                                        state.hostAuthBlocked[profile.id] = true
+                                        if (profile.id == state.activeProfileId) {
+                                            state.onAuthFailure(err.message ?: "认证失败")
+                                        }
+                                    }
+                                    HostFailureKind.TRANSIENT -> {
+                                        val n = (state.hostFailureCounts[profile.id] ?: 0) + 1
+                                        state.hostFailureCounts[profile.id] = n
+                                        val delayMs = SidebarBackoff.delayMs(n, SidebarBackoff.randomJitter())
+                                        state.hostNextRetryAt[profile.id] = System.currentTimeMillis() + delayMs
+                                        AppLog.log("MAIN", "主机 ${profile.name} 连续失败 $n 次，退避 ${delayMs}ms")
+                                    }
+                                }
+                            }
+                            // 先到先发布：每台主机完成即合并全部快照上屏（不等其余主机）
+                            publishSidebar(state, profiles)
+                        } finally {
+                            state.hostFetchesInFlight = (state.hostFetchesInFlight - 1).coerceAtLeast(0)
+                        }
                     }
-                    val sessions = try {
-                        Api.listSessions(state.server(profile), state.token(profile))
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Throwable) {
-                        if (failure == null) failure = e
-                        emptyList()
-                    }
-                    // 已归档列表：失败静默置空，不影响主列表加载
-                    val archived = try {
-                        Api.listArchivedSessions(state.server(profile), state.token(profile))
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Throwable) {
-                        emptyList()
-                    }
-                    val serverType = knownTypes[profile.id] ?: Api.getMeta(state.server(profile), state.token(profile))
-                        ?.optString("server", "")?.ifEmpty { "kimi" }
-                    ProfileSidebarResult(profile, sessions, workspaces, serverType, failure, archived)
-                }
-            }.awaitAll()
-        }
-        if (state.profiles != profiles) return@withLock
-
-        for (result in results) {
-            result.serverType?.let { state.serverTypes[result.profile.id] = it }
-            result.error?.let { AppLog.error("MAIN", "主机 ${result.profile.name} 加载失败", it) }
-        }
-        val merged = LinkedHashMap<String, SessionItem>()
-        for (result in results) {
-            val workspaceNames = result.workspaces.associate { it.id to it.name }
-            for (session in result.sessions) {
-                val item = session.copy(
-                    profileId = result.profile.id,
-                    profileName = result.profile.name,
-                    profileUrl = state.server(result.profile),
-                    workspaceName = workspaceNames[session.workspaceId].orEmpty(),
-                    serverType = result.serverType
-                )
-                merged[item.consoleKey] = item
+                }.awaitAll()
             }
+            // 本轮结束后清理已删除主机的状态
+            val alive = profiles.mapTo(HashSet()) { it.id }
+            state.hostSnapshots.keys.retainAll(alive)
+            state.hostFailureCounts.keys.retainAll(alive)
+            state.hostNextRetryAt.keys.retainAll(alive)
+            state.hostAuthBlocked.keys.retainAll(alive)
+            publishSidebar(state, profiles)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.error("MAIN", "loadSidebar 异常", e)
+            state.sidebarError = e.message ?: "加载失败"
+        } finally {
+            if (!silent) state.sessionsLoading = false
         }
-        val sessions = hideNativeDispatchDuplicates(merged.values).sortedWith(sessionOrder)
-        AppLog.log("MAIN", "loadSidebar 成功: sessions=${sessions.size} failed=${results.count { it.error != null }}")
-        state.reconcileSessions(sessions)
-        PendingNotifier.onSessionList(sessions)
-        state.recomputePendingAttention()
-
-        // 记录每个主机的全部工作区（跨主机的工作区过滤与新会话目标选择共用）
-        for (result in results) {
-            state.workspacesByProfile[result.profile.id] = result.workspaces
-        }
-        // 已归档会话：同主机工作区名映射补全后按统一排序，供侧边栏「已归档」折叠区
-        state.archivedSessions.clear()
-        for (result in results) {
-            val workspaceNames = result.workspaces.associate { it.id to it.name }
-            for (session in result.archived) {
-                state.archivedSessions.add(
-                    session.copy(
-                        profileId = result.profile.id,
-                        profileName = result.profile.name,
-                        profileUrl = state.server(result.profile),
-                        workspaceName = workspaceNames[session.workspaceId].orEmpty(),
-                        serverType = result.serverType
-                    )
-                )
-            }
-        }
-        state.archivedSessions.sortWith(sessionOrder)
-        val failures = results.filter { it.error != null }
-        if (failures.isNotEmpty()) {
-            state.sidebarError = failures.joinToString("；") {
-                "${it.profile.name}：${it.error?.message ?: "加载失败"}"
-            }
-            val activeFailure = failures.firstOrNull { it.profile.id == state.activeProfileId }?.error
-            if (activeFailure is ApiException && (activeFailure.httpCode == 401 || activeFailure.httpCode == 403)) {
-                state.onAuthFailure(activeFailure.message ?: "认证失败")
-            }
-        }
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Throwable) {
-        AppLog.error("MAIN", "loadSidebar 异常", e)
-        state.sidebarError = e.message ?: "加载失败"
-    } finally {
-        if (!silent) state.sessionsLoading = false
     }
+}
+
+/**
+ * 单主机一轮拉取（8s 超时 / 12s 总预算 / 任一核心接口失败即抛异常，不用空列表冒充成功）。
+ * workspaces 失败不影响主列表（旧行为：警告而已）；sessions 失败视为本轮失败。
+ */
+private suspend fun fetchProfileSidebar(state: AppState, profile: HostProfile, knownServerType: String?): FetchedHostData {
+    val server = state.server(profile)
+    val token = state.token(profile)
+    val t = SidebarBackoff.REQUEST_TIMEOUT_MS
+    val budget = withTimeoutOrNull(SidebarBackoff.HOST_BUDGET_MS) {
+        coroutineScope {
+            val sessionsDef = async(Dispatchers.IO) { Api.listSessions(server, token, timeoutMs = t) }
+            val wsDef = async(Dispatchers.IO) {
+                try {
+                    Api.listWorkspaces(server, token, timeoutMs = t)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    AppLog.error("MAIN", "主机 ${profile.name} 工作区加载失败（继续）", e)
+                    state.workspacesByProfile[profile.id] ?: emptyList()
+                }
+            }
+            val archivedDef = async(Dispatchers.IO) {
+                try {
+                    Api.listArchivedSessions(server, token, timeoutMs = t)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    state.hostSnapshots[profile.id]?.archived ?: emptyList()
+                }
+            }
+            val metaDef = async(Dispatchers.IO) {
+                if (knownServerType != null) null
+                else Api.getMeta(server, token, timeoutMs = t)?.optString("server", "")?.ifEmpty { "kimi" }
+            }
+            val sessions = sessionsDef.await()
+            val workspaces = wsDef.await()
+            val archived = archivedDef.await()
+            val serverType = knownServerType ?: metaDef.await()
+            FetchedHostData(sessions, workspaces, serverType, archived)
+        }
+    }
+    if (budget == null) throw java.util.concurrent.TimeoutException("单主机本轮预算 ${SidebarBackoff.HOST_BUDGET_MS}ms 超时")
+    return budget
+}
+
+/** 用当前全部主机快照重建侧栏（先到先发布/退避跳过时都会调用；幂等、轻量） */
+private fun publishSidebar(state: AppState, profiles: List<HostProfile>) {
+    if (state.profiles != profiles) return
+    val byId = profiles.associateBy { it.id }
+    val snapshots = state.hostSnapshots.filterKeys { it in byId }
+    // 只保留当前在册主机的快照（主机被删 → 其会话自然从合并结果消失）
+    // 会话补齐 profile 信息 / workspace 名（快照里存的是原始条目）
+    val merged = LinkedHashMap<String, SessionItem>()
+    for (snap in snapshots.values) {
+        val profile = byId[snap.profileId] ?: continue
+        val workspaceNames = snap.workspaces.associate { it.id to it.name }
+        for (session in snap.sessions) {
+            val item = session.copy(
+                profileId = profile.id,
+                profileName = profile.name,
+                profileUrl = state.server(profile),
+                workspaceName = workspaceNames[session.workspaceId].orEmpty(),
+                serverType = snap.serverType ?: state.serverTypes[profile.id] ?: session.serverType
+            )
+            merged[item.consoleKey] = item
+        }
+    }
+    val sessions = hideNativeDispatchDuplicates(merged.values).sortedWith(sessionOrder)
+    state.reconcileSessions(sessions)
+    PendingNotifier.onSessionList(sessions)
+    state.recomputePendingAttention()
+    // 工作区表（跨主机工作区过滤与新会话目标选择共用）
+    for (snap in snapshots.values) {
+        if (!snap.isStale || snap.workspaces.isNotEmpty()) state.workspacesByProfile[snap.profileId] = snap.workspaces
+    }
+    // 已归档会话
+    state.archivedSessions.clear()
+    for (snap in snapshots.values) {
+        val profile = byId[snap.profileId] ?: continue
+        val workspaceNames = snap.workspaces.associate { it.id to it.name }
+        for (session in snap.archived) {
+            state.archivedSessions.add(
+                session.copy(
+                    profileId = profile.id,
+                    profileName = profile.name,
+                    profileUrl = state.server(profile),
+                    workspaceName = workspaceNames[session.workspaceId].orEmpty(),
+                    serverType = snap.serverType ?: state.serverTypes[profile.id] ?: session.serverType
+                )
+            )
+        }
+    }
+    state.archivedSessions.sortWith(sessionOrder)
+    // 过期主机标注（断网/射 timeout 的主机保留旧数据，横幅提示 + UI 变暗）
+    state.staleProfiles = staleProfileIds(snapshots)
+    val err = sidebarErrorText(snapshots) { byId[it]?.name ?: it }
+    state.sidebarError = err
+    // 已成功过的主机重新可用时清掉 authBlocked 横幅（错误文案由 snapshots 决定）
 }
 
 /** 服务端/wire 历史条目统一转气泡模型（wire 直读条目 createdAt 为空，时间已在 timeMillis） */
@@ -1312,7 +1426,7 @@ private fun Sidebar(
                 Icon(Icons.Default.Star, contentDescription = "速记创意", tint = TextSecondary, modifier = Modifier.size(16.dp))
             }
             QuietButton(
-                onClick = { scope.launch { loadSidebar(state) } },
+                onClick = { scope.launch { loadSidebar(state, manual = true) } },
                 modifier = Modifier.size(36.dp).testTag("sidebar-refresh"),
                 contentPadding = PaddingValues(8.dp)
             ) {
@@ -1512,11 +1626,17 @@ private fun Sidebar(
         LazyColumn(modifier = Modifier.fillMaxSize()) {
             items(displayed, key = { it.consoleKey }) { s ->
                 val selected = s.id == state.activeSessionId && s.profileId == state.activeProfileId
+                // FIX-SIDEBAR-ISOLATION：该主机数据过期（拉取失败/退避中）→ 行变暗，busy 降级为静态灰点，
+                // 不再显示"运行中"呼吸绿点（旧数据里的 busy 不可信），并标注「离线 · 数据截至 HH:mm」
+                val hostSnapshot = state.hostSnapshots[s.profileId]
+                val hostStale = hostSnapshot?.isStale == true
                 val status = when {
+                    hostStale -> "离线"
                     s.pendingInteraction != "none" -> "等待处理"
                     s.busy -> "运行中"
                     else -> "空闲"
                 }
+                val staleAt = if (hostStale && hostSnapshot != null && hostSnapshot.fetchedAtMs > 0) fmtHm(hostSnapshot.fetchedAtMs) else null
                 // 右键菜单：复制标题/会话 ID（唯一性标志，跨主机定位用）；归档（所有主机）；删除（仅 bridge 主机，软删除可在「已归档」对话框恢复）
                 val isBridgeHost = (state.serverTypes[s.profileId] ?: s.serverType ?: "kimi") != "kimi"
                 val clipboard = LocalClipboardManager.current
@@ -1543,6 +1663,7 @@ private fun Sidebar(
                     Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .alpha(if (hostStale) 0.65f else 1f)
                         .glassRow(selected, hovered = rowHovered, focused = rowFocused)
                         .hoverable(rowHover)
                         .clickable(interactionSource = rowHover, indication = null) {
@@ -1565,11 +1686,12 @@ private fun Sidebar(
                         RunStatus(
                             status,
                             color = when {
+                                hostStale -> TextTertiary
                                 s.pendingInteraction != "none" -> StatusWarning
                                 s.busy -> StatusSuccess
                                 else -> TextTertiary
                             },
-                            breathing = s.busy && s.pendingInteraction == "none",
+                            breathing = !hostStale && s.busy && s.pendingInteraction == "none",
                             // 等待处理用空心点，与运行中（实心呼吸）/空闲（实心灰）在符号上区分，不只靠颜色
                             hollow = s.pendingInteraction != "none"
                         )
@@ -1579,6 +1701,7 @@ private fun Sidebar(
                         buildList {
                             add(s.profileName.ifEmpty { "未命名主机" })
                             if (s.workspaceName.isNotEmpty()) add(s.workspaceName)
+                            if (hostStale) add(if (staleAt != null) "离线 · 数据截至 $staleAt" else "离线")
                         }.joinToString(" · "),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -2062,6 +2185,8 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
             override fun onWorkChanged(busy: Boolean) {
                 val wasBusy = state.busy
                 state.busy = busy
+                // FIX-ACTIVE-SYSTEM：WS 实时 busy 也同步回侧栏该项，不等被慢主机拖住的整表刷新
+                state.setSessionBusy(sessionId, busy)
                 // busy=true 无条件戳侧栏：发送路径先行置忙时转换判据失效，
                 // 徽章最长滞后一个空闲周期（owner 986d4df4 实证"一直空闲"）；
                 // channel CONFLATED+2s 去抖，突发零成本
@@ -2077,9 +2202,9 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                 state.phase = kind
                 // reset 快照/meta.merge 带来的实时阶段：据此立即亮"工作中"状态，打开忙会话不再死寂
                 when (kind) {
-                    "ended", "idle" -> state.busy = false
+                    "ended", "idle" -> { state.busy = false; state.setSessionBusy(sessionId, false) }
                     "" -> {}
-                    else -> state.busy = true
+                    else -> { state.busy = true; state.setSessionBusy(sessionId, true) }
                 }
             }
             override fun onFrameUpsert(turnId: String, frameId: String, kind: String, role: String, text: String) {
@@ -2110,9 +2235,10 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
             }
             override fun onTurnState(turnState: String, error: String?) {
                 when (turnState) {
-                    "running" -> state.busy = true
+                    "running" -> { state.busy = true; state.setSessionBusy(sessionId, true) }
                     "completed", "failed", "cancelled" -> {
                         state.busy = false
+                        state.setSessionBusy(sessionId, false)
                         state.requestSidebarRefresh()
                         if (error != null) state.chatError = error
                         // turn 结束：重拉历史对齐（未确认回显保留），清空流式缓冲
@@ -2287,15 +2413,20 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                 else -> delay(idleMs)
             }
             val prompts = refreshHistory(state, sessionId, profile) ?: continue
+            // FIX-ACTIVE-SYSTEM（2026-12-16）：把本轮服务端 active/queued 同步进侧栏 SessionItem，
+            // 不让对话页 state.busy 与侧栏徽标分叉（此前只改 state.busy + 请求整表刷新，
+            // 而整表刷新受 beelink 离线 4x30s 超时拖到 2 分钟后才落地 → 侧栏显示与对话页相反）。
+            // active 存在即忙（含 system 幻影文本，Api.parsePromptQueue 已保证）；
+            val serverBusy = prompts.active != null || prompts.queued.isNotEmpty()
+            state.setSessionBusy(sessionId, serverBusy)
             // 闲→忙对称检测（2026-11-28 owner 实证）：外部启动的 turn（CLI/cron/
             // 他端发起）无本地发送、native 会话又无 WS work_changed，busy 永假 →
             // 按空闲间隔慢刷，回复"看不到，切对话回来才有"。轮询发现服务端有
             // 执行中/排队 prompt 即转忙，回到 15s 节奏（与下方忙→闲判定对称）。
-            if (!state.busy && (prompts.active != null || prompts.queued.isNotEmpty())) {
+            if (!state.busy && serverBusy) {
                 AppLog.log("MAIN", "轮询发现服务端 active/queued，转入 busy 节奏")
                 state.busy = true
                 busyDelayMs = 15_000L
-                state.requestSidebarRefresh()
             }
             if (state.busy) {
                 busyDelayMs = if (state.lastReconcileChanged) 15_000L
@@ -2303,7 +2434,7 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
             }
             // 本地还有未确认回显（POST 在途/待确认）时不能据此判 busy 消失
             val hasPending = state.pendingEchoes.any { it.sessionId == sessionId && !it.undelivered }
-            if (state.busy && !hasPending && prompts.active == null && prompts.queued.isEmpty()) {
+            if (state.busy && !hasPending && !serverBusy) {
                 AppLog.log("MAIN", "轮询发现 busy 消失（无 active/queued），做最后一次对齐")
                 state.busy = false
                 refreshHistory(state, sessionId, profile)
@@ -2352,6 +2483,11 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
     var initialScrollUntil by remember(sessionKey) { mutableStateOf(0L) }
     var lastScrollNonce by remember(sessionKey) { mutableStateOf(0) }
     val itemCount = state.messages.size + state.frames.size
+    // 自动跟随手势锁（FIX-FOLLOW-LOCK）：与会话 key 绑定，切换会话重置为 true。
+    // 用户上滑离开底部 → false（读最近几条/尾部内容不被自动刷新拽回底）；
+    // 滑回底部 / 发消息 / 点回底钮 → true 重新跟随。程序化滚动期间由 programmaticScroll 屏蔽，不误判手势。
+    var autoFollowBottom by remember(sessionKey) { mutableStateOf(true) }
+    var programmaticScroll by remember(sessionKey) { mutableStateOf(false) }
     // 回底钮显隐：偏离底部 >300px 且内容超出视口（等价旧 scrollState.maxValue>400 的语义）
     val showScrollToBottom by remember(sessionKey) {
         derivedStateOf {
@@ -2382,27 +2518,71 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
             }
         }
     }
+    // 手势识别：仅在滚动进行中且非程序化滚动时，按首可见项位移方向更新跟随锁。
+    // programmaticScroll 与滚动位置在同一 snapshot 读取，避免异步置位的置位竞态。
+    LaunchedEffect(sessionKey) {
+        var prevIndex = listState.firstVisibleItemIndex
+        var prevOffset = listState.firstVisibleItemScrollOffset
+        var lastProg = programmaticScroll
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val first = info.visibleItemsInfo.firstOrNull()
+            Triple(
+                programmaticScroll,
+                listState.isScrollInProgress,
+                first?.let { it.index to it.offset } ?: (0 to 0)
+            )
+        }.collect { (prog, scrolling, pos) ->
+            val (index, offset) = pos
+            if (prog != lastProg) {
+                // 程序化滚动起止：复位前位置基准，避免把自动滚底误判为用户手势
+                prevIndex = index; prevOffset = offset; lastProg = prog
+                return@collect
+            }
+            if (prog || !scrolling) {
+                prevIndex = index; prevOffset = offset
+                return@collect
+            }
+            when (scrollDirection(prevIndex, prevOffset, index, offset)) {
+                -1 -> autoFollowBottom = false              // 用户上滑离开底部
+                1 -> if (listNearBottom) autoFollowBottom = true  // 用户滚回底部
+            }
+            prevIndex = index; prevOffset = offset
+        }
+    }
+    // 自动滚底（程序化滚动包一层 programmaticScroll 锁，供手势识别排除）
+    suspend fun programmaticScrollToEnd(block: suspend () -> Unit) {
+        programmaticScroll = true
+        try { block() } finally { programmaticScroll = false }
+    }
     LaunchedEffect(itemCount, state.frames.lastOrNull()?.text, state.historyLoading, state.scrollToBottomNonce) {
         if (itemCount <= 0) return@LaunchedEffect
         val now = System.currentTimeMillis()
         if (state.scrollToBottomNonce != lastScrollNonce) {
             lastScrollNonce = state.scrollToBottomNonce
             initialScrollUntil = now + 3000
-            scrollListToEnd(listState, itemCount - 1)
+            autoFollowBottom = true   // 发送后重新跟随并滚底
+            programmaticScrollToEnd { scrollListToEnd(listState, itemCount - 1) }
             return@LaunchedEffect
         }
         if (initialScrollUntil == 0L) {
             if (state.historyLoading) return@LaunchedEffect
             initialScrollUntil = now + 3000
-            scrollListToEnd(listState, itemCount - 1)
+            // 首进会话的初次滚动保持无条件，确保落在底部（进入瞬间 autoFollowBottom=true）
+            programmaticScrollToEnd { scrollListToEnd(listState, itemCount - 1) }
             return@LaunchedEffect
         }
         if (now < initialScrollUntil) {
-            scrollListToEnd(listState, itemCount - 1)
+            // 3 秒窗口内也受跟随锁门控：用户若已上滑，不再无条件滚底（缺陷 B 修复）
+            if (shouldFollowBottom(autoFollowBottom, listNearBottom)) {
+                programmaticScrollToEnd { scrollListToEnd(listState, itemCount - 1) }
+            }
             return@LaunchedEffect
         }
-        // 仅当用户本就在底部附近才跟随（60px 容差），否则保留阅读位置
-        if (listNearBottom) listState.animateScrollToItem(itemCount - 1)
+        // 仅当跟随锁开启且用户本就在底部附近才跟随（60px 容差），否则保留阅读位置（缺陷 A 修复）
+        if (shouldFollowBottom(autoFollowBottom, listNearBottom)) {
+            programmaticScrollToEnd { listState.animateScrollToItem(itemCount - 1) }
+        }
     }
 
     /** 对话内搜索：跳到第 idx 个匹配。虚拟化下不可见项无布局偏移，先按索引近似滚动
@@ -2484,7 +2664,9 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
             workspace = state.activeSession()?.workspaceName.orEmpty(),
             sessionId = sessionId,
             contextUsage = if (state.contextTokens >= 0) formatContextUsage(state.contextTokens, contextLimit(state)) else null,
-            runningStatus = if (state.busy || state.pendingEchoes.any { it.sessionId == sessionId && !it.undelivered }) {
+            runningStatus = if (state.compacting) {
+                "压缩中…"
+            } else if (state.busy || state.pendingEchoes.any { it.sessionId == sessionId && !it.undelivered }) {
                 when {
                     state.pendingEchoes.any { it.sessionId == sessionId && it.queued } -> "排队中…"
                     state.phase == "streaming" -> "正在输出…"
@@ -2687,7 +2869,12 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                 // （FIX-FAB-ZORDER 实证）；高对比强调色底，远离背景色
                 if (showScrollToBottom) {
                     FloatingActionButton(
-                        onClick = { scope.launch { scrollListToEnd(listState, listState.layoutInfo.totalItemsCount - 1) } },
+                        onClick = {
+                            autoFollowBottom = true   // 点回底钮重新跟随
+                            scope.launch {
+                                programmaticScrollToEnd { scrollListToEnd(listState, listState.layoutInfo.totalItemsCount - 1) }
+                            }
+                        },
                         modifier = Modifier.align(Alignment.BottomEnd).padding(20.dp).size(44.dp),
                         backgroundColor = InteractionAccent.copy(alpha = 0.92f),
                         contentColor = Color.White
@@ -2732,12 +2919,14 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
             when (raw.trim().lowercase().substringBefore(' ').substringBefore('\n')) {
                 "/compact" -> {
                     scope.launch {
+                        state.compacting = true
                         try {
                             withContext(Dispatchers.IO) { Api.compactSession(state.server(), state.token(), sessionId) }
                             AppLog.log("SLASH", "已压缩会话历史 session=${sessionId.take(24)}")
                             state.messages.add(ChatMessage("sys-" + System.currentTimeMillis(), "assistant", "✅ 会话历史已压缩"))
                             refreshHistory(state, sessionId)
                         } catch (e: Throwable) { slashFail(e, "压缩会话") }
+                        finally { state.compacting = false }
                     }
                     true
                 }

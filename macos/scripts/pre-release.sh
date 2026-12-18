@@ -56,7 +56,7 @@ if [ -n "$BUILD_VER" ] && [ -n "$CHANGELOG_VER" ]; then
   if [ "$BUILD_VER" = "$CHANGELOG_VER" ]; then
     ok "自报版本 = CHANGELOG 首条 = $BUILD_VER"
   else
-    err "自报版本 $BUILD_VER ≠ CHANGELOG 首条 $CHANGELOG_VER（漏改其一）"
+    err "自报版本 $BUILD_VER ≠ CHANGELOG 首条 ${CHANGELOG_VER}（漏改其一）"
   fi
 fi
 
@@ -73,7 +73,7 @@ if [ "$PLATFORM" = "macos" ]; then
     [ -z "$PKG_MACOS" ] && err "macOS packageVersion 未找到"
     [ -z "$PKG_WIN" ] && err "windows packageVersion 未找到"
     if [ -n "$PKG_MACOS" ] && [ -n "$PKG_WIN" ] && [ "$PKG_MACOS" != "$PKG_WIN" ]; then
-      err "macOS $PKG_MACOS ≠ windows $PKG_WIN（两端 packageVersion 曾漂移过，需同步）"
+      err "macOS $PKG_MACOS ≠ windows ${PKG_WIN}（两端 packageVersion 曾漂移过，需同步）"
     elif [ -n "$PKG_MACOS" ]; then
       ok "packageVersion macOS = windows = $PKG_MACOS"
     fi
@@ -91,7 +91,7 @@ if [ "$REMOTE_CHECK" = "1" ]; then
       REMOTE_VER=$(python3 -c "import json;print(json.load(open('$TMP_JSON'))['android']['version_name'])")
       REMOTE_CODE=$(python3 -c "import json;print(json.load(open('$TMP_JSON'))['android']['version_code'])")
       if [ -n "${BUILD_CODE:-}" ] && [ "$BUILD_CODE" -lt "$REMOTE_CODE" ]; then
-        err "versionCode $BUILD_CODE < 远端 $REMOTE_CODE（本地落后）"
+        err "versionCode $BUILD_CODE < 远端 ${REMOTE_CODE}（本地落后）"
       fi
     fi
     # 本地 >= 远端 即合法：大于=正常升版；等于=热修复重发；小于才是事故

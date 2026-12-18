@@ -35,8 +35,8 @@ final class ChatViewModel: ObservableObject {
     private var frameOrder: [String] = []
     private var frameTexts: [String: String] = [:]
     private var turnActive = false
-    /// 周期历史轮询任务（含队列调和）：busy 时 15s 一轮、空闲时 60s 一轮兜底；
-    /// 视图消失时取消，onAppear 重启；幂等防叠加
+    /// 周期历史轮询任务（含队列调和）：busy 时 15s 一轮、空闲时按设置档位一轮兜底
+    /// （默认 60s，0=关闭）；视图消失时取消，onAppear 重启；幂等防叠加
     private var busyPollTask: Task<Void, Never>?
     /// 待确认的本地乐观回显（queued 的用户消息在轮到执行前不进服务端历史；
     /// 历史刷新时以服务端历史 + GET /prompts?status=queued 队列调和，见 applyHistory）
@@ -53,6 +53,8 @@ final class ChatViewModel: ObservableObject {
     /// before_id 游标：已加载全部页中最旧「原始」消息的 id/时间（取各页最小值，单调向旧）
     private var historyCursorId: String?
     private var historyCursorDate: Date?
+    /// 无变化不刷新：上次调和结果的内容指纹；nil = 尚未应用过（首次加载必须应用）
+    private var lastFingerprint: String?
     /// 最近一次调和输入缓存：loadEarlier 合并 earlierHistory 后需重跑调和渲染
     private var lastHistory: [ChatMessage] = []
     private var lastActive: APIClient.QueuedPrompt?
@@ -107,10 +109,12 @@ final class ChatViewModel: ObservableObject {
     /// 上下文上限兜底：模型映射与 WS maxContextTokens 都缺失/≤0 时按 1M 计算（保证任何情况都带百分比）
     private static let defaultContextLimit = 1_048_576
 
-    /// 当前会话生效模型：模式栏设置优先，否则全局偏好（与 send 的取模逻辑一致）
+    /// 当前会话生效模型：模式栏设置优先；否则仅官方 kimi 主机回落全局偏好——
+    /// 桥主机（claude/codex）返回空串，发送时省略模型让 CLI 走自身默认路由
     var currentModel: String {
         let sessionModel = agentConfig?.model ?? ""
-        return sessionModel.isEmpty ? store.model : sessionModel
+        if !sessionModel.isEmpty { return sessionModel }
+        return serverType == "kimi" ? store.model : ""
     }
 
     /// 生效上下文上限。优先级：当前模型映射的 max_context_size（serverModels）>
@@ -159,7 +163,7 @@ final class ChatViewModel: ObservableObject {
         loadProfile()
         loadModels()
         loadPending() // 首次进会话即拉一次审批/问答，不等待第一轮轮询
-        startBusyPolling() // 周期调和：busy 15s / 空闲 60s，空闲会话徽标不冻结
+        startBusyPolling() // 周期调和：busy 15s / 空闲按设置档位（默认 60s），空闲会话徽标不冻结
     }
 
     func onDisappear() {
@@ -215,18 +219,37 @@ final class ChatViewModel: ObservableObject {
 
     /// 周期轮询历史（含队列调和）：busy 时 15s 一轮（v0.37.2 起 turn 进行中才订阅的 WS
     /// 收不到该 turn 的 transcript.ops，只能靠轮询补齐"执行中"标记与历史）；
-    /// 空闲时 60s 一轮兜底——WS 稳定后不再有重连刷新，空闲会话的气泡状态
+    /// 空闲时按设置 store.refreshIntervalSec 一轮兜底（0=关闭历史调和）——
+    /// WS 稳定后不再有重连刷新，空闲会话的气泡状态
     /// （排队/执行中/未送达）只能靠周期调和保持新鲜；
+    /// 审批/问答轮询节奏不变（busy 15s / 空闲 60s），与历史调和分开计时；
     /// 视图消失时取消（onAppear 重启）；幂等（已有任务在跑则不重置计时，防叠加）。
     private func startBusyPolling() {
         guard busyPollTask == nil else { return } // 幂等：phase 事件高频重复，不重置计时
         busyPollTask = Task { [weak self] in
+            var historyElapsed: TimeInterval = 0
+            var pendingElapsed: TimeInterval = 0
             while !Task.isCancelled {
-                let interval: UInt64 = (self?.busy ?? false) ? 15_000_000_000 : 60_000_000_000
-                try? await Task.sleep(nanoseconds: interval)
-                guard !Task.isCancelled, let self = self else { return }
-                self.loadHistory()
-                self.loadPending() // 审批/问答随调和周期轮询（busy 15s / 空闲 60s，同历史调和同一节奏）
+                guard let self = self else { return }
+                let busy = self.busy
+                let idleSec = self.store.refreshIntervalSec
+                // busy 固定 15s；空闲历史刷新走设置（0=关闭）；审批/问答不变（busy 15s / 空闲 60s）
+                let historyEvery: TimeInterval = busy ? 15
+                    : (idleSec > 0 ? TimeInterval(idleSec) : .infinity)
+                let pendingEvery: TimeInterval = busy ? 15 : 60
+                let tick = min(historyEvery, pendingEvery)
+                try? await Task.sleep(nanoseconds: UInt64(tick * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                historyElapsed += tick
+                pendingElapsed += tick
+                if historyElapsed >= historyEvery {
+                    historyElapsed = 0
+                    self.loadHistory()
+                }
+                if pendingElapsed >= pendingEvery {
+                    pendingElapsed = 0
+                    self.loadPending() // 审批/问答轮询节奏不变，与历史调和分开计时
+                }
             }
         }
     }
@@ -244,7 +267,8 @@ final class ChatViewModel: ObservableObject {
     ///   每次调和重建，turn 结束进历史后自然消失）；
     /// - 调和完成后全列表按 createdAt 升序排列（无时间戳的排最后），
     ///   修复回显/排队/执行中气泡无条件堆在列表末尾导致的对话顺序错乱。
-    private func applyHistory(_ history: [ChatMessage], active: APIClient.QueuedPrompt?, queued: [APIClient.QueuedPrompt]) {
+    /// force = true 时跳过「无变化不刷新」指纹比对（loadEarlier 前插必须始终应用）
+    private func applyHistory(_ history: [ChatMessage], active: APIClient.QueuedPrompt?, queued: [APIClient.QueuedPrompt], force: Bool = false) {
         // 诊断日志：记录调和输入与每个回显的判定，便于排查徽标/顺序错乱
         print("[Reconcile] history=\(history.count) queued=\(queued.map { String($0.text.prefix(15)) }) "
             + "active=\(active.map { String($0.text.prefix(15)) } ?? "nil") "
@@ -270,6 +294,7 @@ final class ChatViewModel: ObservableObject {
                 remainingQueued.remove(at: q)
                 pending.isExecuting = false
                 pending.isQueued = true
+                pending.queuedPromptId = q.id
                 pending.deliveryFailed = false
                 print("[Reconcile] echo「\(pending.text.prefix(15))」→ 排队中")
             } else if let created = pending.createdAt,
@@ -289,7 +314,7 @@ final class ChatViewModel: ObservableObject {
         let serverQueued: [ChatMessage] = remainingQueued.enumerated().compactMap { i, q in
             let inHistory = history.contains { $0.role == "user" && $0.text == q.text }
             return inHistory ? nil : ChatMessage(id: "queued-\(i)", role: "user", text: q.text,
-                                                 isQueued: true, createdAt: q.createdAt)
+                                                 isQueued: true, queuedPromptId: q.id, createdAt: q.createdAt)
         }
         // active 里本地没有回显的（重进会话/重启 app 后）：跳过历史竞态，补渲染"执行中"气泡
         var activeBubble: [ChatMessage] = []
@@ -307,8 +332,19 @@ final class ChatViewModel: ObservableObject {
         // 避免很久以前发过同文本的旧消息把新回显误判为"已确认"。
         let freshIds = Set(history.map { $0.id })
         earlierHistory.removeAll { freshIds.contains($0.id) }
-        messages = (earlierHistory + history + pendingLocal + serverQueued + activeBubble)
+        let next = (earlierHistory + history + pendingLocal + serverQueued + activeBubble)
             .sorted { ($0.createdAt ?? .distantFuture) < ($1.createdAt ?? .distantFuture) }
+        // 无变化不刷新：指纹 = 每条消息 id + 文本长度 + 文本 hash + 图片 fileId
+        // + 排队/执行中/未送达标记；与上轮一致且非首次加载时跳过赋值，避免每轮轮询
+        // 重建数组触发整列表 SwiftUI 重渲染。首次加载（lastFingerprint == nil）
+        // 与 loadEarlier 前插（force）始终应用。
+        let fingerprint = next.map {
+            "\($0.id):\($0.text.count):\($0.text.hashValue):\($0.imageFileId ?? ""):\($0.queuedPromptId):"
+                + "\($0.isQueued ? 1 : 0)\($0.isExecuting ? 1 : 0)\($0.deliveryFailed ? 1 : 0)"
+        }.joined(separator: "|")
+        if !force, fingerprint == lastFingerprint { return }
+        lastFingerprint = fingerprint
+        messages = next
     }
 
     /// 更新 before_id 游标：取已加载各页最旧原始消息的最小值（单调向旧，
@@ -344,7 +380,8 @@ final class ChatViewModel: ObservableObject {
                 // 有流式帧在渲染时不覆盖（同 loadHistory）；earlierHistory 已并入，下轮调和自然前插
                 if turnActive && !frameOrder.isEmpty { return }
                 if !page.messages.isEmpty { scrollAnchorAfterPrepend = anchor }
-                applyHistory(lastHistory, active: lastActive, queued: lastQueued)
+                // 前插路径始终应用（跳过指纹比对），否则翻页结果与最新一页指纹一致时不渲染
+                applyHistory(lastHistory, active: lastActive, queued: lastQueued, force: true)
             } catch let e as APIError {
                 handleAPIError(e)
             } catch {
@@ -353,17 +390,40 @@ final class ChatViewModel: ObservableObject {
         }
     }
 
-    /// 审批/问答轮询（随历史调和同一轮一起拉；拉取失败不清空已有卡片，避免闪动）
+    /// 审批/问答轮询（随历史调和同一轮一起拉；拉取失败不清空已有卡片，避免闪动）。
+    /// 新出现的 pending 发系统通知（按 approval/question id 去重，消失后移除以便再次出现重发）。
     private func loadPending() {
         let server = store.serverURL, token = store.token, sid = sessionId
+        let profileId = store.activeProfile?.id
         Task {
             async let approvalsReq = APIClient.listPendingApprovals(server: server, token: token, sessionId: sid)
             async let questionsReq = APIClient.listPendingQuestions(server: server, token: token, sessionId: sid)
             if let approvals = try? await approvalsReq {
                 pendingApprovals = approvals
+                for a in approvals {
+                    PendingNotificationCenter.shared.notifyNewPending(
+                        id: "approval-\(a.id)", kind: "approval", sessionId: sid,
+                        sessionTitle: sessionTitle,
+                        body: a.summary.isEmpty
+                            ? [a.toolName, a.action].filter { !$0.isEmpty }.joined(separator: " ")
+                            : a.summary,
+                        profileId: profileId)
+                }
+                PendingNotificationCenter.shared.reconcile(
+                    prefix: "approval-", activeIds: Set(approvals.map { "approval-\($0.id)" }))
             }
             if let questions = try? await questionsReq {
                 pendingQuestions = questions
+                for q in questions {
+                    let first = q.questions.first?.question ?? ""
+                    PendingNotificationCenter.shared.notifyNewPending(
+                        id: "question-\(q.id)", kind: "question", sessionId: sid,
+                        sessionTitle: sessionTitle,
+                        body: first.isEmpty ? "agent 提问待回答" : first,
+                        profileId: profileId)
+                }
+                PendingNotificationCenter.shared.reconcile(
+                    prefix: "question-", activeIds: Set(questions.map { "question-\($0.id)" }))
             }
         }
     }
@@ -547,7 +607,68 @@ final class ChatViewModel: ObservableObject {
         pendingImage = nil
     }
 
+    private static let steeringFailureToast = "该后端不支持实时注入，已保留排队"
+
     func send(_ text: String) {
+        send(text, onQueued: nil)
+    }
+
+    /// 先走普通发送让 prompt 入队，再按文本找到刚入队项并尝试注入当前 turn。
+    func steer(_ text: String) {
+        send(text, onQueued: { [weak self] in
+            self?.findAndSteerQueuedPrompt(matching: text, afterDelay: true)
+        })
+    }
+
+    /// 排队气泡长按「立即注入当前轮」；本地回显尚未拿到 id 时先按文本补查队列。
+    func steerQueued(_ message: ChatMessage) {
+        guard message.isQueued else { return }
+        if !message.queuedPromptId.isEmpty {
+            Task { await steerPrompt(id: message.queuedPromptId) }
+        } else {
+            findAndSteerQueuedPrompt(matching: message.text)
+        }
+    }
+
+    private func findAndSteerQueuedPrompt(matching text: String, afterDelay: Bool = false) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let server = store.serverURL, token = store.token, sid = sessionId
+        Task {
+            if afterDelay {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+            do {
+                let (_, queued) = try await APIClient.listQueuedPrompts(server: server, token: token, sessionId: sid)
+                let prompt = queued.filter { $0.text == trimmed }.max {
+                    ($0.createdAt ?? .distantPast) < ($1.createdAt ?? .distantPast)
+                }
+                guard let prompt = prompt, !prompt.id.isEmpty else {
+                    toast = Self.steeringFailureToast
+                    return
+                }
+                await steerPrompt(id: prompt.id)
+            } catch {
+                toast = Self.steeringFailureToast
+            }
+        }
+    }
+
+    private func steerPrompt(id: String) async {
+        do {
+            let steered = try await APIClient.steerPrompt(server: store.serverURL, token: store.token,
+                                                          sessionId: sessionId, promptId: id)
+            if steered {
+                toast = "已注入当前轮"
+                loadHistory()
+            } else {
+                toast = Self.steeringFailureToast
+            }
+        } catch {
+            toast = Self.steeringFailureToast
+        }
+    }
+
+    private func send(_ text: String, onQueued: (() -> Void)?) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         // / 开头先走命令拦截；未识别的 / 输入当普通 prompt 发送
         if trimmed.hasPrefix("/"), handleSlash(trimmed) { return }
@@ -562,9 +683,10 @@ final class ChatViewModel: ObservableObject {
         pendingLocal.append(local)
         statusText = "正在思考…"
         let server = store.serverURL, token = store.token, sid = sessionId
-        // 优先用会话模式里的模型（模式栏可改），否则用全局偏好
+        // 桥主机（claude/codex）无会话级模型时不下发全局默认 k3：model 传空串，bridge 按
+        // 缺省处理让 CLI 走自身默认路由（auto:cc-main / auto:codex）；官方 kimi 主机维持全局偏好
         let sessionModel = agentConfig?.model ?? ""
-        let model = sessionModel.isEmpty ? store.model : sessionModel
+        let model = sessionModel.isEmpty ? (serverType == "kimi" ? store.model : "") : sessionModel
         // 模式字段顶层随带（只带非默认/已设置的），驱动 turn 行为
         let modeFields = agentConfig?.promptFields ?? [:]
         Task {
@@ -582,6 +704,7 @@ final class ChatViewModel: ObservableObject {
                     if let i = pendingLocal.firstIndex(where: { $0.id == local.id }) {
                         pendingLocal[i].isQueued = true
                     }
+                    onQueued?()
                 }
             } catch let e as APIError {
                 removeLocalEcho(local)
@@ -653,7 +776,7 @@ final class ChatViewModel: ObservableObject {
             }
             let title = (data["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "（分支会话）"
             self.forkTarget = SessionItem(id: sid, title: title, updatedAt: "",
-                                          busy: false, workspaceId: "")
+                                          busy: false, workspaceId: "", pendingInteraction: "none")
         }
     }
 
@@ -688,7 +811,7 @@ final class ChatViewModel: ObservableObject {
                 statusText = nil
                 let title = (data["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "（分支会话）"
                 forkTarget = SessionItem(id: newSid, title: title, updatedAt: "",
-                                         busy: false, workspaceId: "")
+                                         busy: false, workspaceId: "", pendingInteraction: "none")
             } catch let e as APIError {
                 statusText = nil
                 handleAPIError(e)
@@ -746,6 +869,13 @@ final class ChatViewModel: ObservableObject {
     // MARK: - WS 事件
 
     private func handle(_ e: WSEvent) {
+        // KPI 四时间戳埋点（AND-RT-06 对齐）：WS 帧到达即 begin，渲染点 markRendered
+        switch e {
+        case .frameUpsert: KpiRecorder.begin(path: "bridge", event: "frame.upsert")
+        case .frameAppend: KpiRecorder.begin(path: "bridge", event: "frame.append")
+        case .turnState: KpiRecorder.begin(path: "bridge", event: "turn.state")
+        default: break
+        }
         switch e {
         case .open:
             loadHistory()
@@ -764,7 +894,7 @@ final class ChatViewModel: ObservableObject {
             } else {
                 turnActive = false
                 statusText = nil
-                // 轮询任务不停：转闲后自动降为 60s 一轮兜底调和，仅视图消失时取消
+                // 轮询任务不停：转闲后自动降为设置档位一轮兜底调和，仅视图消失时取消
                 loadHistory() // busy 消失最后刷一次（迟到订阅者收不到 turn.upsert，靠这次收尾）
             }
         case .phase(let kind, let stream):
@@ -781,7 +911,7 @@ final class ChatViewModel: ObservableObject {
             case "ended", "interrupted":
                 statusText = nil
                 if busy {
-                    // work_changed 可能同样收不到，phase 收尾：转闲（轮询降为 60s）+ 最后刷一次
+                    // work_changed 可能同样收不到，phase 收尾：转闲（轮询降为设置档位）+ 最后刷一次
                     busy = false
                     loadHistory()
                 }

@@ -143,6 +143,8 @@ internal fun OwnerInboxPanel(
     var dialog by remember { mutableStateOf<InboxActionDialog?>(null) }
     var g15Reject by remember { mutableStateOf<G15RejectDialog?>(null) }
     var input by remember { mutableStateOf("") }
+    // FIX-NOTE-REPLAY：重派附言，随 ActionBody.note 上报（注入工人下一轮 prompt）
+    var note by remember { mutableStateOf("") }
     // FIX-AUTOM-1C：auto_merge 放量卡数据源——进 Inbox 时拉 GET /auto-merge/status，卡面与按钮共用
     var autoMergeStatus by remember { mutableStateOf<Api.AutoMergeStatus?>(null) }
     var canaryConfirm by remember { mutableStateOf<InboxItem?>(null) }
@@ -174,8 +176,9 @@ internal fun OwnerInboxPanel(
             g15Reject = G15RejectDialog(item, cancel = action.g15RejectOutcome == "cancelled")
             return
         }
-        if (action.inputLabel.isNotEmpty() || action.destructive) {
+        if (action.inputLabel.isNotEmpty() || action.destructive || action.noteLabel.isNotEmpty()) {
             input = ""
+            note = ""
             dialog = InboxActionDialog(item, action)
         } else scope.launch { inbox.act(item, action) }
     }
@@ -258,12 +261,15 @@ internal fun OwnerInboxPanel(
                     if (pending.action.inputLabel.isNotEmpty()) {
                         LedgerInput(input, { input = it }, pending.action.inputLabel, Modifier.testTag("inbox-action-input"), enabled = inbox.busyKey == null)
                     }
+                    if (pending.action.noteLabel.isNotEmpty()) {
+                        LedgerInput(note, { note = it }, pending.action.noteLabel, Modifier.testTag("inbox-action-note"), enabled = inbox.busyKey == null)
+                    }
                     LedgerFeedback(inbox.error, null)
                 }
             },
             confirmButton = {
                 PrimaryButton(
-                    onClick = { scope.launch { if (inbox.act(pending.item, pending.action, input)) dialog = null } },
+                    onClick = { scope.launch { if (inbox.act(pending.item, pending.action, input, note)) dialog = null } },
                     enabled = inbox.busyKey == null && (!pending.action.inputRequired || input.isNotBlank()),
                     modifier = Modifier.testTag("inbox-action-confirm")
                 ) { Text(if (inbox.busyKey == null) "确认${pending.action.label}" else "处理中…", style = CotykTypography.label) }

@@ -11,6 +11,7 @@
 		0D58F2588892BEDA1A182C6A /* RemoteImage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EF934FCCBB2A4B85FA9595E /* RemoteImage.swift */; };
 		148DEB518B1A6FEDA87F03C2 /* KimiMobileApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAC03243C484E4F0A60D3F36 /* KimiMobileApp.swift */; };
 		1C73F2B08D638DD108194415 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F34BF11BE82579FFF28E49E /* Theme.swift */; };
+		22CDCEE568D38E58F858DFA8 /* PendingNotificationCenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CE399078D71DF450C958F5F /* PendingNotificationCenter.swift */; };
 		2599F24B3E9665B047FAB179 /* SpeechInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D362F572FADE1EA108C1DD8 /* SpeechInput.swift */; };
 		25FDEC6D1E96C5E4416E989B /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AA79EF2AFD5486027DF3843 /* KeychainStore.swift */; };
 		29A43AA1D9EE23FE7D462EAE /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7227B01AE4216DE09C226F6 /* Models.swift */; };
@@ -18,11 +19,11 @@
 		58D8B102D1A7B7A412FC5AFD /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1027D597D8F8230B1650A91C /* SettingsView.swift */; };
 		7DD309845179733E41BA5BE7 /* GateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECD9A589F9821AEEA5E233B6 /* GateView.swift */; };
 		89F4B0632DB5644A99FECF92 /* MainView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C1B40782E3B28A363D64A08 /* MainView.swift */; };
+		A0009B54109BE436EE8FD523 /* MarkdownUI in Frameworks */ = {isa = PBXBuildFile; productRef = 6979A1844C21DBBE6F7BC230 /* MarkdownUI */; };
 		ADFA9B579CA360F4BC08EAAD /* WSService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 921F7B36AF1CD434F1CA2978 /* WSService.swift */; };
 		B91DF6E6F24528D3341F8720 /* ServerImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B40458E5C557DC901130507 /* ServerImporter.swift */; };
 		CB0434F1527FFE20CB2E68C4 /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DF51CBB8C2453963915BCD9 /* ChatView.swift */; };
 		CBE1496D5109D7D1F9397737 /* ChatViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1BF6DFA010558839B89DEA9 /* ChatViewModel.swift */; };
-		DFDBDDF877F42BB6B8800C0F /* MarkdownContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE80A521554AF0D1A27A0832 /* MarkdownContent.swift */; };
 		E03BF899E77063DFD3BBDDE7 /* ProfileStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D4FE5D2EE3BC811A45FC32E /* ProfileStore.swift */; };
 		E981F006CB47F6DF6F96E766 /* APIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22A3DC8B03DDBFA259D35BA5 /* APIClient.swift */; };
 		F0E54E7F88EBB5036E1580A7 /* ModeBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95E2F574DC08A594ED317DBE /* ModeBarView.swift */; };
@@ -31,6 +32,11 @@
 /* Begin PBXFileReference section */
 		0F34BF11BE82579FFF28E49E /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		1027D597D8F8230B1650A91C /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		LEDGERAPIREF0001 /* LedgerAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LedgerAPI.swift; sourceTree = "<group>"; };
+		LEDGERVIEWSREF0001 /* LedgerViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LedgerViews.swift; sourceTree = "<group>"; };
+		KPIRECREF0001 /* KpiRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KpiRecorder.swift; sourceTree = "<group>"; };
+		KPIDBGREF0001 /* KpiDebugView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KpiDebugView.swift; sourceTree = "<group>"; };
+		1CE399078D71DF450C958F5F /* PendingNotificationCenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PendingNotificationCenter.swift; sourceTree = "<group>"; };
 		22A3DC8B03DDBFA259D35BA5 /* APIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = APIClient.swift; sourceTree = "<group>"; };
 		3D13A3D0A130413D78ABD8A7 /* KimiMobile.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = KimiMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		4C1B40782E3B28A363D64A08 /* MainView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainView.swift; sourceTree = "<group>"; };
@@ -48,8 +54,18 @@
 		BAC03243C484E4F0A60D3F36 /* KimiMobileApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KimiMobileApp.swift; sourceTree = "<group>"; };
 		C1BF6DFA010558839B89DEA9 /* ChatViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatViewModel.swift; sourceTree = "<group>"; };
 		ECD9A589F9821AEEA5E233B6 /* GateView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GateView.swift; sourceTree = "<group>"; };
-		FE80A521554AF0D1A27A0832 /* MarkdownContent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownContent.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		84BCFF196B0BFC67BE0C8B11 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A0009B54109BE436EE8FD523 /* MarkdownUI in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
 		337CBCB5402CAF5C21301F28 /* KimiMobile */ = {
@@ -71,9 +87,13 @@
 				8AA79EF2AFD5486027DF3843 /* KeychainStore.swift */,
 				BAC03243C484E4F0A60D3F36 /* KimiMobileApp.swift */,
 				4C1B40782E3B28A363D64A08 /* MainView.swift */,
-				FE80A521554AF0D1A27A0832 /* MarkdownContent.swift */,
 				95E2F574DC08A594ED317DBE /* ModeBarView.swift */,
 				A7227B01AE4216DE09C226F6 /* Models.swift */,
+				LEDGERAPIREF0001 /* LedgerAPI.swift */,
+				LEDGERVIEWSREF0001 /* LedgerViews.swift */,
+				KPIRECREF0001 /* KpiRecorder.swift */,
+				KPIDBGREF0001 /* KpiDebugView.swift */,
+				1CE399078D71DF450C958F5F /* PendingNotificationCenter.swift */,
 				8D4FE5D2EE3BC811A45FC32E /* ProfileStore.swift */,
 				7EF934FCCBB2A4B85FA9595E /* RemoteImage.swift */,
 				9B40458E5C557DC901130507 /* ServerImporter.swift */,
@@ -112,6 +132,7 @@
 			buildPhases = (
 				DA51F4A36D0B8ECB390FF853 /* Sources */,
 				FC4EA46922ABAFA92FDDCE5E /* Resources */,
+				84BCFF196B0BFC67BE0C8B11 /* Frameworks */,
 			);
 			buildRules = (
 			);
@@ -119,6 +140,7 @@
 			);
 			name = KimiMobile;
 			packageProductDependencies = (
+				6979A1844C21DBBE6F7BC230 /* MarkdownUI */,
 			);
 			productName = KimiMobile;
 			productReference = 3D13A3D0A130413D78ABD8A7 /* KimiMobile.app */;
@@ -134,7 +156,7 @@
 				LastUpgradeCheck = 1430;
 				TargetAttributes = {
 					F1BDA1E36171D08E4E89CF20 = {
-						DevelopmentTeam = XXXXXXXXXX;
+						DevelopmentTeam = 5TP8MD85W8;
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -148,6 +170,9 @@
 			);
 			mainGroup = CE7478942280F50060F13A56;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				0BCF10DC4CFFBEE2EA649880 /* XCRemoteSwiftPackageReference "swift-markdown-ui" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = A42B4E25884617EB6B3CE892 /* Products */;
 			projectDirPath = "";
@@ -182,9 +207,13 @@
 				25FDEC6D1E96C5E4416E989B /* KeychainStore.swift in Sources */,
 				148DEB518B1A6FEDA87F03C2 /* KimiMobileApp.swift in Sources */,
 				89F4B0632DB5644A99FECF92 /* MainView.swift in Sources */,
-				DFDBDDF877F42BB6B8800C0F /* MarkdownContent.swift in Sources */,
 				F0E54E7F88EBB5036E1580A7 /* ModeBarView.swift in Sources */,
 				29A43AA1D9EE23FE7D462EAE /* Models.swift in Sources */,
+				LEDGERAPIBRIDGE1 /* LedgerAPI.swift in Sources */,
+				LEDGERVIEWSBRIDGE1 /* LedgerViews.swift in Sources */,
+				KPIRECBRIDGE1 /* KpiRecorder.swift in Sources */,
+				KPIDBGBRIDGE1 /* KpiDebugView.swift in Sources */,
+				22CDCEE568D38E58F858DFA8 /* PendingNotificationCenter.swift in Sources */,
 				E03BF899E77063DFD3BBDDE7 /* ProfileStore.swift in Sources */,
 				0D58F2588892BEDA1A182C6A /* RemoteImage.swift in Sources */,
 				B91DF6E6F24528D3341F8720 /* ServerImporter.swift in Sources */,
@@ -203,7 +232,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 23;
 				ENABLE_PREVIEWS = YES;
 				INFOPLIST_FILE = KimiMobile/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -211,8 +240,8 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.7.4;
-				PRODUCT_BUNDLE_IDENTIFIER = com.kimimobile.app;
+				MARKETING_VERSION = 1.1.10;
+				PRODUCT_BUNDLE_IDENTIFIER = com.cherrot.kimimobile;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -223,7 +252,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 23;
 				ENABLE_PREVIEWS = YES;
 				INFOPLIST_FILE = KimiMobile/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -231,8 +260,8 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.7.4;
-				PRODUCT_BUNDLE_IDENTIFIER = com.kimimobile.app;
+				MARKETING_VERSION = 1.1.10;
+				PRODUCT_BUNDLE_IDENTIFIER = com.cherrot.kimimobile;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -274,7 +303,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = dwarf;
-				DEVELOPMENT_TEAM = XXXXXXXXXX;
+				DEVELOPMENT_TEAM = 5TP8MD85W8;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu11;
@@ -340,7 +369,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
-				DEVELOPMENT_TEAM = XXXXXXXXXX;
+				DEVELOPMENT_TEAM = 5TP8MD85W8;
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu11;
@@ -385,6 +414,25 @@
 			defaultConfigurationName = Debug;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		0BCF10DC4CFFBEE2EA649880 /* XCRemoteSwiftPackageReference "swift-markdown-ui" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/gonzalezreal/swift-markdown-ui";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 2.4.1;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		6979A1844C21DBBE6F7BC230 /* MarkdownUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 0BCF10DC4CFFBEE2EA649880 /* XCRemoteSwiftPackageReference "swift-markdown-ui" */;
+			productName = MarkdownUI;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 27CBD9598F05C0DADEDF64F8 /* Project object */;
 }

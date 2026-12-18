@@ -137,23 +137,29 @@ object MiniHttp {
         return out.toByteArray()
     }
 
-    /** 读到 delim 为止（返回内容不含 delim） */
+    /** 读到 delim 为止（返回内容不含 delim）。
+     *  增量扫描版：逐字节读入，环形窗口只保留最后 delim.size 个字节做匹配，
+     *  不再每读一字节就 toByteArray 全量拷贝（原实现 O(n²)），仅在命中时做一次输出拷贝。
+     *  仍逐字节读取（不整块预读），保证只消费到分隔符为止，剩余响应体留给调用方 readN/readToEof。 */
     internal fun readUntil(ch: SocketChannel, delim: ByteArray): ByteArray {
+        if (delim.isEmpty()) return ByteArray(0)
         val out = ByteArrayOutputStream()
+        val ring = ByteArray(delim.size)
         val one = ByteBuffer.allocate(1)
         while (true) {
             one.clear()
             val r = ch.read(one)
             if (r < 0) throw IOException("EOF before delimiter")
             if (r == 0) continue
-            out.write(one.array(), 0, 1)
-            val b = out.toByteArray()
-            if (b.size >= delim.size) {
+            val b = one.array()[0]
+            out.write(b.toInt())
+            ring[(out.size() - 1) % delim.size] = b
+            if (out.size() >= delim.size) {
                 var match = true
-                for (i in delim.indices) {
-                    if (b[b.size - delim.size + i] != delim[i]) { match = false; break }
+                for (j in delim.indices) {
+                    if (ring[(out.size() - delim.size + j) % delim.size] != delim[j]) { match = false; break }
                 }
-                if (match) return b.copyOfRange(0, b.size - delim.size)
+                if (match) return out.toByteArray().copyOfRange(0, out.size() - delim.size)
             }
         }
     }

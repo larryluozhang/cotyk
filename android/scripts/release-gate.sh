@@ -79,8 +79,8 @@ echo "  本地 build.gradle: versionName=$LOCAL_NAME versionCode=$LOCAL_CODE"
 
 if [ "$LOCAL_CODE" -le "$REMOTE_CODE" ]; then
   echo ""
-  echo "❌ 拦截：本地 versionCode=$LOCAL_CODE 未严格大于远端 version_code=$REMOTE_CODE。"
-  echo "   远端已发布 versionCode=$REMOTE_CODE（可能其他会话已发版）。"
+  echo "❌ 拦截：本地 versionCode=$LOCAL_CODE 未严格大于远端 version_code=${REMOTE_CODE}。"
+  echo "   远端已发布 versionCode=${REMOTE_CODE}（可能其他会话已发版）。"
   echo "   请 git pull 最新主线后重新 bump 版本再发。"
   exit 1
 fi
@@ -89,5 +89,5 @@ if [ "$LOCAL_NAME" = "$REMOTE_NAME" ] && [ -n "$REMOTE_NAME" ]; then
   echo "⚠️  撞号提醒：本地 versionName=$LOCAL_NAME 与远端相同（versionCode 已大于，允许发版，但注意版本名未升）"
 fi
 
-echo "✅ 通过：versionCode $LOCAL_CODE > $REMOTE_CODE，可以发版"
+echo "✅ 通过：versionCode $LOCAL_CODE > ${REMOTE_CODE}，可以发版"
 exit 0

@@ -51,7 +51,9 @@ data class OwnerInboxAction(
     val inputRequired: Boolean = false,
     val destructive: Boolean = false,
     /** g15_approval 拒绝动作的服务端 outcome：changes_requested=打回返工 / cancelled=取消任务 */
-    val g15RejectOutcome: String = ""
+    val g15RejectOutcome: String = "",
+    /** 重派附言占位提示（非空则弹窗收集，随 ActionBody.note 上报，服务端注入工人下一轮 prompt） */
+    val noteLabel: String = ""
 )
 
 /** G15-REJECT：服务端 g15_reason 拒因回注要求（占位提示 ≥10 字） */
@@ -94,11 +96,11 @@ internal fun ownerInboxActions(item: InboxItem): List<OwnerInboxAction> = when (
         OwnerInboxAction("answer", "回答", primary = true, inputLabel = "你的回答", inputRequired = true)
     )
     "blocked_task", "quota_hold" -> listOf(
-        OwnerInboxAction("redispatch", "重派", primary = true),
+        OwnerInboxAction("redispatch", "重派", primary = true, noteLabel = "重派附言（可选，如「先 rebase 到当前 main」）"),
         OwnerInboxAction("cancel", "终止", destructive = true)
     )
     "lost_attempt", "lease_expired", "lease_expired_attempt" -> listOf(
-        OwnerInboxAction("takeover", "重派", primary = true),
+        OwnerInboxAction("takeover", "重派", primary = true, noteLabel = "重派附言（可选，如「先 rebase 到当前 main」）"),
         OwnerInboxAction("cancel", "终止", destructive = true)
     )
     else -> item.actions.mapNotNull { endpoint ->
@@ -106,7 +108,7 @@ internal fun ownerInboxActions(item: InboxItem): List<OwnerInboxAction> = when (
             "approve" -> OwnerInboxAction("approve", endpoint.label.ifEmpty { "批准" }, primary = true)
             "reject" -> OwnerInboxAction("reject", endpoint.label.ifEmpty { "驳回" }, destructive = true)
             "answer" -> OwnerInboxAction("answer", endpoint.label.ifEmpty { "回答" }, primary = true, inputLabel = "你的回答", inputRequired = true)
-            "redispatch", "takeover" -> OwnerInboxAction(endpoint.action, endpoint.label.ifEmpty { "重派" }, primary = true)
+            "redispatch", "takeover" -> OwnerInboxAction(endpoint.action, endpoint.label.ifEmpty { "重派" }, primary = true, noteLabel = "重派附言（可选）")
             "cancel" -> OwnerInboxAction("cancel", endpoint.label.ifEmpty { "终止" }, destructive = true)
             else -> null
         }

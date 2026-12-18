@@ -130,6 +130,23 @@ class LedgerApiTest {
     }
 
     @Test
+    fun redispatchCarriesOperatorNote() {
+        LedgerTestServer { LedgerTestResponse("""{"ok":true}""") }.use { server ->
+            val item = InboxItem("blocked_task", "medium", taskId = "task-note")
+            val action = ownerInboxActions(item).first()
+            // 不填附言：不得出现 note 字段（旧行为不变）
+            Api.performOwnerInboxAction(server.url, item, action)
+            assertEquals("/api/v1/tasks/task-note/action", server.requests.last().path)
+            assertEquals("redispatch", server.requests.last().json().getString("action"))
+            assertFalse(server.requests.last().json().has("note"))
+            // 填附言：原样进 body.note（服务端注入工人下一轮 prompt）
+            Api.performOwnerInboxAction(server.url, item, action, note = " 请先 rebase 到当前 main ")
+            assertEquals("/api/v1/tasks/task-note/action", server.requests.last().path)
+            assertEquals("请先 rebase 到当前 main", server.requests.last().json().getString("note"))
+        }
+    }
+
+    @Test
     fun g15ApprovalParsesRiskCardAndApprovesWithKindToken() {
         LedgerTestServer { LedgerTestResponse("""{"ok":true}""") }.use { server ->
             val item = parseInboxItem(JSONObject("""{"kind":"g15_approval","severity":"high","mr_prefix":"mr-g15","task_id":"task-g15","task_title":"G1.5 批2 入账","risk_tier":"high","risk":{"summary":"命中高危规则","hits":[{"rule":"危险删除","severity":"high","detail":"rm -rf 目标目录"},{"rule":"外发数据","severity":"medium","detail":"外网上传凭据"},{"rule":"第三条","detail":"不进列表"},{"rule":"第四条","detail":"不进列表"}]},"g15_token":"g15-token","g15_expires_at":"2026-11-19T20:00:00+08:00"}"""))

@@ -60,8 +60,12 @@ enum ServerImporter {
               !urlRaw.trimmingCharacters(in: .whitespaces).isEmpty else {
             return .failure(.missingField("url"))
         }
-        guard let token = fields["token"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !token.isEmpty else {
+        guard let tokenRaw = fields["token"], !tokenRaw.isEmpty else {
+            return .failure(.missingField("token"))
+        }
+        // 去掉 token 内所有空白字符：trim 只去首尾，复制卡片常把换行带进中段，导致 Authorization 头非法
+        let token = ProfileStore.sanitizeToken(tokenRaw)
+        guard !token.isEmpty else {
             return .failure(.missingField("token"))
         }
         var url = urlRaw.trimmingCharacters(in: .whitespaces)

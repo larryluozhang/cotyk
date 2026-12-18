@@ -13,7 +13,7 @@ enum AppUpdateChecker {
     }
 
     private static let manifestURL = URL(string:
-        "https://github.com/larryluozhang/kimi-mobile/releases/download/app-latest/latest.json")!
+        "https://github.com/larryluozhang/cotyk/releases/download/app-latest/latest.json")!
 
     /// GET latest.json（10 秒超时），解析 ios 对象并与本机 build 比较；
     /// 网络/解析失败返回 .failure，调用方决定提示还是静默

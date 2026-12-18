@@ -81,11 +81,16 @@ data class MessagesPage(
     val orderingReliable: Boolean = true
 )
 
-/** 服务端队列中的单条 prompt：prompt_id + 文本 + 入队时间（created_at，ISO 格式，用于消息排序） */
+/** 服务端队列中的单条 prompt：prompt_id + 文本 + 入队时间（created_at，ISO 格式，用于消息排序）。
+ *  system=true：服务端 active 的文本是系统注入（<notification> 后台任务回调 / <system-reminder> /
+ *  <cron-fire>，如 kimi 原生后台任务失败通知 task:bash-xxx:failed）。这是真实占用 turn 的 active，
+ *  但文本不该显示成用户气泡（FIX-ACTIVE-SYSTEM，2026-12-16：此前 active 文本被滤空/为空 → active=null →
+ *  轮询误判 busy 消失，对话页「工作中」被误清、忙闲两信号分叉）。 */
 data class QueuedPrompt(
     val text: String,
     val createdAt: String = "",
-    val id: String = ""
+    val id: String = "",
+    val system: Boolean = false
 )
 
 /** 服务端 prompt 队列状态：queued 为排队中的 prompt，active 为当前正在执行的 prompt（不在 queued 里） */
@@ -692,7 +697,20 @@ object Api {
     data class ModelPoolGrant(
         val modelId: String,
         val decision: String
-    )
+    ) {
+        companion object {
+            /** grant 行 → 裸 model_id。账本下发的是
+             *  `{realm_id, model_key, decision, enabled}`，没有 model_id 字段；
+             *  只读 model_id 会把每行丢弃 → Deny 在选择器上完全失效
+             *  （2026-12-12 实证）。归一顺序：model_id → model → model_key 去 backend 前缀 */
+            fun modelIdOf(g: JSONObject): String {
+                val direct = g.optString("model_id", "").ifEmpty { g.optString("model", "") }.trim()
+                if (direct.isNotEmpty()) return direct
+                val key = g.optString("model_key", "").trim()
+                return if (key.contains(':')) key.substringAfter(':').trim() else key
+            }
+        }
+    }
 
     /** 账本模型池快照：revision 供缓存比对，default_model 供「回默认」落点 */
     data class ModelPool(
@@ -716,7 +734,7 @@ object Api {
                     val items = data.optJSONArray("grants") ?: JSONArray()
                     for (i in 0 until items.length()) {
                         val g = items.optJSONObject(i) ?: continue
-                        val id = g.optString("model_id", "")
+                        val id = ModelPoolGrant.modelIdOf(g)
                         if (id.isEmpty()) continue
                         add(
                             ModelPoolGrant(
@@ -1272,21 +1290,38 @@ object Api {
         client.newCall(req).execute().use { resp ->
             val body = resp.body?.string() ?: ""
             val data = checkAuth(resp.code, body)
-            val queued = data.optJSONArray("queued") ?: JSONArray()
-            val out = ArrayList<QueuedPrompt>()
-            for (i in 0 until queued.length()) {
-                val q = queued.optJSONObject(i)
-                val text = promptText(q)
-                if (text.isNotEmpty() && q != null) {
-                    val id = q.optString("prompt_id").ifEmpty { q.optString("id") }
-                    out.add(QueuedPrompt(text, q.optString("created_at", ""), id))
-                }
-            }
-            val activeObj = if (data.isNull("active")) null else data.optJSONObject("active")
-            val active = activeObj?.let { promptText(it) }?.takeIf { it.isNotEmpty() }
-                ?.let { QueuedPrompt(it, activeObj.optString("created_at", "")) }
-            return PromptQueue(out, active)
+            return parsePromptQueue(data)
         }
+    }
+
+    /**
+     * 纯函数（FIX-ACTIVE-SYSTEM，与桌面端 Api.parsePromptQueue 对等）：解析 GET /sessions/{id}/prompts?status=queued
+     * 的 data 负载 → PromptQueue。规则：
+     * - queued[]：跳过系统注入幻影条目（isSystemInjected，保持旧行为不显示），其余按 promptText → QueuedPrompt；
+     * - active：**存在即忙**——只要 active 是 JSON 对象，即使文本为空或全为幻影系统注入，也产出
+     *   QueuedPrompt(system=true)（text 置空，调用方不得显示成用户气泡），绝不因文本被滤空而返回 null
+     *   （忙闲判定的真相来源是 active 对象是否存在）；active 缺席/null/非对象 → null（空闲）。
+     */
+    fun parsePromptQueue(data: JSONObject): PromptQueue {
+        val queued = data.optJSONArray("queued") ?: JSONArray()
+        val out = ArrayList<QueuedPrompt>()
+        for (i in 0 until queued.length()) {
+            val q = queued.optJSONObject(i) ?: continue
+            val text = promptText(q)
+            if (text.isEmpty() || isSystemInjected(text)) continue
+            val id = q.optString("prompt_id").ifEmpty { q.optString("id") }
+            out.add(QueuedPrompt(text, q.optString("created_at", ""), id))
+        }
+        val activeObj = if (data.isNull("active")) null else data.optJSONObject("active")
+        val activeId = activeObj?.let { it.optString("prompt_id").ifEmpty { it.optString("id") } }.orEmpty()
+        val activeText = promptText(activeObj)
+        val active = when {
+            activeObj == null -> null
+            activeText.isNotEmpty() && !isSystemInjected(activeText) ->
+                QueuedPrompt(activeText, activeObj.optString("created_at", ""), activeId)
+            else -> QueuedPrompt("", activeObj.optString("created_at", ""), activeId, system = true)
+        }
+        return PromptQueue(out, active)
     }
 
     /** 将排队 prompt 移入当前 turn（不中止当前 turn）；仅服务端明确返回 steered=true 时成功 */
@@ -1699,10 +1734,12 @@ object Api {
         }
     }
 
-    /** 任务动作：POST {baseUrl}/api/v1/tasks/{prefix}/action {"action":...}
-     *  动作约定：blocked_task → redispatch/cancel；lost_attempt/lease_expired → takeover */
-    fun taskAction(taskPrefix: String, action: String, baseUrl: String = inboxBaseUrl) {
+    /** 任务动作：POST {baseUrl}/api/v1/tasks/{prefix}/action {"action":..., "note"?:...}
+     *  动作约定：blocked_task → redispatch/cancel；lost_attempt/lease_expired → takeover
+     *  note：人工重派附言，服务端注入工人下一轮 prompt（FIX-NOTE-REPLAY） */
+    fun taskAction(taskPrefix: String, action: String, note: String = "", baseUrl: String = inboxBaseUrl) {
         val payload = JSONObject().put("action", action)
+        if (note.isNotBlank()) payload.put("note", note.trim())
         val req = ledgerWrite("$baseUrl/api/v1/tasks/$taskPrefix/action")
             .post(payload.toString().toRequestBody(JSON))
             .build()

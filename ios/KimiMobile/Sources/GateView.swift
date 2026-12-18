@@ -20,22 +20,27 @@ struct GateView: View {
         VStack(spacing: 20) {
             Spacer()
 
-            // 与 App 图标同款：蓝紫渐变 + 白色气泡 K
+            // 与 App 图标同款：品牌渐变轴 + 白色气泡 C
             ZStack {
                 RoundedRectangle(cornerRadius: 20)
-                    .fill(Theme.brandGradient)
+                    .fill(DesignTokens.brandAxis)
                 Image(systemName: "bubble.fill")
                     .font(.system(size: 44))
                     .foregroundColor(.white)
-                Text("K")
+                Text("C")
                     .font(.system(size: 20, weight: .bold))
-                    .foregroundColor(Theme.primary)
+                    .foregroundColor(.white)
             }
             .frame(width: 84, height: 84)
             .shadow(radius: 6)
 
-            Text("Kimi Mobile")
+            Text("COTYK")
                 .font(.title.bold())
+                .foregroundColor(.primary)
+
+            Text("One Human. Many Agents.")
+                .font(.subheadline)
+                .foregroundColor(.secondary)
 
             if let profile = store.activeProfile {
                 Text("\(profile.name)\n\(profile.url)")
@@ -79,7 +84,8 @@ struct GateView: View {
             .padding(.bottom, 30)
         }
         .frame(maxWidth: .infinity)
-        .background(Theme.background.ignoresSafeArea())
+        // 启动画面：深靛底（浅色回退浅底）
+        .background(DesignTokens.pageBackground.ignoresSafeArea())
         .onAppear { startProbing() }
         .onDisappear {
             retryTask?.cancel()

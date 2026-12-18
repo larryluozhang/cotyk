@@ -1,5 +1,6 @@
 import SwiftUI
 import PhotosUI
+import MarkdownUI
 
 /// 聊天页：消息气泡 + WS 流式渲染 + 语音输入。
 struct ChatView: View {
@@ -43,34 +44,51 @@ struct ChatView: View {
             statusBar
             contextUsageBar
             ModeBarView(vm: vm)
-            Divider()
+            Rectangle()
+                .fill(DesignTokens.hairlineDivider)
+                .frame(height: 1)
             // 待审批 / 待答问卷卡片（轮询 /approvals 与 /questions?status=pending，服务端无 pending 时整块不渲染）
             if !vm.pendingApprovals.isEmpty {
                 approvalsBar
-                Divider()
+                Rectangle()
+                    .fill(DesignTokens.hairlineDivider)
+                    .frame(height: 1)
             }
             if !vm.pendingQuestions.isEmpty {
                 questionsBar
-                Divider()
+                Rectangle()
+                    .fill(DesignTokens.hairlineDivider)
+                    .frame(height: 1)
             }
             messageList
-            Divider()
+            Rectangle()
+                .fill(DesignTokens.hairlineDivider)
+                .frame(height: 1)
             inputBar
         }
         .navigationTitle(vm.sessionTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            // 分叉当前会话并切换到新会话（与 /fork 同路径，成功经 forkTarget 推出新会话页）
+            // 顶栏溢出菜单：会话级操作收拢（分叉/归档），与列表页溢出交互一致
             ToolbarItem(placement: .navigationBarTrailing) {
-                Button(action: vm.fork) {
-                    Label("分叉", systemImage: "arrow.triangle.branch")
+                Menu {
+                    Button {
+                        vm.fork()
+                    } label: { Label("分叉当前会话", systemImage: "arrow.triangle.branch") }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
                 }
-                .accessibilityLabel("分叉")
+                .accessibilityLabel("更多操作")
             }
         }
-        .background(Theme.background.ignoresSafeArea())
+        .background(DesignTokens.pageBackground.ignoresSafeArea())
         .onAppear { vm.onAppear() }
         .onDisappear { vm.onDisappear() }
+        // KPI 渲染点：消息列表变化即对未渲染记录打 rendered_at（按事件类型依次匹配）
+        .onChange(of: vm.messages.count) { _, _ in
+            KpiRecorder.markRendered(path: "bridge", event: "frame.upsert")
+            KpiRecorder.markRendered(path: "bridge", event: "frame.append")
+        }
         .alert("提示", isPresented: Binding(
             get: { vm.toast != nil },
             set: { if !$0 { vm.toast = nil } }
@@ -87,7 +105,7 @@ struct ChatView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("请在系统设置中允许 Kimi Mobile 使用麦克风和语音识别。")
+            Text("请在系统设置中允许 COTYK 使用麦克风和语音识别。")
         }
         // / 命令结果接线：/fork 切新会话、/archive 返回列表、/new 返回列表并新建、/help 弹窗
         .navigationDestination(item: $vm.forkTarget) { s in
@@ -166,7 +184,7 @@ struct ChatView: View {
             }
             .padding(.horizontal)
             .padding(.vertical, 4)
-            .foregroundColor(.secondary)
+            .foregroundColor(DesignTokens.textSecondary)
             .background(Theme.statusBackground)
         }
     }
@@ -207,18 +225,18 @@ struct ChatView: View {
     private var messageList: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: 10) {
+                LazyVStack(spacing: 12) {
                     // 历史分页：顶部「加载更早消息」（before_id 上一页前插）
                     if !vm.messages.isEmpty {
                         if vm.loadingEarlier {
                             Text("加载中…")
                                 .font(.footnote)
-                                .foregroundColor(.secondary)
+                                .foregroundColor(DesignTokens.textSecondary)
                                 .frame(maxWidth: .infinity)
                         } else if vm.earlierExhausted {
                             Text("没有更多了")
                                 .font(.footnote)
-                                .foregroundColor(.secondary)
+                                .foregroundColor(DesignTokens.textSecondary)
                                 .frame(maxWidth: .infinity)
                         } else {
                             Button("加载更早消息") { vm.loadEarlier() }
@@ -228,7 +246,8 @@ struct ChatView: View {
                     ForEach(vm.messages) { msg in
                         MessageBubble(message: msg,
                                       imageServer: store.serverURL, imageToken: store.token,
-                                      onForkFrom: { vm.forkFrom($0) })
+                                      onForkFrom: { vm.forkFrom($0) },
+                                      onSteerQueued: { vm.steerQueued($0) })
                             .id(msg.id)
                             // LazyVStack 可见性跟踪：末条气泡进出视口时更新 isAtBottom
                             .onAppear { if msg.id == vm.messages.last?.id { isAtBottom = true } }
@@ -302,7 +321,7 @@ struct ChatView: View {
                     ProgressView().scaleEffect(0.7)
                     Text("图片上传中…")
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(DesignTokens.textSecondary)
                     Spacer()
                 }
                 .padding(.horizontal)
@@ -333,10 +352,17 @@ struct ChatView: View {
                       text: $input, axis: .vertical)
                 .focused($inputFocused)
                 .lineLimit(1...6)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Theme.assistantBubble)
-                .cornerRadius(18)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                // 输入框质感：白 6% 玻璃底 + 圆角 16；聚焦时品牌色 2px 描边
+                .background(DesignTokens.inputFieldFill)
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16)
+                        .strokeBorder(inputFocused ? DesignTokens.brandAccent : DesignTokens.glassStroke,
+                                      lineWidth: inputFocused ? 2 : 1)
+                )
+                .animation(.easeInOut(duration: 0.15), value: inputFocused)
 
             if vm.busy {
                 // 停止：busy 时显示，调 POST /sessions/{id}:abort（冒号后缀语法，服务端实测返回 {"aborted":true}）
@@ -350,6 +376,14 @@ struct ChatView: View {
                     }
                 }
                 .disabled(vm.aborting)
+
+                Button("实时注入", action: steerCurrent)
+                    .font(.caption)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(Theme.primary)
+                    .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                              && vm.pendingImage == nil)
             }
 
             Button(action: sendCurrent) {
@@ -401,7 +435,7 @@ struct ChatView: View {
                             .foregroundColor(Theme.primary)
                         Text(item.desc)
                             .font(.caption)
-                            .foregroundColor(.secondary)
+                            .foregroundColor(DesignTokens.textSecondary)
                         Spacer()
                     }
                     .padding(.horizontal, 12)
@@ -411,9 +445,13 @@ struct ChatView: View {
                 .buttonStyle(.plain)
             }
         }
-        .background(Theme.assistantBubble)
-        .cornerRadius(12)
-        .shadow(color: .black.opacity(0.08), radius: 4, y: 2)
+        .background(DesignTokens.glassFill)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(DesignTokens.glassStroke, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
         .padding(.horizontal)
         .padding(.top, 8)
     }
@@ -427,6 +465,14 @@ struct ChatView: View {
         // 自己发消息视为回到底部的明确意图（随后 count onChange 会跟随滚动）
         isAtBottom = true
         vm.send(text)
+    }
+
+    private func steerCurrent() {
+        let text = input
+        input = ""
+        if speech.isRecording { speech.stop() }
+        isAtBottom = true
+        vm.steer(text)
     }
 
     /// PhotosPicker 选中后：取 Data（HEIC 等统一转 JPEG，保证服务端与预览兼容）→ 上传
@@ -477,6 +523,8 @@ struct MessageBubble: View {
     var imageToken: String = ""
     /// user 气泡长按「从这里分叉」回调（fork 全量克隆 + 新会话 undo 分叉点之后的消息）
     var onForkFrom: ((ChatMessage) -> Void)? = nil
+    /// 排队用户气泡长按「立即注入当前轮」回调
+    var onSteerQueued: ((ChatMessage) -> Void)? = nil
 
     /// 「选择文本」sheet 内容：非 nil 时弹出可选中复制的原文视图
     @State private var selectionText: SelectableTextItem?
@@ -496,7 +544,7 @@ struct MessageBubble: View {
                 }
                 Text("🔧 \(message.text)")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(DesignTokens.textSecondary)
                     .lineLimit(2)
                 Spacer(minLength: 32)
             }
@@ -520,11 +568,14 @@ struct MessageBubble: View {
                     }
                     if !message.text.isEmpty {
                         Text(message.text)
+                            .font(.system(size: 17.5))
+                            .lineSpacing(2)
                             .foregroundColor(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
                             .background(Theme.userBubbleGradient)
-                            .cornerRadius(16)
+                            .clipShape(RoundedRectangle(cornerRadius: 16))
+                            .shadow(color: .black.opacity(0.2), radius: 10, y: 3)
                     }
                     if message.deliveryFailed {
                         // 服务端已丢弃（上游 #3127 兜底）：红色警示，不再显示"排队中"
@@ -537,24 +588,24 @@ struct MessageBubble: View {
                             ProgressView().scaleEffect(0.6)
                             Text("执行中")
                                 .font(.caption2)
-                                .foregroundColor(.secondary)
+                                .foregroundColor(DesignTokens.textSecondary)
                         }
                     } else if message.isQueued {
                         HStack(spacing: 4) {
                             ProgressView().scaleEffect(0.6)
                             Text("排队中")
                                 .font(.caption2)
-                                .foregroundColor(.secondary)
+                                .foregroundColor(DesignTokens.textSecondary)
                         }
                     }
                 }
             } else if message.isError {
                 Text(message.text)
                     .foregroundColor(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
                     .background(Theme.error)
-                    .cornerRadius(16)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
             } else {
                 VStack(alignment: .leading, spacing: 4) {
                     // 附件图片（assistant 消息也可能带 image 块）
@@ -562,22 +613,27 @@ struct MessageBubble: View {
                         AuthedImage(server: imageServer, token: imageToken, fileId: fid)
                     }
                     if !message.text.isEmpty {
-                        MarkdownContent(text: message.text)
+                        Markdown(message.text)
                     }
                     if message.isStreaming {
                         HStack(spacing: 4) {
                             ProgressView().scaleEffect(0.6)
                             Text("输出中…")
                                 .font(.caption2)
-                                .foregroundColor(.secondary)
+                                .foregroundColor(DesignTokens.textSecondary)
                         }
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(Theme.assistantBubble)
-                .cornerRadius(16)
-                .shadow(color: .black.opacity(0.05), radius: 2, y: 1)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                // 助手气泡：玻璃卡片语言（白 10% 底 + 白 18% 描边）+ 柔和 elevation
+                .background(DesignTokens.glassFill)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16)
+                        .strokeBorder(DesignTokens.glassStroke, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .shadow(color: .black.opacity(0.2), radius: 10, y: 3)
             }
         }
         .contextMenu {
@@ -591,6 +647,13 @@ struct MessageBubble: View {
                 selectionText = SelectableTextItem(text: message.text)
             } label: {
                 Label("选择文本", systemImage: "selection.pin.in.out")
+            }
+            if isUser, message.isQueued, let onSteerQueued = onSteerQueued {
+                Button {
+                    onSteerQueued(message)
+                } label: {
+                    Label("立即注入当前轮", systemImage: "bolt.fill")
+                }
             }
             // 仅 user 气泡可分叉：fork 全量克隆后在新会话 undo 该消息之后的 n 条 user 消息
             if isUser, let onForkFrom = onForkFrom {
@@ -645,7 +708,7 @@ struct ApprovalCard: View {
             if !item.summary.isEmpty {
                 Text(item.summary)
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(DesignTokens.textSecondary)
                     .lineLimit(3)
             }
             HStack(spacing: 10) {
@@ -664,10 +727,11 @@ struct ApprovalCard: View {
             }
             .disabled(submitting)
         }
-        .padding(10)
-        .background(Color.orange.opacity(0.08))
-        .cornerRadius(12)
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.orange.opacity(0.4), lineWidth: 1))
+        .padding(14)
+        .background(Color.orange.opacity(0.10))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.orange.opacity(0.45), lineWidth: 1))
+        .shadow(color: .black.opacity(0.2), radius: 12, y: 4)
     }
 }
 
@@ -694,11 +758,11 @@ struct PlanReviewSheet: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         if !item.plan.isEmpty {
-                            MarkdownContent(text: item.plan)
+                            Markdown(item.plan)
                         } else if !item.summary.isEmpty {
                             Text(item.summary)
                                 .font(.subheadline)
-                                .foregroundColor(.secondary)
+                                .foregroundColor(DesignTokens.textSecondary)
                         }
                         if !item.options.isEmpty {
                             Divider()
@@ -715,7 +779,7 @@ struct PlanReviewSheet: View {
                                             if !opt.description.isEmpty {
                                                 Text(opt.description)
                                                     .font(.caption)
-                                                    .foregroundColor(.secondary)
+                                                    .foregroundColor(DesignTokens.textSecondary)
                                             }
                                         }
                                     }
@@ -796,7 +860,7 @@ struct QuestionCard: View {
                     if !q.header.isEmpty {
                         Text(q.header)
                             .font(.caption)
-                            .foregroundColor(.secondary)
+                            .foregroundColor(DesignTokens.textSecondary)
                     }
                     Text(q.question)
                         .font(.subheadline).bold()
@@ -818,7 +882,7 @@ struct QuestionCard: View {
                                     if !opt.description.isEmpty {
                                         Text(opt.description)
                                             .font(.caption)
-                                            .foregroundColor(.secondary)
+                                            .foregroundColor(DesignTokens.textSecondary)
                                     }
                                 }
                             }
@@ -851,10 +915,11 @@ struct QuestionCard: View {
                 Spacer()
             }
         }
-        .padding(10)
-        .background(Theme.primary.opacity(0.06))
-        .cornerRadius(12)
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.primary.opacity(0.3), lineWidth: 1))
+        .padding(14)
+        .background(Theme.primary.opacity(0.10))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.primary.opacity(0.35), lineWidth: 1))
+        .shadow(color: .black.opacity(0.2), radius: 12, y: 4)
     }
 
     private func submit() {
