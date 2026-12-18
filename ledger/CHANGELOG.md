@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.12.16] - 2026-12-18
+
+**PRECHECK-WRITEPATHS：结构化 write_paths / forbidden_paths + Prompt 路径只读告警。**
+
+- `ledger/contract_preflight.py`：新增 `write_paths` / `read_paths` / `forbidden_paths`
+  规范化、`effective_write_paths()`（write_paths 优先，否则 allowed_paths）、
+  `path_scope_hashes()` 与 `extract_prompt_path_candidates()`；`run_preflight` 对
+  未授权 modify / 禁改冲突发 warning（不自动扩权、不拒单），hash 落 `checks["path_scope"]`。
+- `ledger/gates.py::_g1`：allowed 改用 `effective_write_paths`；先判 `forbidden_paths`
+  （仅配 forbidden_paths 也不会 fail-open），命中返回「禁止改动: [...]」并归
+  `forbidden_path_violation / CONTRACT` 域。
+- 测试：新增 `tests/test_path_scope.py`。
+- 来源任务 5464591d（MR 8728cee2，merge commit d772c58）。
+
 ## [v0.12.15] - 2026-12-18
 
 **预算追加（budget amendment）：人工重派禁止隐式清零总预算。**

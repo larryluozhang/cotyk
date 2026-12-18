@@ -20,7 +20,7 @@ import uuid
 from datetime import datetime, timezone
 
 from . import dag
-from .contract_preflight import classify_gate_failure
+from .contract_preflight import classify_gate_failure, effective_write_paths
 from .session_allocator import SessionAllocator
 
 
@@ -830,6 +830,15 @@ class GateRunner:
         failure_class, suggestions = "", []
         failure_domain = ""          # FIX-19b 五域归责标注
         invalid_paths = []
+        if gate == "G1" and rc != 0 and "禁止改动:" in out:
+            # _g1 命中合同 forbidden_paths → CONTRACT 域 forbidden_path_violation，
+            # 命中路径写入 evidence["invalid_paths"]（复用既有字段）。
+            failure_class = "forbidden_path_violation"
+            failure_domain = "CONTRACT"
+            import re
+            match = re.search(r"禁止改动: \[(.*?)\]", out, re.S)
+            if match:
+                invalid_paths = re.findall(r"'([^']+)'", match.group(1))
         if gate == "G1" and rc != 0 and "改动越界:" in out:
             failure_class = "contract_violation"
             failure_domain = "CONTRACT"
@@ -1106,9 +1115,20 @@ class GateRunner:
                 f" 2>/dev/null; {inner}")
 
     def _g1(self, att, wt_path, contract) -> tuple[int, str]:
-        """默认规则：变更路径 ⊆ allowed_paths（含 untracked；合同给的话）。"""
-        allowed = contract.get("allowed_paths")
-        if not allowed:
+        """默认规则：变更路径 ⊆ effective_write_paths（含 untracked；合同给的话）。
+
+        2026-12-18（d15b01b9/a44a591 教训）：allowed 集合改用 `effective_write_paths`
+        ——合同给了 `write_paths` 就用它（目录/前缀/glob 语义与 allowed_paths 完全一致），
+        否则回退 `allowed_paths`，保持全部既有合同行为不变。**只读取合同字段，不自动扩权。**
+
+        另：合同声明 `forbidden_paths` 时，变更路径命中任一 → 额外报「禁止改动: [...]」
+        （`_run_gate` 据此归 forbidden_path_violation / CONTRACT 域）。"""
+        allowed = effective_write_paths(contract)
+        forbidden = [p for p in (contract.get("forbidden_paths") or []) if p]
+        # 完全没有写路径约束（allowed 与 forbidden 都空）→ 无约束可查，直接放行。
+        # 注意：不能只判 allowed 为空就 auto-pass——仅配置 forbidden_paths 时也必须
+        # 走 forbidden 检查，否则显式禁止路径可被越权修改（fail-open，二审实测复现）。
+        if not allowed and not forbidden:
             return 0, "no allowed_paths configured: auto-pass"
         rc, out = self.ssh(contract.get("validation_host", contract["host"]),
                            self._diff_cmd(wt_path, names_only=True,
@@ -1117,11 +1137,21 @@ class GateRunner:
                                                          or "main")))
         if rc != 0:
             return rc, out
-        bad = [p for p in out.split()
+        changed = out.split()
+        # 禁止改动优先判（_run_gate 归 forbidden_path_violation）：
+        # 命中 forbidden 即拒，无论该路径是否也在 effective write_paths 内。
+        forbidden_hits = [p for p in changed
+                          if any(path_allowed(p, a) for a in forbidden)]
+        if forbidden_hits:
+            return 1, f"禁止改动: {forbidden_hits}"
+        # allowed 为空（仅配置了 forbidden）且未命中 forbidden → 放行
+        if not allowed:
+            return 0, f"paths ok: {changed}"
+        bad = [p for p in changed
                if not any(path_allowed(p, a) for a in allowed)]
         if bad:
             return 1, f"改动越界: {bad}"
-        return 0, f"paths ok: {out.split()}"
+        return 0, f"paths ok: {changed}"
 
     def _g2_prompt(self, att, wt_path, contract) -> str:
         rc, diff = self.ssh(

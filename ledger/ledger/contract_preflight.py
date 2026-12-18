@@ -17,6 +17,7 @@ g0 硬编码 cd 主克隆。本模块在入账前建硬闸：
 from __future__ import annotations
 
 import difflib
+import fnmatch
 import hashlib
 import json
 import re
@@ -192,18 +193,68 @@ def normalize_contract_l0(contract: dict, repo_root: str = "") -> tuple[dict, li
             notes.append(f"L0: g0 命令剥掉 cd 绝对路径前缀（{parts[0].strip()[:60]}）")
     if repo_root:
         repo_root = repo_root.rstrip("/")
-        rel = []
-        changed = False
-        for p in contract.get("allowed_paths") or []:
-            if isinstance(p, str) and p.startswith("/") and p.startswith(repo_root + "/"):
-                rel.append(p[len(repo_root) + 1:])
-                changed = True
-            else:
-                rel.append(p)
-        if changed:
-            fixed["allowed_paths"] = rel
-            notes.append("L0: allowed_paths 绝对路径相对化到 repo 内")
+
+        def _relativize(field_name: str) -> None:
+            """field_name 列表里的绝对路径（在 repo_root 下）相对化；就地改写
+            fixed[field_name]，保留作者原样顺序（不去重、不互覆盖）。"""
+            entries = fixed.get(field_name)
+            if not entries:
+                return
+            rel = []
+            changed = False
+            for pth in entries:
+                if (isinstance(pth, str) and pth.startswith("/")
+                        and pth.startswith(repo_root + "/")):
+                    rel.append(pth[len(repo_root) + 1:])
+                    changed = True
+                else:
+                    rel.append(pth)
+            if changed:
+                fixed[field_name] = rel
+                notes.append(f"L0: {field_name} 绝对路径相对化到 repo 内")
+
+        _relativize("allowed_paths")
+        _relativize("write_paths")
+        _relativize("forbidden_paths")
+        _relativize("read_paths")
     return fixed, notes
+
+
+# ---------- 结构化写路径：write_paths / effective_write_paths / path_scope_hashes ----------
+def effective_write_paths(contract: dict) -> list[str]:
+    """G1 实际采用的写路径集合：`write_paths` 非空时用它，否则回退 `allowed_paths`。
+
+    背景（2026-12-18 账本教训 d15b01b9/a44a591）：合同里 `allowed_paths` 漏写 prompt
+    点名的文件，工人正常改文件被判「改动越界」，任务反复 blocked；但**绝不**根据
+    prompt / invalid_paths 自动扩权——授权只能来自合同。本函数只做「读取既有合同字段」，
+    不授权、不修改任何字段：合同没写 write_paths 就沿用 allowed_paths，保持全部既有
+    合同行为不变。返回原样列表（可能含 ./、glob、绝对路径——由 path_allowed 解释）。"""
+    wp = [p for p in (contract.get("write_paths") or []) if p]
+    if wp:
+        return list(contract.get("write_paths") or [])
+    return list(contract.get("allowed_paths") or [])
+
+
+def path_scope_hashes(contract: dict) -> dict:
+    """确认绑定用的路径范围指纹（只算不算权）：
+    - `write_paths_hash`：sha256(排序后的 effective_write_paths)；
+    - `forbidden_paths_hash`：sha256(排序后的 forbidden_paths)；
+    - `contract_hash`：sha256(contract 规范 JSON)。
+
+    任一项变化即旧确认失效（确认对象 = 合同版本 + write_paths_hash +
+    prompt_path_warnings_hash，见 backlog/write-paths-and-prompt-warnings.md）。
+    本函数纯计算，不读写、不授权。"""
+    def _hash_list(items: list[str]) -> str:
+        canonical = json.dumps(sorted(items), ensure_ascii=False)
+        return contract_hash(canonical)
+    wp = effective_write_paths(contract)
+    fb = [p for p in (contract.get("forbidden_paths") or []) if p]
+    return {
+        "write_paths_hash": _hash_list(wp),
+        "forbidden_paths_hash": _hash_list(fb),
+        "contract_hash": contract_hash(
+            json.dumps(contract, ensure_ascii=False, sort_keys=True)),
+    }
 
 
 # ---------- L1：静态提取 + 相似候选 ----------
@@ -248,6 +299,166 @@ def extract_g0_path_candidates(g0_command: str) -> list[str]:
             prev = tok
     return sorted(dict.fromkeys(out))
 
+
+# ---------- Prompt 路径只读告警：意图识别 + 授权匹配 ----------
+# 教训（2026-12-18）：prompt 点名要改的文件若没进合同 allowed_paths，G1 判越界。
+# 本模块只做「只读告警」：prompt 提及可能修改但合同未授权的路径 → warning，
+# **绝不**自动扩权（授权只能来自合同）。意图判定保守：都不匹配 → unknown（不告警）。
+
+# 禁止词：同行/邻句出现即判 forbid（最高优先级）
+_PROMPT_FORBID_WORDS = (
+    "不要修改", "禁止修改", "禁止改动", "勿动", "勿改", "只读",
+    "forbidden", "do not modify", "don't modify", "do not edit",
+    "read-only", "read only", "must not modify",
+)
+# 修改词：出现即判 modify（ unless 更高优先级 forbid）
+_PROMPT_MODIFY_WORDS = (
+    "修改", "新增", "创建", "编辑", "实现", "更新", "添加", "改写", "删",
+    "modify", "edit", "add", "implement", "create", "update", "change",
+    "write to", "写入",
+)
+# 检查/查看词（无修改词时 → inspect）
+_PROMPT_INSPECT_WORDS = (
+    "检查", "查看", "阅读", "确认", "核对", "审查",
+    "read", "inspect", "verify", "check", "review", "examine", "look at",
+)
+# 执行词（无修改词时 → execute）
+_PROMPT_EXECUTE_WORDS = (
+    "运行", "执行", "跑", "编译", "构建",
+    "run", "pytest", "compile", "build", "execute", "make",
+)
+
+# 形如 ledger/retry.py、tests/test_x.py、requirements.txt 的相对路径 token。
+# 排除：绝对路径（/ 或 ~ 开头）、带 :// 的 URL、含空格/引号的串。
+_PROMPT_PATH_TOKEN = re.compile(
+    r"(?<![\w./~-])"                      # 左边界：非路径字符/非 -
+    r"([A-Za-z0-9_][\w.-]*(?:/[\w.-]+)+)"  # 至少两段 a/b 形式
+    r"(?![\w./-])"                        # 右边界
+)
+# 单段裸文件名带已知后缀（如 requirements.txt）也提取
+_PROMPT_BARE_FILE = re.compile(
+    r"(?<![\w./~-])"
+    r"([A-Za-z0-9_][\w.-]*\.(?:py|sh|md|json|js|ts|kt|java|xml|yaml|yml|"
+    r"toml|txt|go|rs|gradle|kts|cfg|ini|lock|sql|proto|cc|cpp|h|hpp))"
+    r"(?![\w./-])"
+)
+
+def _is_repo_relative_path(tok: str) -> bool:
+    """保守判 token 是否「看起来在仓库内」的相对路径：排除 URL（://）、
+    绝对路径（/ ~ 或盘符）、含空格、明显非文件（纯数字/点结尾省略号）。"""
+    if not tok or "://" in tok or tok.startswith(("/", "~")):
+        return False
+    if re.match(r"^[A-Za-z]:[\\/]", tok):          # Windows 盘符
+        return False
+    if tok.startswith("-") or tok.endswith("."):
+        return False
+    if " " in tok or "'" in tok or '"' in tok:
+        return False
+    if re.fullmatch(r"[\d.]+", tok):               # 纯版本号/数字
+        return False
+    return True
+
+def extract_prompt_path_candidates(prompt: str) -> list[dict]:
+    """从 prompt 文本提取路径 token 并判意图（保守，宁少勿滥）。
+
+    返回 [{"path": ..., "intent": "modify"|"inspect"|"execute"|"forbid"|"unknown",
+           "line": int}]，按出现行序去重（同 path 同 intent 只留首条）。
+    意图判定（最小四类，保守）：
+    - 同一行/邻句出现禁止词 → forbid；
+    - 出现执行类（运行/执行/run/pytest/编译/compile/build）且无修改词 → execute；
+    - 出现检查/查看/阅读/确认/read/inspect/verify 且无修改词 → inspect；
+    - 出现修改/新增/创建/编辑/实现/更新/添加/... → modify；
+    - 都不匹配 → unknown（**不告警**，避免误报）。"""
+    if not prompt:
+        return []
+    results: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    lines = prompt.splitlines()
+    for lineno, line in enumerate(lines, start=1):
+        # 邻句窗口：本行 + 前后各一行（保守，避免跨段误判）
+        ctx_lo = max(0, lineno - 2)
+        ctx_hi = min(len(lines), lineno + 1)
+        context = "\n".join(lines[ctx_lo:ctx_hi])
+        # 同一行（精确）也作为 forbid/修改判定主依据
+        local_ctx = line
+        found = []
+        seen_tokens: set[str] = set()
+        for m in _PROMPT_PATH_TOKEN.finditer(line):
+            tok = m.group(1)
+            if tok in seen_tokens:
+                continue
+            seen_tokens.add(tok)
+            found.append(tok)
+        for m in _PROMPT_BARE_FILE.finditer(line):
+            tok = m.group(1)
+            if tok in seen_tokens:
+                continue
+            seen_tokens.add(tok)
+            found.append(tok)
+        for tok in found:
+            if not _is_repo_relative_path(tok):
+                continue
+            intent = _classify_path_intent(tok, local_ctx, context)
+            key = (tok, intent)
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append({"path": tok, "intent": intent, "line": lineno})
+    return results
+
+def _classify_path_intent(path: str, local_ctx: str, context: str) -> str:
+    """单 token 意图判定：forbid > execute > inspect > modify > unknown。
+     forbid 最高优先；execute/inspect 要求无修改词；modify 仅需修改词。
+     判定前把 path token 自身从上下文剔除——否则路径名里的英文子串
+     （如 `build.gradle.kts` 里的 "build"）会误命中执行/修改关键词。"""
+    def _strip(text: str) -> str:
+        # 剔除路径本身及其末段文件名（避免 "build"/"retry" 等子串误判）
+        text = text.replace(path, " ")
+        tail = path.rsplit("/", 1)[-1]
+        if tail:
+            text = text.replace(tail, " ")
+        return text.lower()
+    lc = _strip(local_ctx)
+    cc = _strip(context)
+    if any(w in lc for w in _PROMPT_FORBID_WORDS) or \
+       any(w in cc for w in _PROMPT_FORBID_WORDS):
+        return "forbid"
+    has_modify = any(w in lc for w in _PROMPT_MODIFY_WORDS) or \
+                 any(w in cc for w in _PROMPT_MODIFY_WORDS)
+    if not has_modify:
+        if any(w in lc for w in _PROMPT_EXECUTE_WORDS) or \
+           any(w in cc for w in _PROMPT_EXECUTE_WORDS):
+            return "execute"
+        if any(w in lc for w in _PROMPT_INSPECT_WORDS) or \
+           any(w in cc for w in _PROMPT_INSPECT_WORDS):
+            return "inspect"
+    if has_modify:
+        return "modify"
+    return "unknown"
+
+def prompt_path_authorized(path: str, patterns: list[str]) -> bool:
+    """prompt 路径是否被 patterns 授权覆盖——与 gates.path_allowed 同语义：
+    目录前缀 / glob（fnmatch，* 不跨目录）/ `./` = 仓库根放行一切。
+
+    本函数是 gates.path_allowed 的合同侧镜像（contract_preflight 不能反向 import
+    gates，避免循环）。语义必须保持一致；改 gates.path_allowed 时同步改这里。"""
+    if not patterns:
+        return False
+    for a in patterns:
+        if not a:
+            continue
+        aa = a[2:] if a.startswith("./") else a
+        if aa in ("", "."):
+            return True                          # "./" = 仓库根，放行一切
+        if any(ch in aa for ch in "*?["):
+            if fnmatch.fnmatchcase(path, aa):
+                depth = aa.count("/")
+                if path.count("/") == depth:
+                    return True
+            continue
+        if path.startswith(aa):
+            return True
+    return False
 
 def similar_candidates(bad: str, pool: list[str], n: int = 3) -> list[str]:
     """同族路径候选：先同末段，再前缀相似度（difflib），供 L1 建议。"""
@@ -688,6 +899,57 @@ def run_preflight(contract: dict, *, ssh=None, bridges=None,
                 "message": f"host {host} 的 {backend} 工具链 smoke 未过：{detail}"
                            f"（exec 能跑≠app-server 能跑，146 事故教训）",
                 "suggestions": [{"bad": f"{host}:{backend}", "candidates": []}]})
+
+    # ⑧ Prompt 路径只读告警（severity=warning，不影响 ok / 不拒单 / 不扩权）
+    # 教训（2026-12-18）：prompt 点名要改的文件没进合同 → G1 判越界反复 blocked。
+    # 这里只发只读告警，**绝不**改 fixed["allowed_paths"]/fixed["write_paths"]，
+    # 授权只能来自合同。modify 意图的路径既不在 effective write_paths 也不在
+    # forbidden_paths → warning（可能漏授权，建议人工确认）；modify 命中
+    # forbidden_paths → warning（prompt 要改 + 合同禁止改，要求人工确认合同）。
+    prompt_path_warnings: dict = {"unauthorized": [], "forbidden_conflict": [],
+                                  "warnings_hash": ""}
+    prompt = fixed.get("prompt", "") or ""
+    candidates = extract_prompt_path_candidates(prompt)
+    effective = effective_write_paths(fixed)
+    forbidden = [p for p in (fixed.get("forbidden_paths") or []) if p]
+    unauthorized: list[dict] = []
+    forbidden_conflict: list[dict] = []
+    for cand in candidates:
+        if cand["intent"] != "modify":
+            continue
+        pth = cand["path"]
+        if prompt_path_authorized(pth, forbidden):
+            # 合同禁止改动优先：prompt 要改 + 合同禁止 → 要求人工确认合同。
+            # 即使该路径也在 effective write_paths 内，仍以 forbidden_conflict 记
+            # （禁止边界高于授权边界）。
+            forbidden_conflict.append({"path": pth, "line": cand["line"]})
+        elif prompt_path_authorized(pth, effective):
+            continue                     # 已授权且未被禁止 → 不告警
+        else:
+            unauthorized.append({"path": pth, "line": cand["line"]})
+    if unauthorized:
+        msg = ("prompt 提及可能修改但未在合同授权 write_paths/allowed_paths 内："
+               + "、".join(u["path"] for u in unauthorized)
+               + "；建议（仅建议，不授权）：确认是否属于任务范围")
+        issues.append({"severity": "warning", "field": "prompt_path_warnings",
+                       "message": msg,
+                       "details": {"unauthorized": unauthorized}})
+        prompt_path_warnings["unauthorized"] = unauthorized
+    if forbidden_conflict:
+        msg = ("prompt 要求修改但合同 forbidden_paths 明确禁止："
+               + "、".join(fc["path"] for fc in forbidden_conflict)
+               + "；要求人工确认合同（prompt 与合同冲突）")
+        issues.append({"severity": "warning", "field": "prompt_forbidden_conflict",
+                       "message": msg,
+                       "details": {"forbidden_conflict": forbidden_conflict}})
+        prompt_path_warnings["forbidden_conflict"] = forbidden_conflict
+    prompt_path_warnings["warnings_hash"] = contract_hash(
+        json.dumps({"unauthorized": prompt_path_warnings["unauthorized"],
+                    "forbidden_conflict": prompt_path_warnings["forbidden_conflict"]},
+                   ensure_ascii=False, sort_keys=True))
+    checks["prompt_path_warnings"] = prompt_path_warnings
+    # 确认绑定：路径范围指纹（只算不算权）写进 checks，供后续审批 UI 绑定
+    checks["path_scope"] = path_scope_hashes(fixed)
 
     for i in issues:
         i.setdefault("domain", issue_domain(i["field"]))
