@@ -65,10 +65,11 @@ class RetryManager:
     # ---------- 返工/重派 ----------
     def _infra_exempt(self, task_id: str) -> bool:
         """FIX-19 归责分离：最新 attempt 被 gates 判 contract_infra_error
-        （合同笔误非工人失败）→ 本轮返工豁免 retry 预算与 reworks 计数
-        （recovery.py INFRA 类先例的合同版）；豁免只覆盖带标记的这一轮。
-        FIX-19b：ENVIRONMENT 域基础设施失败（工具链/runner 环境性）同样豁免，
-        接入既有预算不另建系统。"""
+        （合同笔误非工人失败）→ 本轮返工豁免 retry 预算（recovery.py INFRA
+        类先例的合同版）；豁免只覆盖带标记的这一轮。FIX-19b：ENVIRONMENT 域
+        基础设施失败（工具链/runner 环境性）同样豁免，接入既有预算不另建系统。
+        2026-12-06 诚实化：不再豁免 reworks 计数——不得先把环境失败计一次
+        rework 再减一（否则 reworks 永远到不了 max_reworks，任务无限返工）。"""
         latest = self.L.latest_attempt(task_id)
         if not latest:
             return False
@@ -77,7 +78,32 @@ class RetryManager:
             " AND kind IN ('contract_infra_error','environment_infra_error')"
             " LIMIT 1", (task_id, latest["attempt_id"])).fetchone() is not None
 
+    def _task_failure_keys(self, task_id: str,
+                           infra_ids: set[str]) -> dict[str, set]:
+        """task 全部历史 validations 的失败指纹（infra 豁免 attempt 除外）。
+
+        键优先用 evidence.failure_fingerprint（同指纹熔断）；取不到时退化
+        (gate, failure_class) 组合作键，绝不跳过熔断。返回值 {attempt_id:
+        set of keys}，供 _maybe_rework 判断「最新 attempt 指纹是否在更早
+        attempt 已出现」。
+        """
+        rows = self.L.conn.execute(
+            "SELECT v.attempt_id, v.gate, v.status, v.evidence_json"
+            " FROM validations v JOIN attempts a ON a.attempt_id = v.attempt_id"
+            " WHERE a.task_id=? AND v.status IN ('failed','error')",
+            (task_id,)).fetchall()
+        by_attempt: dict[str, set] = {}
+        for r in rows:
+            if r["attempt_id"] in infra_ids:
+                continue
+            ev = json.loads(r["evidence_json"] or "{}")
+            fp = ev.get("failure_fingerprint")
+            key = ("fp", fp) if fp else (r["gate"], ev.get("failure_class") or r["status"])
+            by_attempt.setdefault(r["attempt_id"], set()).add(key)
+        return by_attempt
+
     def _maybe_rework(self, task_id: str, contract_s: str) -> None:
+
         task = self.L.get_task(task_id)
         try:
             contract = json.loads(contract_s)
@@ -139,6 +165,58 @@ class RetryManager:
         # 与 INFRA_CLASSES 语义不同：不进挂起/退避，只从 max_attempts 封顶排除；
         # reworks 上限（空交付返工次数）另行计算，仍封顶防无限循环。
         _exec_dir = execution_direction_attempt_ids(self.L.conn)
+        # 总预算闸（2026-12-06 防无限自愈）：task 级真实执行次数（含 infra/
+        # exec_dir 豁免的全部 attempt）封顶，到顶即 blocked 转人工，绝不无限重派。
+        # 顺序：总预算闸 → 指纹熔断 → 原 max_attempts / max_reworks。
+        from .observability import write_event
+        max_dispatches = int(contract.get("max_dispatches", 8))
+        n_all = self.L.conn.execute(
+            "SELECT COUNT(*) c FROM attempts WHERE task_id=? AND status != 'stale'",
+            (task_id,)).fetchone()["c"]
+        if n_all >= max_dispatches:
+            self.session_allocator.transition_task_guarded(
+                task_id, "blocked", actor_type="dispatcher",
+                payload={"blocked_reason": "dispatch_budget_exhausted",
+                         "n_dispatches": n_all, "max_dispatches": max_dispatches})
+            write_event(self.L.conn, event_type="task.budget_exhausted",
+                        aggregate_type="task", aggregate_id=task_id,
+                        actor_type="dispatcher", actor_id="retry_manager",
+                        idempotency_key=f"budget_exhausted:{task_id}",
+                        payload={"n_dispatches": n_all,
+                                 "max_dispatches": max_dispatches})
+            self.notify(f"⛔ 任务 {task_id[:8]} 总派单预算达上限 {max_dispatches}"
+                        f"（已执行 {n_all}），停止自动重派转 blocked 等人工")
+            return
+        # 同指纹熔断（2026-12-06）：最新 attempt 的失败指纹在更早 attempt 已
+        # 出现 ≥1 次 → 同因反复，自动重派无意义，直接 blocked 转人工。infra
+        # 豁免（quota/provider/bridge）attempt 不参与熔断——其由 recovery 挂起
+        # 窗口处理，不是确定性反复。指纹取不到时退化 (gate, failure_class) 键，
+        # 别跳过熔断。
+        latest = self.L.latest_attempt(task_id) or {}
+        keys_by_attempt = self._task_failure_keys(task_id, _infra)
+        latest_keys = keys_by_attempt.get(latest.get("attempt_id"), set())
+        seen_earlier = set()
+        for aid, keys in keys_by_attempt.items():
+            if aid != latest.get("attempt_id"):
+                seen_earlier |= keys
+        dup = latest_keys & seen_earlier
+        if dup:
+            dup_key = next(iter(dup))
+            fp = next((k[1] for k in latest_keys if k[0] == "fp"),
+                      dup_key[1])
+            self.session_allocator.transition_task_guarded(
+                task_id, "blocked", actor_type="dispatcher",
+                payload={"blocked_reason": "repeated_failure_fingerprint",
+                         "fingerprint": fp})
+            write_event(self.L.conn, event_type="task.repeated_failure_blocked",
+                        aggregate_type="task", aggregate_id=task_id,
+                        actor_type="dispatcher", actor_id="retry_manager",
+                        idempotency_key=f"repeated_failure:{task_id}:{fp}",
+                        payload={"fingerprint": fp,
+                                 "attempt_id": latest.get("attempt_id")})
+            self.notify(f"⛔ 任务 {task_id[:8]} 失败指纹 {fp} 已重复出现"
+                        f"（同因反复），停止自动重派转 blocked 等人工")
+            return
         _rows = self.L.conn.execute(
             "SELECT attempt_id FROM attempts WHERE task_id=? AND status != 'stale'",
             (task_id,)).fetchall()
@@ -165,9 +243,6 @@ class RetryManager:
             reworks = self.L.conn.execute(
                 "SELECT COUNT(*) c FROM attempts WHERE task_id=? AND"
                 " supersedes_attempt_id IS NOT NULL", (task_id,)).fetchone()["c"]
-            if self._infra_exempt(task_id):
-                # 本轮由合同笔误触发：不烧 reworks 额度
-                reworks = max(0, reworks - 1)
             max_reworks = int(contract.get("max_reworks", 2))
             if reworks >= max_reworks:
                 self.session_allocator.transition_task_guarded(

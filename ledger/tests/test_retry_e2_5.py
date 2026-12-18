@@ -21,6 +21,10 @@ def ok(name):
     print(f"  ✓ {name}")
 
 
+def _iso_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
 class FakeBridge:
     def __init__(self):
         self.sessions = {}
@@ -334,6 +338,109 @@ def test_mixed_quota_and_real_failure_still_counts_real_one():
         shutil.rmtree(tmp + "b", ignore_errors=True)
 
 
+def test_infra_exempt_does_not_rewind_reworks():
+    """2026-12-06 诚实化：带 environment_infra_error 的 latest attempt 也不得
+    先计一次 rework 再减一——否则 reworks 永远到不了 max_reworks，任务无限返工。
+    """
+    tmp, L, fb, r, notes = fresh()
+    try:
+        t = mk_task(L, {"max_reworks": 1})
+        a1 = L.create_attempt(t, dispatch_id=f"{t}:a1")
+        L.transition_attempt(a1, "stale", actor_type="dispatcher")
+        a2 = L.create_attempt(t, dispatch_id=f"{t}:a2",
+                              supersedes_attempt_id=a1)
+        L.transition_attempt(a2, "stale", actor_type="dispatcher")
+        # 最新 attempt 带 ENVIRONMENT 域 infra 豁免 artifact
+        L.conn.execute(
+            "INSERT INTO artifacts (artifact_id, task_id, attempt_id, kind, uri,"
+            " meta_json, created_at) VALUES (?,?,?,?,?,?,?)",
+            ("art-infra", t, a2, "environment_infra_error", "",
+             json.dumps({"failure_domain": "ENVIRONMENT"}), _iso_now()))
+        L.transition_task(t, "pending", actor_type="planner")
+        L.transition_task(t, "dispatched", actor_type="d")
+        L.transition_task(t, "running", actor_type="d")
+        L.transition_task(t, "reviewing", actor_type="d")
+        L.transition_task(t, "changes_requested", actor_type="dispatcher")
+        r.tick()
+        task = L.get_task(t)
+        assert task["status"] == "blocked", task["status"]
+        assert task["blocked_reason"] == "reworks_exhausted"
+        ok("infra 豁免不再回退 reworks：环境失败仍计入 max_reworks → blocked")
+    finally:
+        L.close(); shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_repeated_fingerprint_blocks_redispatch():
+    """同指纹熔断：两次 attempt 同失败指纹 → 不再重派，blocked(repeated_
+    failure_fingerprint) + 幂等事件 task.repeated_failure_blocked。"""
+    tmp, L, fb, r, notes = fresh()
+    try:
+        t = mk_task(L)
+        a1 = L.create_attempt(t, dispatch_id=f"{t}:a1")
+        L.transition_attempt(a1, "stale", actor_type="dispatcher")
+        a2 = L.create_attempt(t, dispatch_id=f"{t}:a2",
+                              supersedes_attempt_id=a1)
+        L.transition_attempt(a2, "stale", actor_type="dispatcher")
+        fp = "G1:contract_violation:0123456789abcdef"
+        for aid in (a1, a2):
+            L.record_validation(attempt_id=aid, gate="G1", status="failed",
+                                subject_sha="0" * 40, evaluator_type="script",
+                                idempotency_key=f"v:{aid}:G1",
+                                evidence={"failure_fingerprint": fp,
+                                          "failure_class": "contract_violation"})
+        L.transition_task(t, "pending", actor_type="planner")
+        L.transition_task(t, "dispatched", actor_type="d")
+        L.transition_task(t, "running", actor_type="d")
+        L.transition_task(t, "reviewing", actor_type="d")
+        L.transition_task(t, "changes_requested", actor_type="dispatcher")
+        r.tick()
+        task = L.get_task(t)
+        assert task["status"] == "blocked", task["status"]
+        assert task["blocked_reason"] == "repeated_failure_fingerprint"
+        ev = L.conn.execute(
+            "SELECT 1 FROM events WHERE aggregate_type='task' AND aggregate_id=?"
+            " AND event_type='task.repeated_failure_blocked'", (t,)).fetchone()
+        assert ev, "必须写 task.repeated_failure_blocked 事件"
+        ok("同指纹反复熔断：重复指纹→blocked(repeated_failure_fingerprint)+事件")
+    finally:
+        L.close(); shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_dispatch_budget_exhausted():
+    """task 级总预算：max_dispatches 到顶（含 infra 豁免 attempt）→ blocked
+    (dispatch_budget_exhausted) + 幂等事件 task.budget_exhausted。"""
+    tmp, L, fb, r, notes = fresh()
+    try:
+        t = mk_task(L, {"max_dispatches": 2})
+        a1 = L.create_attempt(t, dispatch_id=f"{t}:a1")
+        for st in ("launching", "running", "failed"):
+            L.transition_attempt(a1, st, actor_type="dispatcher")
+        a2 = L.create_attempt(t, dispatch_id=f"{t}:a2")
+        for st in ("launching", "running", "failed"):
+            L.transition_attempt(a2, st, actor_type="dispatcher")
+        # a1 带 infra 豁免 artifact——总预算仍计入（不计 _infra 豁免）
+        L.conn.execute(
+            "INSERT INTO artifacts (artifact_id, task_id, attempt_id, kind, uri,"
+            " meta_json, created_at) VALUES (?,?,?,?,?,?,?)",
+            ("art-infra2", t, a1, "environment_infra_error", "",
+             json.dumps({"failure_domain": "ENVIRONMENT"}), _iso_now()))
+        L.transition_task(t, "pending", actor_type="planner")
+        L.transition_task(t, "dispatched", actor_type="d")
+        L.transition_task(t, "running", actor_type="d")
+        L.transition_task(t, "failed", actor_type="dispatcher")
+        r.tick()
+        task = L.get_task(t)
+        assert task["status"] == "blocked", task["status"]
+        assert task["blocked_reason"] == "dispatch_budget_exhausted"
+        ev = L.conn.execute(
+            "SELECT 1 FROM events WHERE aggregate_type='task' AND aggregate_id=?"
+            " AND event_type='task.budget_exhausted'", (t,)).fetchone()
+        assert ev, "必须写 task.budget_exhausted 事件"
+        ok("task 总预算耗尽：max_dispatches 到顶→blocked(dispatch_budget_exhausted)")
+    finally:
+        L.close(); shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_cancel_running_task():
     tmp, L, fb, r, notes = fresh()
     try:
@@ -398,6 +505,9 @@ def main():
     test_rework_flow()
     test_rework_cap()
     test_attempts_cap()
+    test_infra_exempt_does_not_rewind_reworks()
+    test_repeated_fingerprint_blocks_redispatch()
+    test_dispatch_budget_exhausted()
     test_cancel_running_task()
     test_cancel_quarantine()
     test_cancel_pending_direct()

@@ -91,5 +91,39 @@ class G0BaselineTest(unittest.TestCase):
         self.assertEqual(rc, 120)
 
 
+    def test_failure_fingerprint_stable_and_distinct(self):
+        """同指纹熔断键：同一 G0 输出两次指纹一致；不同失败用例集合指纹不同。"""
+        r = _runner(_Fake([]))
+        # 同一 G0 失败（新增用例集合相同）→ 指纹稳定（输出尾部时间/数字不计入）
+        out1 = ("新增失败 1 条（基线 2 条已忽略）：\n"
+                "- tests/test_new.py::test_mine\n\n原始输出尾部：\n"
+                "FAILED tests/test_a.py - Assertion\n2 failed, 100 passed in 1s\n")
+        out1b = ("新增失败 1 条（基线 2 条已忽略）：\n"
+                 "- tests/test_new.py::test_mine\n\n原始输出尾部：\n"
+                 "FAILED tests/test_a.py - Assertion\n3 failed, 107 passed in 2s\n")
+        fp_a = r._failure_fingerprint("G0", "failed", "contract_infra_error",
+                                      out1, [])
+        fp_b = r._failure_fingerprint("G0", "failed", "contract_infra_error",
+                                      out1b, [])
+        self.assertEqual(fp_a, fp_b)
+        self.assertIn("G0:contract_infra_error:", fp_a)
+        # 不同失败用例集合 → 指纹不同
+        out2 = ("新增失败 1 条（基线 2 条已忽略）：\n"
+                "- tests/test_other.py::test_o\n\n原始输出尾部：\n"
+                "FAILED tests/test_a.py - Assertion\n2 failed, 100 passed in 1s\n")
+        fp_c = r._failure_fingerprint("G0", "failed", "contract_infra_error",
+                                      out2, [])
+        self.assertNotEqual(fp_a, fp_c)
+
+    def test_g1_failure_fingerprint_sorted_invalid_paths(self):
+        """G1 指纹用排序后的 invalid_paths：顺序无关、集合相同则指纹一致。"""
+        r = _runner(_Fake([]))
+        fp1 = r._failure_fingerprint("G1", "failed", "contract_violation",
+                                     "改动越界: ['a','b']", ["a", "b"])
+        fp2 = r._failure_fingerprint("G1", "failed", "contract_violation",
+                                     "改动越界: ['b','a']", ["b", "a"])
+        self.assertEqual(fp1, fp2)
+        self.assertIn("G1:contract_violation:", fp1)
+
 if __name__ == "__main__":
     unittest.main()

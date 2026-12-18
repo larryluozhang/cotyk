@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.12.14] - 2026-12-18
+
+**重派准入门 + 同指纹熔断 + task 级总预算（防无限自愈，复盘 1831755f 521 attempts 事故）。**
+
+- `ledger/retry.py::_maybe_rework`：
+  - 删除 `if self._infra_exempt(task_id): reworks = max(0, reworks - 1)`——
+    环境失败不再先计一次 rework 再减一（该行让 reworks 永远到不了 `max_reworks`，1831755f 循环 515 次）；
+  - 新增 task 级总预算闸：`max_dispatches`（默认 8），统计全部 `status != 'stale'` 的
+    attempts（含 infra/exec_dir 豁免）→ 超限 `blocked / dispatch_budget_exhausted` +
+    幂等事件 `task.budget_exhausted`；
+  - 新增同指纹熔断：历史 validations 的 `failure_fingerprint` 与最新 attempt 出现重复 →
+    `blocked / repeated_failure_fingerprint` + 事件 `task.repeated_failure_blocked`
+    （infra 豁免 attempt 不参与；指纹缺失退化为 `(gate, failure_class)` 键）。
+- `ledger/gates.py::_run_gate`：failed/error 时写规范化 `evidence["failure_fingerprint"]`——
+  G0 取失败用例集合（或去噪输出）sha256 前 16 位，G1 取排序后 invalid_paths 的 sha256 前 16 位。
+- 测试：`tests/test_retry_e2_5.py` 新增 infra 豁免不回退 reworks / 同指纹熔断 / 总预算耗尽三例；
+  `tests/test_g0_baseline.py` 新增指纹稳定性与 G1 排序无关用例；`ledger/tests/test_fix19b_preflight_v11.py`
+  适配。
+- 来源任务 d15b01b9（MR f50a6da2，merge commit a44a591）。
+
 ## [v0.12.13] - 2026-12-18
 
 **G15 一审预审接入合同验收判据（消除「预审 APPROVE / 人工 REJECT」落差）。**

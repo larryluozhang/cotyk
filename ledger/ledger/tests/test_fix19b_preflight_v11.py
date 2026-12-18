@@ -123,10 +123,28 @@ def insert_suggestion(L, task_id, aid, field, bad, candidates):
 
 
 # ---------- 1. 指纹信任分级 ----------
+def _seed_runner_bridges():
+    """运行库桥表缺失时临时补 data/runner.json（本仓 scrubbed 工作区无该
+    gitignored 运行时文件 → preflight 桥表空必拒）。不覆盖既有文件；
+    仅当本函数创建时才在 finally 删除。"""
+    import ledger.contract_preflight as _cp
+    runner_path = (Path(_cp.__file__).resolve().parent.parent
+                   / "data" / "runner.json")
+    created = False
+    if not runner_path.exists():
+        runner_path.parent.mkdir(parents=True, exist_ok=True)
+        runner_path.write_text(json.dumps(
+            {"bridges": {"mac": {}, "mac:codex": {},
+                         "mac:kimi": {}, "146": {}}}))
+        created = True
+    return runner_path, created
+
+
 def test_fingerprint_auto_adopt_after_three():
     """显式采纳满 3 次 → 第 4 次自动采纳（留痕 contract_auto_adopted）。"""
     tmp = Path(tempfile.mkdtemp(prefix="fp-trust-"))
     L = Ledger(tmp / "ledger.db")
+    runner_path, runner_created = _seed_runner_bridges()
     try:
         contract = dict(BASE, allowed_paths=["ledger/foo.py"])
         ssh = good_ssh(exists={"ledger/bar/foo.py"})
@@ -166,6 +184,8 @@ def test_fingerprint_auto_adopt_after_three():
         assert kpi_auto_adoption_count(L.conn) == 1
         ok("指纹 3 显式采纳 → 第 4 次自动采纳 + contract_auto_adopted 留痕")
     finally:
+        if runner_created:
+            runner_path.unlink(missing_ok=True)
         L.close(); shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -270,6 +290,8 @@ def test_five_domain_annotation_and_breakdown():
         ev = json.loads(v["evidence_json"])
         assert ev["failure_class"] == "contract_infra_error"
         assert ev["failure_domain"] == "CONTRACT", ev
+        assert ev.get("failure_fingerprint", "").startswith(
+            "G0:contract_infra_error:"), ev  # 同指纹熔断的键
         # runner_error（异常路径）→ ENVIRONMENT 域
         def bad_ssh(host, cmd):
             raise RuntimeError("ssh connection reset")
@@ -286,6 +308,8 @@ def test_five_domain_annotation_and_breakdown():
         ev2 = json.loads(v2["evidence_json"])
         assert ev2["failure_class"] == "environment_infra_error", ev2
         assert ev2["failure_domain"] == "ENVIRONMENT", ev2
+        assert ev2.get("failure_fingerprint", "").startswith(
+            "G0:environment_infra_error:"), ev2  # 同指纹熔断的键
         # ENVIRONMENT 域失败 → artifact 凭据（retry 预算豁免）+ 熔断计数
         assert L.conn.execute(
             "SELECT COUNT(*) c FROM artifacts WHERE task_id=? AND"

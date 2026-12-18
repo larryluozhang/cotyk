@@ -872,6 +872,11 @@ class GateRunner:
             evidence["failure_class"] = failure_class
             evidence["failure_domain"] = failure_domain
             evidence["suggestions"] = suggestions
+        # 同指纹熔断（2026-12-06）：failed/error 写规范化失败指纹，retry 侧据此
+        # 识别同因反复并停止自动重派。
+        if status in ("failed", "error"):
+            evidence["failure_fingerprint"] = self._failure_fingerprint(
+                gate, status, failure_class, out, invalid_paths)
         self.L.record_validation(
             attempt_id=aid, gate=gate, status=status, subject_sha=head,
             evaluator_type="script" if gate != "G2" else "agent",
@@ -978,6 +983,51 @@ class GateRunner:
         """从 pytest 输出解析失败用例 id（FAILED tests/x.py::Class::test）。"""
         import re as _re
         return set(_re.findall(r"^FAILED\s+([^\s]+)", output or "", _re.M))
+
+
+    @staticmethod
+    def _normalize_output_tail(output_tail: str) -> str:
+        """去掉时间戳/临时路径/随机端口/数字，得到稳定的失败签名基元。"""
+        import re as _re
+        s = output_tail or ""
+        s = _re.sub(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}", "TS", s)
+        s = _re.sub(r"\d{1,2}:\d{2}:\d{2}", "CLOCK", s)
+        s = _re.sub(r"\b[0-9a-fA-F]{8,}\b", "HEX", s)
+        s = _re.sub(r"\d+", "N", s)
+        s = _re.sub(r"\s+", " ", s)
+        return s.strip()
+
+    @classmethod
+    def _g0_failure_signature(cls, output_tail: str) -> str:
+        """G0 规范化失败签名：含「新增失败 N 条」时取 `- ` 用例列表排序，
+        否则对 output_tail 去掉时间戳/数字后取哈希基元（都做 sha256 前 16 位）。"""
+        if "新增失败" in (output_tail or ""):
+            head = output_tail.split("原始输出尾部", 1)[0] \
+                if "原始输出尾部" in output_tail else output_tail
+            lines = sorted(l[2:].strip() for l in head.splitlines()
+                           if l.startswith("- "))
+            if lines:
+                return "\n".join(lines)
+        return cls._normalize_output_tail(output_tail)
+
+    def _failure_fingerprint(self, gate: str, status: str, failure_class: str,
+                             output_tail: str, invalid_paths: list) -> str:
+        """规范化失败指纹（同因反复熔断的键）。G0/G1 用合同指定的稳定签名，
+        其它 gate 退化为门禁+类+去噪 output_tail；无用例/无 invalid_paths 时
+        也保证稳定（取归一化 output_tail）。"""
+        import hashlib as _hl
+        cls = failure_class or ("failed" if status == "failed" else "error")
+        if gate == "G0":
+            sig = self._g0_failure_signature(output_tail)
+            return f"G0:{cls}:{_hl.sha256(sig.encode()).hexdigest()[:16]}"
+        if gate == "G1":
+            if invalid_paths:
+                sig = "\n".join(sorted(set(invalid_paths)))
+            else:
+                sig = self._normalize_output_tail(output_tail)
+            return f"G1:{cls}:{_hl.sha256(sig.encode()).hexdigest()[:16]}"
+        sig = self._normalize_output_tail(output_tail)
+        return f"{gate}:{cls}:{_hl.sha256(sig.encode()).hexdigest()[:16]}"
 
     def _g0(self, att, wt_path, contract) -> tuple[int, str]:
         cmd = contract.get("g0_command")
