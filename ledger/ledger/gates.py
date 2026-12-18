@@ -270,16 +270,16 @@ def migrate_up(conn) -> None:
     if not row:
         return
     cur = row[0] or ""
-    if "'REL-release-assets'" in cur:
-        return  # CHECK 已含新门禁，无需迁移
+    if "'G-accept'" in cur:
+        return  # CHECK 已含 G-accept（及全部 7 个门禁），无需迁移
     new_ddl, n = re.subn(
         r"CHECK \(gate IN \([^)]*\)\)",
-        "CHECK (gate IN ('G0','G1','G2','G-test',"
+        "CHECK (gate IN ('G0','G1','G2','G-test','G-accept',"
         "'REL-release-assets','REL-endpoint-wiring'))",
         cur)
     if n == 0:
         raise RuntimeError(
-            "gates.migrate_up: 运行库 validations DDL 缺 REL-release-assets "
+            "gates.migrate_up: 运行库 validations DDL 缺 G-accept "
             "但未命中预期 gate CHECK，拒绝重建以避免误伤表结构")
     cols = [r[1] for r in conn.execute("PRAGMA table_info(validations)")]
     collist = ",".join('"%s"' % c for c in cols)
@@ -818,6 +818,8 @@ class GateRunner:
                 rc, out = self._g_release_assets(att, wt_path, contract)
             elif gate == "REL-endpoint-wiring":
                 rc, out = self._g_endpoint_wiring(att, wt_path, contract)
+            elif gate == "G-accept":
+                rc, out = self._g_accept(att, wt_path, contract)
             else:
                 raise ValueError(f"未知门禁 {gate}")
             status = "passed" if rc == 0 else ("error" if rc == 2 else "failed")
@@ -866,8 +868,19 @@ class GateRunner:
             # 抢占会让本分支永死（2026-12-07 REL-CHECK-CRASH 回归实证）。
             failure_class = "release_requirement_missing"
             failure_domain = "CONTRACT"
+        if rc != 0 and gate == "G-accept" and status == "failed" \
+                and not failure_class:
+            # G-accept 验收测试失败（断言红/控制面测试被篡改）＝工人实现未达
+            # 验收标准，不是环境抖动：归 WORKER 域 acceptance_failed，走
+            # changes_requested 返工闭环。必须先于下方 ENVIRONMENT 兜底判定
+            # ——后者 not failure_class 抢占会把一切 failed 误归环境（2026-12-19
+            # 评审定论：验收测试由控制面持有，失败必须落在 worker 头上）。
+            failure_class = "acceptance_failed"
+            failure_domain = "WORKER"
         if rc != 0 and not failure_class and status in ("error", "failed"):
-            # runner/环境类失败（runner_error、命令跑不起来等）→ ENVIRONMENT 域
+            # runner/环境类失败（runner_error、命令跑不起来等）→ ENVIRONMENT 域。
+            # G-accept 的 failed 已在上方设 acceptance_failed，not failure_class
+            # 使本兜底对其天然失效；此处只兜底 G-accept 的 infra/error 与其它门禁。
             failure_class = "environment_infra_error"
             failure_domain = "ENVIRONMENT"
         evidence = {"output_tail": out[-2000:]}
@@ -912,6 +925,51 @@ class GateRunner:
             # 命令本身跑不起来（环境性）→ error 不占返工额度；断言失败仍算 failed
             return 2, "infra_error(test_command_unrunnable): " + out[-500:]
         return rc, out
+
+    def _g_accept(self, att, wt_path, contract) -> tuple[int, str]:
+        """可信 Acceptance 门禁：控制面持有的验收测试，注入 worktree 执行后清理。
+
+        d15b01b9/a44a591 评审结论：G0/G1 只证明"测试断言还在"，工人仍可改自己
+        worktree 里的测试让断言消失。G-accept 把验收测试文件放在账本控制面仓库
+        trusted_acceptance/（worker 不可写），用合同固定的 sha256 校验防篡改，
+        注入到 worktree 受控位置执行后再清理。
+        """
+        from ledger.trusted_acceptance import (normalize_tests, verify_pinned,
+                                               prepare_commands, inject_ssh,
+                                               cleanup_ssh, ledger_root)
+        tests = normalize_tests(contract)
+        if not tests:
+            return 0, "no acceptance_tests configured: auto-pass"
+        if not wt_path:
+            return 2, ("infra_error: worktree path unavailable; "
+                       "refuse to run G-accept in main clone")
+        host = contract.get("validation_host", contract["host"])
+        lroot = ledger_root()
+        try:
+            bad = verify_pinned(lroot, tests)
+            if bad:
+                lines = [f"- {b['name']} {b['file']}: {b['reason']}"
+                         for b in bad]
+                return 1, ("TRUSTED_TEST_TAMPERED: 控制面验收测试被篡改/缺失\n"
+                           + "\n".join(lines))
+            try:
+                inject_ssh(self.ssh, host, lroot, wt_path, tests)
+            except Exception as e:
+                return 2, f"infra_error(trusted_inject_failed): {e}"
+            failures = []
+            for t in prepare_commands(tests):
+                cmd = self._sanitize_g0(t["command"])
+                rc, out = self.ssh(host, f"cd {wt_path} && {cmd}")
+                if rc != 0:
+                    failures.append((t["name"], out or "(no output)"))
+            if failures:
+                parts = [f"G-accept 失败: {name}\n{tail[-2000:]}"
+                         for name, tail in failures]
+                return 1, "\n".join(parts)
+            names = ", ".join(t["name"] for t in tests)
+            return 0, f"G-accept 通过: {names}"
+        finally:
+            cleanup_ssh(self.ssh, host, wt_path)
 
     @staticmethod
     def _sanitize_g0(cmd: str) -> str:
@@ -1147,8 +1205,12 @@ class GateRunner:
         # allowed 为空（仅配置了 forbidden）且未命中 forbidden → 放行
         if not allowed:
             return 0, f"paths ok: {changed}"
+        # G-accept 白名单豁免：注入目录 `.trusted_acceptance/` 是门禁 runner
+        # 经 ssh 注入并最终清理的受控位置，不是工人改动——G1 不能把它判成
+        # 「改动越界」。只跳过该前缀路径，不改 path_allowed 的通用语义。
         bad = [p for p in changed
-               if not any(path_allowed(p, a) for a in allowed)]
+               if not (p == ".trusted_acceptance" or p.startswith(".trusted_acceptance/"))
+               and not any(path_allowed(p, a) for a in allowed)]
         if bad:
             return 1, f"改动越界: {bad}"
         return 0, f"paths ok: {changed}"

@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.12.17] - 2026-12-19
+
+**TRUSTED-ACCEPT：可信 Acceptance 门禁（G-accept），验收测试不受 worker worktree 篡改。**
+
+- 新模块 `ledger/trusted_acceptance.py`：控制面 `trusted_acceptance/` 测试文件
+  `normalize_tests` / `verify_pinned`（sha256 校验）/ `prepare_commands` /
+  `inject_ssh` / `cleanup_ssh`。
+- `ledger/gates.py`：新增 `G-accept` 门禁（未配置 auto-pass；控制面篡改报
+  `TRUSTED_TEST_TAMPERED`；测试失败归 `acceptance_failed / WORKER`，不混入环境豁免）；
+  `validations.gate` CHECK 与 `migrate_up` 幂等纳入 `G-accept`；`_g1` 跳过
+  `.trusted_acceptance/` 注入目录。
+- `ledger/contract_preflight.py`：入口校验 `acceptance_tests` 格式与 pin sha256。
+- 测试：新增 `tests/test_trusted_acceptance.py`。
+- 来源任务 df664e8f（MR a614466f，merge commit 03274d4）。
+
 ## [v0.12.16] - 2026-12-18
 
 **PRECHECK-WRITEPATHS：结构化 write_paths / forbidden_paths + Prompt 路径只读告警。**

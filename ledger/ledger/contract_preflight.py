@@ -88,6 +88,7 @@ FIELD_DOMAINS = {
     "release_assets": "CONTRACT",
     "release_assets_remote": "ENVIRONMENT",
     "endpoint_wiring": "CONTRACT",
+    "acceptance_tests": "CONTRACT",
 }
 
 
@@ -834,6 +835,31 @@ def run_preflight(contract: dict, *, ssh=None, bridges=None,
                            + "；".join(findings["missing"]),
                 "suggestions": [{"bad": m, "candidates": []}
                                 for m in findings["missing"]]})
+
+    # ⑧ G-accept 控制面验收测试预检：合同含 acceptance_tests 时校验规范性 +
+    #    控制面文件 sha256 pin（可信测试文件被篡改/缺失不能派单）。预检失败
+    #    记 fatal 拒单；正常则写 checks 供派单组装处展示。
+    if fixed.get("acceptance_tests"):
+        from ledger.trusted_acceptance import (normalize_tests, verify_pinned,
+                                               ledger_root)
+        try:
+            tests = normalize_tests(fixed)
+        except ValueError as e:
+            issues.append({
+                "severity": "fatal", "field": "acceptance_tests",
+                "message": f"acceptance_tests 规范校验未过：{e}",
+                "suggestions": []})
+        else:
+            checks["acceptance_tests"] = {
+                "count": len(tests),
+                "names": [t["name"] for t in tests]}
+            bad = verify_pinned(ledger_root(), tests)
+            if bad:
+                lines = [f"- {b['name']} {b['file']}: {b['reason']}" for b in bad]
+                issues.append({
+                    "severity": "fatal", "field": "acceptance_tests",
+                    "message": "控制面验收测试 pin 校验未过：\n" + "\n".join(lines),
+                    "suggestions": []})
 
     # ① repo 在 host 上存在（host-repo 跨机错配在此拦下）
     checks["repo_exists"] = bool(repo) and probe_repo_exists(ssh, host, repo)
