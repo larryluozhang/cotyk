@@ -169,22 +169,45 @@ class RetryManager:
         # exec_dir 豁免的全部 attempt）封顶，到顶即 blocked 转人工，绝不无限重派。
         # 顺序：总预算闸 → 指纹熔断 → 原 max_attempts / max_reworks。
         from .observability import write_event
-        max_dispatches = int(contract.get("max_dispatches", 8))
+        # BUDGET-AMENDMENT (2026-12-18): total-dispatch budget = base
+        # max_dispatches plus the step per valid task.budget_amended event
+        # (an amendment counts only when its payload contract_hash equals the
+        # task current contract_hash). Actual attempts are never deleted or
+        # zeroed; breaking through the budget only happens via explicit,
+        # auditable amendments.
+        base = int(contract.get("max_dispatches", 8))
+        step = int(contract.get("budget_amendment_step", 4))
+        chash = task.get("contract_hash") or ""
+        n_amend = 0
+        for r in self.L.conn.execute(
+                "SELECT payload_json FROM events WHERE aggregate_type='task'"
+                " AND aggregate_id=? AND event_type='task.budget_amended'",
+                (task_id,)).fetchall():
+            try:
+                payload = json.loads(r["payload_json"] or "{}")
+            except json.JSONDecodeError:
+                continue
+            pch = payload.get("contract_hash") or ""
+            if pch and pch == chash:
+                n_amend += 1
+        effective_max = base + n_amend * step
         n_all = self.L.conn.execute(
             "SELECT COUNT(*) c FROM attempts WHERE task_id=? AND status != 'stale'",
             (task_id,)).fetchone()["c"]
-        if n_all >= max_dispatches:
+        if n_all >= effective_max:
             self.session_allocator.transition_task_guarded(
                 task_id, "blocked", actor_type="dispatcher",
                 payload={"blocked_reason": "dispatch_budget_exhausted",
-                         "n_dispatches": n_all, "max_dispatches": max_dispatches})
+                         "n_dispatches": n_all, "max_dispatches": base,
+                         "effective_max": effective_max})
             write_event(self.L.conn, event_type="task.budget_exhausted",
                         aggregate_type="task", aggregate_id=task_id,
                         actor_type="dispatcher", actor_id="retry_manager",
                         idempotency_key=f"budget_exhausted:{task_id}",
                         payload={"n_dispatches": n_all,
-                                 "max_dispatches": max_dispatches})
-            self.notify(f"⛔ 任务 {task_id[:8]} 总派单预算达上限 {max_dispatches}"
+                                 "max_dispatches": base,
+                                 "effective_max": effective_max})
+            self.notify(f"⛔ 任务 {task_id[:8]} 总派单预算达上限 {effective_max}"
                         f"（已执行 {n_all}），停止自动重派转 blocked 等人工")
             return
         # 同指纹熔断（2026-12-06）：最新 attempt 的失败指纹在更早 attempt 已

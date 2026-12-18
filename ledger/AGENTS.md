@@ -20,3 +20,24 @@ GLM 自动扩成合同 → 入账 → 调度器派给 codex/claude 执行 → �
 多 realm：DB 路径 default 为 ~/task-ledger/data/task-ledger.db，
 其它 realm 为 ~/task-ledger/data/realms/<realm>/task-ledger.db，
 闸门对全部 realm 生效。
+
+### 计划可追溯（owner 2026-12-18 立：记账派单必须有计划任务单供追溯）
+
+派单产生任务必须同时有对应的计划行，否则计划区看不到、无法追溯：
+
+- `plans` 表一行（status=materialized，objective=任务标题）
+- `plan_nodes` 一行（task_id 指向该任务）
+- `tasks.plan_id` / `tasks.plan_revision` / `tasks.stage_key` 非空
+- `task_dependencies`（plan_id + plan_revision）保留该任务与 task_dependencies_legacy 的依赖边
+
+**做法**：`dispatch_cli.py` 默认即走计划层（不带 `--direct`），批计划即启动；不要用 `--direct` 绕过计划区。
+`dispatch_nl.py` 是旁路入口（直接 create_task 不建计划），用它派完须立即补挂单 stage 计划。
+
+**自查**（每次派单后必跑）：
+    ssh 146 "sqlite3 ~/task-ledger/data/task-ledger.db \"SELECT substr(task_id,1,8), status, CASE WHEN plan_id IS NULL OR plan_id='' THEN 'MISSING_PLAN' ELSE plan_id END FROM tasks WHERE created_at >= datetime('now','-1 hour') ORDER BY created_at DESC;\""
+
+出现 MISSING_PLAN 即为违规派单：先补计划再放行。无计划任务数只减不增（基线 2026-12-18：166/494）。
+
+补挂时注意（2026-12-18 实证）：146 库 `plan_nodes` / `plan_validations` 外键仍指向遗留 `plans_old`，
+外部脚本需 `PRAGMA foreign_keys=OFF` 用原生 sqlite3 写入；`task_dependencies.plan_revision` 必须显式填 1
+（plan_read 按 plan_id+plan_revision 过滤边）。

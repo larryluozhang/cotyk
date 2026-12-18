@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.12.15] - 2026-12-18
+
+**预算追加（budget amendment）：人工重派禁止隐式清零总预算。**
+
+- `ledger/api.py::task_action`：`blocked` 原因为 `dispatch_budget_exhausted` /
+  `attempts_exhausted` / `reworks_exhausted` 时，`redispatch` / `takeover` 必须显式传
+  `budget_amendment=true` 且 `amend_reason >= 10` 字（否则 409/400）；达 `max_budget_amendments`
+  （默认 2）上限拒绝；追加写幂等事件 `task.budget_amended`（绑定当前 `contract_hash`）。
+- `ledger/retry.py::_maybe_rework`：有效总预算改为 `base + 有效追加次数 * step`（默认 +4），
+  `task.budget_exhausted` 事件附带 `effective_max`；`attempts` 永不清零/删改。
+- 测试：新增 `tests/test_budget_amendment.py`（5 例）。
+- 来源任务 0b06732f（MR 2595b460，merge commit 94c4a67）。
+
 ## [v0.12.14] - 2026-12-18
 
 **重派准入门 + 同指纹熔断 + task 级总预算（防无限自愈，复盘 1831755f 521 attempts 事故）。**

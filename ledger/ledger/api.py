@@ -1694,6 +1694,10 @@ class ActionBody(BaseModel):
     # 原实现直接丢弃，工人只看到原合同，于是盲目重放同一错误（bf501895
     # 2026-12-08 实证：连续 redispatch 三次都没人告诉它要先 rebase）。
     note: Optional[str] = None
+    # BUDGET-AMENDMENT: blocked (budget exhausted) redispatch/takeover must
+    # declare an explicit amendment; never implicitly zero the total budget.
+    budget_amendment: Optional[bool] = False
+    amend_reason: Optional[str] = None
 
 
 class RecoveryApprovalBody(BaseModel):
@@ -2191,6 +2195,28 @@ def delegation_audit(days: int = 30,
         conn.close()
 
 
+def _budget_amendment_count(conn, task_id: str, contract_hash: str) -> int:
+    """BUDGET-AMENDMENT: count valid task.budget_amended events for a task.
+
+    An amendment is valid only if its payload contract_hash equals the task
+    current contract_hash (empty payload hash is ignored, not counted).
+    Mirrors the effective_max computation in ledger/retry.py.
+    """
+    rows = conn.execute(
+        "SELECT payload_json FROM events WHERE aggregate_type='task'"
+        " AND aggregate_id=? AND event_type='task.budget_amended'",
+        (task_id,)).fetchall()
+    n = 0
+    for r in rows:
+        try:
+            payload = json.loads(r["payload_json"] or "{}")
+        except json.JSONDecodeError:
+            continue
+        pch = payload.get("contract_hash") or ""
+        if pch and pch == contract_hash:
+            n += 1
+    return n
+
 @router.post("/tasks/{prefix}/action")
 def task_action(prefix: str, body: ActionBody,
                 principal: dict = Depends(require_caps('task.cancel', 'task.dispatch'))) -> dict:
@@ -2215,6 +2241,45 @@ def task_action(prefix: str, body: ActionBody,
                     detail=f"任务状态为 {task['status']}，不可 {action}"
                            f"（支持：{ '/'.join(allowed_from) }；"
                            f"merged/运行中请走正常流程或先取消）")
+            # BUDGET-AMENDMENT: blocked(budget exhausted) requires an explicit
+            # amendment; never implicitly zero the total budget.
+            if task["status"] == "blocked" and (
+                    task.get("blocked_reason") in
+                    ("dispatch_budget_exhausted", "attempts_exhausted",
+                     "reworks_exhausted")):
+                reason = (body.amend_reason or "").strip()
+                if not body.budget_amendment:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="该 blocked 是预算耗尽，需显式 budget_amendment=true"
+                               " 并附 amend_reason，不提供隐式清零")
+                if len(reason) < 10:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="budget_amendment 需说明追加理由（≥10 字）")
+                contract = json.loads(task.get("contract") or "{}")
+                base = int(contract.get("max_dispatches", 8))
+                max_amend = int(contract.get("max_budget_amendments", 2))
+                step = int(contract.get("budget_amendment_step", 4))
+                chash = task.get("contract_hash") or ""
+                n_amend = _budget_amendment_count(ledger.conn, task_id, chash)
+                if n_amend >= max_amend:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"已达 budget amendment 追加上限（{max_amend} 次），"
+                               f"不再追加总预算")
+                amendment_no = n_amend + 1
+                from ledger.observability import write_event as _write_event
+                _write_event(
+                    ledger.conn, event_type="task.budget_amended",
+                    aggregate_type="task", aggregate_id=task_id,
+                    actor_type="human", actor_id="app",
+                    idempotency_key=f"{task_id}:{chash}:{amendment_no}",
+                    payload={"action": action, "reason": reason,
+                             "contract_hash": chash,
+                             "from_max_dispatches": base,
+                             "to_max_dispatches": base + amendment_no * step,
+                             "amendment_no": amendment_no})
             note = (body.note or "").strip()
             ledger.transition_task(
                 task_id, "pending", actor_type="human", actor_id="app",
