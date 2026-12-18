@@ -1,4 +1,8 @@
-快照同步：服务端发版时在本仓根执行
+快照同步：服务端发版 / 客户端发版时在本仓根执行
   cd <task-ledger> && git archive main | tar -x -C <cotyk>/ledger
   cd <cotyk-bridge> && git archive main | tar -x -C <cotyk>/bridge
+  cd <kimi-desktop> && git archive HEAD | tar -x -C <cotyk>/macos
+  cd <kimi-mobile-app> && git archive HEAD | tar -x -C <cotyk>/android
+  cd <kimi-ios> && git archive HEAD | tar -x -C <cotyk>/ios
 并更新 .snapshot-versions 后提交（AGENTS.md 服务端变更纪律第 4 步）。
+注意：客户端目录是独立开发仓 HEAD 的只读快照，别直接改；先删残留文件再解包（`rm -rf <dir>/*`）以免旧文件残留。
