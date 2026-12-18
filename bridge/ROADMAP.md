@@ -42,39 +42,6 @@
 - **工作量**：小（几十行脚本 + 模板）
 - **前提**：无；可与 E1 联用（接续靠 git 现场而非对话历史）
 
-## E4 · 原生 CLI 会话导入（向 T3 “Projects and conversation import” 学）
-- **做什么**：`POST /api/v1/sessions:import`——扫描原生 CLI 会话目录（claude `~/.claude/projects`、
-  codex `~/.codex/sessions`、kimi `~/.kimi-code/sessions` 中 `origin=native` 且未入桥列表的会话），
-  建桥会话条目并按原生 id 接续。T3 口径：近 30 天活跃优先、只保留首条 user prompt +
-  最近 ≤200 条 user/assistant（丢工具活动/附件）、跳过超大/损坏文件，注明“导入为截断副本”。
-- **落点**：`bridge/api_sessions.py` 新端点 + 新文件 `bridge/native_import.py`；需要每后端
-  “能否按原生 id resume”能力声明（kimi 已原生支持，claude/codex 已有 resume 路径）。
-- **工作量**：中；**前提**：先统一原生会话锁边界（kimi 有 `kimi_native_lock`，claude/codex 无），
-  否则导入会和原生进程抢同一会话。
-
-## E5 · fork / 分支对话（向 T3 Claude `forkSession` + `resumeSessionAt` 学）
-- **做什么**：把 `:fork` 从“仅 claude/codex 支持、kimi 40911”补齐到 kimi SDK 后端：在指定
-  message 边界复制出独立 session_id（写桥侧新 session + 原生 context 截断副本），父会话不动。
-- **落点**：`bridge/kimi_sdk_backend.py`（`KimiSdkSession` 新增 fork 语义）+ `api_sessions.py` fork 路由
-  （去掉 kimi 40911 拒绝，见 `docs/audit-bridge-api-matrix-20261121.md`）。
-- **工作量**：中；**前提**：SDK 需支持从指定 message 重新 resume——否则先降级为“复制到新会话全量重放”。
-- 同时评估 compact：T3 是“fork 出独立 query + resume 副本跑 /compact”，kimi 现 40911 可同路径实现。
-
-## E6 · ACP provider 通用层（向 T3 `packages/provider-acp*` 学）
-- **做什么**：把 E2“接新 CLI = 写一个 provider 文件”扩展成“ACP 协议适配器”：任意实现
-  Agent Client Protocol 的 agent（含 kimi `kimi acp`）都能作为后端挂进桥，不每家写死一个 `*_backend.py`。
-- **落点**：`bridge/provider/`（参考即将 DEPRECATED 的 `kimi_backend.py` ACP 实现）抽通用 ACP driver，
-  能力声明表（spawn/resume/steer/fork/subagent）决定端点暴露。
-- **工作量**：中-大；**前提**：E2 微内核先落地。
-
-## E7 · 原生会话并发守卫补全（T3 缺、cotyk 只有 kimi 有）
-- **做什么**：把 kimi 的 native_holder 锁检测 + 代理路由推广到 claude / codex：
-  claude 查 `~/.claude/projects/<cwd>/<sid>.jsonl` 活跃状态，codex 查
-  `~/.codex/sessions/**/rollout-*<tid>.jsonl` mtime 活性（`codex_backend.py:74-99` 已有辅助），
-  原生活跃时拒绝或代理，而不是盲目 `--resume` / `thread.resume`。
-- **落点**：`bridge/jsonl_store.py`（claude）、`bridge/codex_backend.py`；复用 `kimi_native_lock.py` 模式。
-- **工作量**：小-中；**前提**：无（T3 也没做，属两边共同缺口）。
-
 ## 明确不做
 - fork/克隆 T3 Code
 - 引入 LangGraph / Temporal
@@ -94,10 +61,6 @@
 - [x] 附带战果：Mac 审批卡死根因修复（settings env 加 ANTHROPIC_SMALL_FAST_MODEL=
       gemini-3.5-flash-lite，CLI 自读 settings 全进程生效，端到端 2/2）
 - [ ] E2 待 acpx 验证后评估
-- [ ] E4 原生会话导入（2026-12-18 立项，来自 T3 对比调研）
-- [ ] E5 fork/分支 + compact（kimi 现 40911）
-- [ ] E6 ACP provider 通用层
-- [ ] E7 原生会话并发守卫补全（claude/codex）
 - [ ] 待办小件见 `BACKLOG.md`（B1 /version 版本号脱节、B2 auto:kimi 网关 429）
 - [x] E3 立项 + 实施（2026-11-11）：`deck:/home/deck/.openclaw/workspace-yunxia-technician/scripts/handoff.py`，
       实测 create 生成含 git diff_stat 的交接件落盘 `~/.openclaw/handoffs/`
