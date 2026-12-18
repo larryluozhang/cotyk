@@ -46,7 +46,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **awaiting_merge（待人工批准 G1.5）**：`c21f5a89` FIX-TURN-OBS v1.7.9 已完成——attempt `27a906e7` completed 12:08，head `87965a1`（12:13），MR `448b2bdd` approved / G0+G1 passed / 53 项 kimi 单测通过；**卡在 G1.5 `g15_status=blocked`**：risk_report high（`dependencies`: pyproject.toml 被 `path_scope` 放行但触发 dependencies 高敏）+ 已自动续批（base 0c87a5f→a903dc0）→ 需在飞书二次批准卡点批；批准后合并 + §5 推送/重启/伞仓快照。前序 `a85fb5c7` 已 cancelled。
+- **已 merged（待收尾）**：`c21f5a89` FIX-TURN-OBS v1.7.9：MR `448b2bdd` 15:00 合并入 origin/main `76adcba`（G0/G1 passed，G1.5 二次批准已走 POST /api/v1/approve kind=g15_approval）；**任务 status 仍 blocked**；本地 `~/cotyk-bridge` 与 mac 本仓已 ff 到 76adcba 但**未重启 9102（仍在跑 1.7.8 代码）**；github push 失败（gh 未登录）。前序 `a85fb5c7` 已 cancelled。
 - **awaiting_merge**：`2482a0c9` Backlog 波次五 P3 Attempt 生命周期状态机（依赖 W4 + 影子期）。
 - **draft 待定**：`8476531d` 派单静默悬挂零可观测；`d87656c7` compact 独立 turn 语义（**实际已在桥 1.7.6 落地，状态没更新**）；`c8d2d61e` compact 进度提示；`2f178437` 短 attempt 携旧 head 复活；`abc7939d` 批2→合并原子性。（以上均 12-07/08 生成，已 stale，入场时先判断是关单还是重派）
 - 12-17 已 merged 一批：E2 收尾 B1-B3、/compact 超时误报根治、配置中心双后端实测、MEMOS-A/B/C/C2/FOLLOWUP、Unwalled P1 等（见账本）。
