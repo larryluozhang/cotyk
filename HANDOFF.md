@@ -46,7 +46,8 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **已 merged（待收尾）**：`c21f5a89` FIX-TURN-OBS v1.7.9：MR `448b2bdd` 15:00 合并入 origin/main `76adcba`；任务已翻 merged（走 awaiting_merge→merged 人工流转＋清 blocked_reason，因 baseline_sync_failed 把 blocked 留在任务上行）；本地 `~/cotyk-bridge` 与 mac 本仓已 ff 到 76adcba 但**未重启 9102（仍在跑 1.7.8 代码）**；github push 失败（gh 未登录）。G1.5 二次批准已走 POST /api/v1/approve kind=g15_approval（此前 g15_jobs 因 ladder_exhausted ABSTAIN）。前序 `a85fb5c7` 已 cancelled。
+- **已 merged 已生效**：`c21f5a89` FIX-TURN-OBS v1.7.9（origin/main `76adcba`）；9102 已重启（16:19，PID 45742），9557653c 工具调用+子代理调用实测恢复。另：workspaces 1.7.10 已由 `0304975 merge workspaces 0c87a5f` 合入（CHANGELOG `908a30f` 置顶）。
+- **running**：`30c1d3bd` FIX-SUBAGENT-TURNS v1.7.11（修 SDK `_subagent_ops` 内层事件类型/usage 解析 + 新增 `GET /sessions/{sid}/agents/{agent_id}/turns` 只读端点，codex@mac，attempt 2）。
 - **awaiting_merge**：`2482a0c9` Backlog 波次五 P3 Attempt 生命周期状态机（依赖 W4 + 影子期）。
 - **draft 待定**：`8476531d` 派单静默悬挂零可观测；`d87656c7` compact 独立 turn 语义（**实际已在桥 1.7.6 落地，状态没更新**）；`c8d2d61e` compact 进度提示；`2f178437` 短 attempt 携旧 head 复活；`abc7939d` 批2→合并原子性。（以上均 12-07/08 生成，已 stale，入场时先判断是关单还是重派）
 - 12-17 已 merged 一批：E2 收尾 B1-B3、/compact 超时误报根治、配置中心双后端实测、MEMOS-A/B/C/C2/FOLLOWUP、Unwalled P1 等（见账本）。
@@ -58,7 +59,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 1 | 桌面端新建会话误落到「调度任务区」：客户端「新建到」停留在调度任务态，请求带 `__agent_dispatch__` | **代码未修**（12-17 会话 f47efd1a） | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID`；修后发 1.1.27 |
 | 2 | 桥 BACKLOG B1：`/api/v1/version` 读 `bridge/__init__.py` 静态常量 1.0.0，应读 pyproject/包元数据 | 未修，9102 实测确认 | `~/cotyk-bridge` → 改后升 1.7.8 + 推 GitHub（只能从 mac 推）+ 重启 |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
-| 3b | 桥 kimi SDK 会话 9557653c 08:54 起 3 条 prompt 返回 200 但零输出（`_turn` 异常被吞、无日志无 audit）。修复 `c21f5a89` v1.7.9（失败审计+自愈+llm.retry/llm.failed+subagent.*）已 MR `448b2bdd` | 待 G1.5 二次批准 + 合并 + 推送重启 | `bridge/kimi_sdk_backend.py`；CHANGELOG 1.7.9；`tests/test_kimi_sdk_backend.py` |
+| 3b | 桥 kimi SDK 会话 9557653c 异常被吞 → v1.7.9 已修并重启生效。子代理只读对话面板（类 kimi-web）：后端 `30c1d3bd` v1.7.11 在途；**后续方向（方案 A）**：用户手建会话走原生 `:58627`、账本 worker 留 SDK（存量 24 个 SDK 会话保留 SDK，原生 2.9.0 读其 state.json 回 40401） | 在途 + 待立项方案 A | `bridge/api_interactions.py:253`；`api_sessions.py:535-625`；`kimi_native_proxy.py` |
 | 4 | `~/kimi-desktop` 本地落后 origin 4 提交 | 待 `git pull --rebase` | — |
 | 4b | `~/cotyk-bridge` 本地 HEAD 0c87a5f（v1.7.8，含 1.7.8 workspaces 改动）未推 origin/github | 待推 | 规则见 §5 |
 | 5 | 伞仓快照漂移：`~/cotyk/bridge` 残留已删的 memos_recall.py / docs/20261207-acp-memos-recall.md / tests/test_memos_recall.py；`~/cotyk/ledger` 残留 feishu_dispatch.py、docs/feishu-dispatch.service | 同步要用 `tar --delete` 等价方式（先清目录再 `git archive \| tar -x`） | `~/cotyk/scripts/SNAPSHOT-SYNC.txt` |
