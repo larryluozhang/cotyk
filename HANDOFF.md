@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-19 06:05 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-19 06:36 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -22,11 +22,11 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 | 组件 | 独立开发仓 | 本机位置 | 部署机 | 当前版本 |
 |---|---|---|---|---|
-| 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.16**（c20fe00） |
+| 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.17**（553b0d6） |
 | 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（uvicorn :9102） | 本机 launchd `com.cherrot.kimi-bridge`；146 systemd-user 多实例；零刻/beelink 亦有 | **v1.7.8**（本地 HEAD 0c87a5f，未推；`/api/v1/version` 仍报 1.0.0，BACKLOG B1） |
 | 客户端 桌面 | 同一仓 `kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop` | 用户 Mac 装机 | **v1.1.26**（ef382ba）★ 本地落后 origin 4 提交 |
 | 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.33(76)**（dc59ed9） |
-| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | `938ba381`（ledger **v0.12.16**），`.snapshot-versions` |
+| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.17**） |
 
 **其他仓 HANDOFF 索引**（各自独立会话 cwd 时，向上找不到本文件，看这里）：
 - `~/kimi-desktop`（macOS 客户端开发仓，origin=100.111.255.71 `git-repos/kimi-mobile-macos.git`，HEAD 1.1.26）：**开发正源**，无自行 HANDOFF，参考本文件 §1/§4。
@@ -46,8 +46,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **计划 `disp-df0af920`（codex@146，task-ledger）**：TRUSTED-ACCEPT `df664e8f`（可信 Acceptance 门禁 G-accept，验收测试不受 worker worktree 篡改）**running**（12-19 05:58 修复孤儿依赖边后释放）。合并后需补发 v0.12.17 + 146 重启 + 伞仓快照。
-- **近期已 merged**：`0b06732f` 预算追加（v0.12.15）、`5464591d` write_paths/forbidden_paths + prompt 只读告警（v0.12.16）、`c970914c` 手建会话原生优先 v1.7.12、`2482a0c9` P3 Attempt 生命周期状态机。
+- **近期已 merged**：`0b06732f` 预算追加（v0.12.15）、`5464591d` write_paths/forbidden_paths + prompt 只读告警（v0.12.16）、`df664e8f` 可信 Acceptance 门禁 G-accept（v0.12.17）、`c970914c` 手建会话原生优先 v1.7.12、`2482a0c9` P3 Attempt 生命周期状态机。第二批三单全部闭环。
 - **桥 `b19ee743` / `c970914c` 合并后**：本机 9102 若未 pull + 重启到 v1.7.12，需重启生效（`com.cherrot.kimi-bridge`）。
 - **draft 待定**：`8476531d` 派单静默悬挂零可观测；`d87656c7` compact 独立 turn 语义（**实际已在桥 1.7.6 落地，状态没更新**）；`c8d2d61e` compact 进度提示；`2f178437` 短 attempt 携旧 head 复活；`abc7939d` 批2→合并原子性。（以上均 12-07/08 生成，已 stale，入场时先判断是关单还是重派）
 
