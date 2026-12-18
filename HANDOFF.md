@@ -47,7 +47,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 ## 3. 此刻在途（账本）
 
 - **已 merged 已生效**：`c21f5a89` FIX-TURN-OBS v1.7.9（origin/main `76adcba`）；9102 已重启（16:19，PID 45742），9557653c 工具调用+子代理调用实测恢复。另：workspaces 1.7.10 已由 `0304975 merge workspaces 0c87a5f` 合入（CHANGELOG `908a30f` 置顶）。
-- **计划 `disp-42dd943b`（已批准启动，claude@mac）**：Stage1 `b19ee743` FIX-SUBAGENT-TURNS v1.7.11 **running**（修 SDK `_subagent_ops` 内层事件类型/usage 解析 + 新增 `GET /sessions/{sid}/agents/{agent_id}/turns` 只读端点）→ Stage2 `c970914c` NATIVE-FIRST-CREATE v1.7.12 **pending（deps `b19ee743` merged）**（方案 A：用户手建会话优先原生 `:58627` + 防双 ID 回落，worker/存量留 SDK；origin 新标 `bridge_native`；开关 `KIMI_NATIVE_FIRST_CREATE`）。旧直派 `30c1d3bd`（codex 429 空交付）/`babd8f59` 已 superseded。
+- **计划 `disp-42dd943b`（claude@mac）**：Stage1 `b19ee743` FIX-SUBAGENT-TURNS v1.7.11 已 **merged**（G1.5 委托代批 `md-12c1bac9`；本地 9102 尚未重启）；Stage2 `c970914c` NATIVE-FIRST-CREATE v1.7.12 **running**（方案 A：用户手建会话优先原生 `:58627` + 防双 ID 回落，worker/存量留 SDK；origin 新标 `bridge_native`；开关 `KIMI_NATIVE_FIRST_CREATE`）。两版合并后需 pull + 重启 9102。
 - **awaiting_merge**：`2482a0c9` Backlog 波次五 P3 Attempt 生命周期状态机（依赖 W4 + 影子期）。
 - **draft 待定**：`8476531d` 派单静默悬挂零可观测；`d87656c7` compact 独立 turn 语义（**实际已在桥 1.7.6 落地，状态没更新**）；`c8d2d61e` compact 进度提示；`2f178437` 短 attempt 携旧 head 复活；`abc7939d` 批2→合并原子性。（以上均 12-07/08 生成，已 stale，入场时先判断是关单还是重派）
 
