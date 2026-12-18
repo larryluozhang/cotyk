@@ -46,7 +46,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **running**：`c21f5a89` FIX-TURN-OBS：kimi SDK 后端 turn 失败可观测 + 进行中标志 + LLM 重试/子代理分窗口可见（v1.7.9，codex@mac，attempt `3ddfc380`，会话 `01a28732`，worktree `75a81920`）。前序 `a85fb5c7`（精简版合同）已 cancelled。
+- **awaiting_merge（待人工批准 G1.5）**：`c21f5a89` FIX-TURN-OBS v1.7.9 已完成——attempt `27a906e7` completed 12:08，head `87965a1`（12:13），MR `448b2bdd` approved / G0+G1 passed / 53 项 kimi 单测通过；**卡在 G1.5 `g15_status=blocked`**：risk_report high（`dependencies`: pyproject.toml 被 `path_scope` 放行但触发 dependencies 高敏）+ 已自动续批（base 0c87a5f→a903dc0）→ 需在飞书二次批准卡点批；批准后合并 + §5 推送/重启/伞仓快照。前序 `a85fb5c7` 已 cancelled。
 - **awaiting_merge**：`2482a0c9` Backlog 波次五 P3 Attempt 生命周期状态机（依赖 W4 + 影子期）。
 - **draft 待定**：`8476531d` 派单静默悬挂零可观测；`d87656c7` compact 独立 turn 语义（**实际已在桥 1.7.6 落地，状态没更新**）；`c8d2d61e` compact 进度提示；`2f178437` 短 attempt 携旧 head 复活；`abc7939d` 批2→合并原子性。（以上均 12-07/08 生成，已 stale，入场时先判断是关单还是重派）
 - 12-17 已 merged 一批：E2 收尾 B1-B3、/compact 超时误报根治、配置中心双后端实测、MEMOS-A/B/C/C2/FOLLOWUP、Unwalled P1 等（见账本）。
@@ -58,7 +58,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 1 | 桌面端新建会话误落到「调度任务区」：客户端「新建到」停留在调度任务态，请求带 `__agent_dispatch__` | **代码未修**（12-17 会话 f47efd1a） | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID`；修后发 1.1.27 |
 | 2 | 桥 BACKLOG B1：`/api/v1/version` 读 `bridge/__init__.py` 静态常量 1.0.0，应读 pyproject/包元数据 | 未修，9102 实测确认 | `~/cotyk-bridge` → 改后升 1.7.8 + 推 GitHub（只能从 mac 推）+ 重启 |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
-| 3b | 桥 kimi SDK 会话 9557653c 08:54 起 3 条 prompt 返回 200 但零输出（`_turn` 异常被吞、无日志无 audit；`wire_activity` 只有 size=0 running）。已发探测消息确认 11:01 桥重启后会话可正常回应 | 根因已定位，修复在 `c21f5a89` | `bridge/kimi_sdk_backend.py` `_turn`/`_SdkHandle.ensure`/`send` |
+| 3b | 桥 kimi SDK 会话 9557653c 08:54 起 3 条 prompt 返回 200 但零输出（`_turn` 异常被吞、无日志无 audit）。修复 `c21f5a89` v1.7.9（失败审计+自愈+llm.retry/llm.failed+subagent.*）已 MR `448b2bdd` | 待 G1.5 二次批准 + 合并 + 推送重启 | `bridge/kimi_sdk_backend.py`；CHANGELOG 1.7.9；`tests/test_kimi_sdk_backend.py` |
 | 4 | `~/kimi-desktop` 本地落后 origin 4 提交 | 待 `git pull --rebase` | — |
 | 4b | `~/cotyk-bridge` 本地 HEAD 0c87a5f（v1.7.8，含 1.7.8 workspaces 改动）未推 origin/github | 待推 | 规则见 §5 |
 | 5 | 伞仓快照漂移：`~/cotyk/bridge` 残留已删的 memos_recall.py / docs/20261207-acp-memos-recall.md / tests/test_memos_recall.py；`~/cotyk/ledger` 残留 feishu_dispatch.py、docs/feishu-dispatch.service | 同步要用 `tar --delete` 等价方式（先清目录再 `git archive \| tar -x`） | `~/cotyk/scripts/SNAPSHOT-SYNC.txt` |
