@@ -2671,7 +2671,8 @@ class PlanReassignBody(BaseModel):
     assigned_route: Optional[str] = None
     host: Optional[str] = None          # FIX-35：旧客户端发 host+agent，归一为 assigned_route
     agent: Optional[str] = None
-    repo: Optional[str] = None          # 目标主机上的仓库绝对路径；缺省取注册表默认路径
+    repo: Optional[str] = None          # 目标主机上的仓库绝对路径；缺省按仓库身份自动匹配
+    allow_repo_change: Optional[bool] = False  # 显式跨项目换仓需 true，否则默认 409
 
     def __init__(self, **kw):
         # FIX-ROUTE-ALIAS：安卓客户端发 host+backend（字段名 backend 非 agent），兼容双别名
@@ -2716,7 +2717,8 @@ def plan_node_reassign(prefix: str, node_prefix: str,
         handler = (plan_ops.reassign_node_runtime if runtime
                    else plan_ops.reassign_node)
         return handler(prefix, node_prefix, body.assigned_route, actor="app",
-                       db=_db_path(), repo=body.repo)
+                       db=_db_path(), repo=body.repo,
+                       allow_repo_change=bool(body.allow_repo_change))
     except plan_ops.PlanOpsError as e:
         raise HTTPException(status_code=e.code, detail=e.detail)
 
@@ -2737,7 +2739,9 @@ def plan_node_reassign_runtime(prefix: str, node_prefix: str,
     try:
         return plan_ops.reassign_node_runtime(prefix, node_prefix,
                                               body.assigned_route, actor="app",
-                                              db=_db_path(), repo=body.repo)
+                                              db=_db_path(), repo=body.repo,
+                                              allow_repo_change=bool(
+                                                  body.allow_repo_change))
     except plan_ops.PlanOpsError as e:
         raise HTTPException(status_code=e.code, detail=e.detail)
 

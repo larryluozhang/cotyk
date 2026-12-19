@@ -2,6 +2,32 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.12.18] - 2026-12-19
+
+**FIX-REASSIGN-REPO-TOLERANCE：跨机改派路由容错——同仓匹配 / 无同仓明确拒绝，
+禁止静默换仓（事故档 disp-8a8050ae，客户端只传 assigned_route 时服务端误取
+repos[host][0] 把仓库改到 Android 仓）。**
+
+- `ledger/plan_ops.py`：新增纯函数 `resolve_repo_for_route`——同主机改派保留原
+  repo（`same_host_kept`）；跨主机改派按仓库身份（basename / `kimi-mobile-app/
+  bridge` 子目录 / 归一化 origin remote）匹配目标机同仓（`matched_basename` /
+  `matched_remote`），零命中或多义命中抛 409 并列出候选，绝不回退
+  `repos[host][0]`；显式不同项目 repo 默认 409，`allow_repo_change=true` 放行
+  （`explicit_forced`）。废弃 `_default_repo_for_host` 静默默认逻辑。
+- `reassign_node` / `reassign_node_runtime`：仓库身份校验移至 `BEGIN IMMEDIATE`
+  前，失败时 `plan_nodes` / `tasks.contract` / `contract_hash` 零改动（原子回滚）；
+  `plan_node_reassigned` 审计事件补 `old_repo` / `new_repo` / `repo_resolution`。
+- `ledger/api.py`：`PlanReassignBody` 增 `allow_repo_change`（默认 False），
+  `/reassign` 与 `/reassign-runtime` 端点透传。
+- `ledger/plan_read.py`：已物化且带 `task_id` 的节点优先展示 `tasks.contract`
+  实际生效的 `repo` / `host` / `backend`（修复改派后界面仍显示旧仓库的漂移）。
+- `configure_run`（`/plans/{prefix}/schedule`）：`plans.assigned_route` 仅作展示
+  标签不影响派发，传 `assigned_route` 直接 400 引导使用节点改派接口，杜绝静默失效。
+- 测试：重写 `tests/test_reassign_repo.py`，覆盖同机保 repo、跨机无同仓 409 原子
+  回滚、basename / bridge 子目录映射、显式跨项目 repo 默认 409 与
+  `allow_repo_change` 放行审计、`plan_read` 改派后返回实际 repo、`/schedule` 防误导；
+  同步修正 `ledger/tests/test_plan_ops.py` 改派 / `configure_run` 用例。
+
 ## [v0.12.17] - 2026-12-19
 
 **TRUSTED-ACCEPT：可信 Acceptance 门禁（G-accept），验收测试不受 worker worktree 篡改。**

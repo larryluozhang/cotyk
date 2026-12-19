@@ -240,8 +240,10 @@ class ReassignTest(unittest.TestCase):
                                "judge": "g0+g1", "gates": ["G0", "G1"],
                                "repo": "/tmp/repo", "branch_base": "main",
                                "g0_command": "true"}}])
-        r = plan_ops.reassign_node("PRS", "stage-b", "deck:kimi", db=db)
-        self.assertEqual(r["assigned_route"], "deck:kimi")
+        # FIX-REASSIGN-REPO-TOLERANCE：跨主机改派缺同仓候选会 409——本用例
+        # 验证路由合法性，改用同主机换 backend（保留原 repo）。
+        r = plan_ops.reassign_node("PRS", "stage-b", "146:claude", db=db)
+        self.assertEqual(r["assigned_route"], "146:claude")
         with self.assertRaises(plan_ops.PlanOpsError) as ctx:
             plan_ops.reassign_node("PRS", "stage-a", "gpu:claude", db=db)
         self.assertEqual(ctx.exception.code, 400)
@@ -269,14 +271,17 @@ class ConfigureRunTest(unittest.TestCase):
             plan_ops.configure_run("PCFG", run_mode="whenever", db=db)
         with self.assertRaises(plan_ops.PlanOpsError):
             plan_ops.configure_run("PCFG", run_at="tomorrow", db=db)
-        with self.assertRaises(plan_ops.PlanOpsError):
-            plan_ops.configure_run("PCFG", assigned_route="cloud:claude",
-                                   db=db)
+        # FIX-REASSIGN-REPO-TOLERANCE（#4）：/schedule 不接受 assigned_route——
+        # plans.assigned_route 仅作展示标签，不影响派发，直接 400 引导用节点
+        # 改派接口，杜绝"以为改了实际没改"的静默失效。
+        for bad_route in ("cloud:claude", "146:codex"):
+            with self.assertRaises(plan_ops.PlanOpsError) as ctx:
+                plan_ops.configure_run("PCFG", assigned_route=bad_route,
+                                       db=db)
+            self.assertEqual(ctx.exception.code, 400)
         r = plan_ops.configure_run("PCFG", run_mode="scheduled",
-                                   run_at="free_window",
-                                   assigned_route="146:codex", db=db)
+                                   run_at="free_window", db=db)
         self.assertEqual(r["run_at"], "free_window")
-        self.assertEqual(r["assigned_route"], "146:codex")
 
     def test_migration_idempotent(self):
         db, _ = make_materialized(self.tmp, plan_id="PMIG")

@@ -23,8 +23,11 @@ completed；本计划内部 stage 依赖由节点调度在运行期管理，不�
 """
 from __future__ import annotations
 
+import os
 import json
+import re
 import sqlite3
+import subprocess
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -111,30 +114,170 @@ def _load_registry(registry_path: str | Path | None) -> dict:
         return {}
 
 
-def _default_repo_for_host(registry: dict, host: str) -> str | None:
-    """目标主机注册表路径（repos[host][0]）；缺省 None = 保持原 repo。"""
-    repos = registry.get("repos") or {}
-    host_repos = repos.get(host) or []
-    return host_repos[0] if host_repos else None
+def _repo_remote_name(repo: str) -> str | None:
+    """读取仓库 origin remote 并归一化（去 .git、协议/用户前缀）；失败返回 None。
+
+    归一化规则：git@host:path → ssh://git@host/path → https://host/path
+    统一为小写 host/path（路径中首个 ':' 视为 scp 分隔符）。
+    供 remote 身份精确匹配（repos.remotes / repo_aliases 未来映射的降级前基）。
+    """
+    try:
+        out = subprocess.run(
+            ["git", "-C", repo, "remote", "get-url", "origin"],
+            capture_output=True, text=True, timeout=5)
+    except Exception:
+        return None
+    url = (out.stdout or "").strip() if out.returncode == 0 else ""
+    if not url:
+        return None
+    url = url.rstrip("/")
+    if url.endswith(".git"):
+        url = url[:-4]
+    url = re.sub(r"^[a-zA-Z]+://", "", url)  # https:// / ssh:// / git://
+    url = re.sub(r"^[^@]+@", "", url)        # user@
+    if ":" in url:
+        url = url.replace(":", "/", 1)        # scp: git@h:p → h/p
+    return url.lower()
+
+
+def _mapped_to_orig(candidate: str, orig: str) -> str | None:
+    """candidate 在目标主机上对应原仓库 orig 的路径；不同仓库返回 None。
+
+    匹配规则：取 candidate 的 basename，在 orig 的路径分量里找最后一个同名
+    分量，其后缀（如 .../bridge 子目录）拼回 candidate——实现同 basename 直配
+    与 `kimi-mobile-app/bridge` 子目录匹配两类场景。
+    """
+    cand = (candidate or "").rstrip("/")
+    orig_parts = [p for p in (orig or "").split("/") if p]
+    cand_base = os.path.basename(cand)
+    if not cand_base:
+        return None
+    idx = None
+    for i in range(len(orig_parts) - 1, -1, -1):
+        if os.path.basename(orig_parts[i]) == cand_base:
+            idx = i
+            break
+    if idx is None:
+        return None
+    suffix = orig_parts[idx + 1:]
+    return cand + ("/" + "/".join(suffix) if suffix else "")
+
+
+def _repos_same_project(a: str | None, b: str | None) -> bool:
+    """两个仓库是否同一项目：basename 相等，或一方是另一方的子目录（bridge），
+    或归一化 origin remote 相等。任一命中即视为同仓。"""
+    a = (a or "").rstrip("/")
+    b = (b or "").rstrip("/")
+    if not a or not b:
+        return False
+    if os.path.basename(a) == os.path.basename(b):
+        return True
+    if _mapped_to_orig(b, a) is not None or _mapped_to_orig(a, b) is not None:
+        return True
+    ra, rb = _repo_remote_name(a), _repo_remote_name(b)
+    if ra and rb and ra == rb:
+        return True
+    return False
+
+
+def _match_candidate_repos(orig_repo: str, candidates: list) -> list[tuple[str, str]]:
+    """在目标主机候选仓库里按仓库身份找同仓，返回去重 [(candidate, mapped)]。
+
+    - 先按 basename/子目录身份匹配（_mapped_to_orig）；
+    - 若有多义命中，尝试用归一化 remote 收敛到唯一同仓。
+    """
+    matched: list[tuple[str, str]] = []
+    seen = set()
+    for c in candidates:
+        mapped = _mapped_to_orig(c, orig_repo)
+        if mapped and mapped not in seen:
+            matched.append((c, mapped))
+            seen.add(mapped)
+    if len(matched) > 1:
+        orig_remote = _repo_remote_name(orig_repo)
+        if orig_remote:
+            narrowed = []
+            for c, mapped in matched:
+                c_remote = _repo_remote_name(c)
+                if c_remote == orig_remote:
+                    narrowed.append((c, mapped))
+            if narrowed:
+                matched = narrowed
+    return matched
+
+
+def resolve_repo_for_route(contract: dict, assigned_route: str,
+                           registry: dict | None,
+                           repo: str | None = None,
+                           allow_repo_change: bool = False) -> dict:
+    """FIX-REASSIGN-REPO-TOLERANCE：路由解析时仓库身份解析（纯函数，可单测）。
+
+    返回 {host, backend, repo, repo_resolution, repo_mapped_from, repo_mapped_to}。
+    - 同主机改派（仅换 backend）：repo 保持原值（same_host_kept）。
+    - 跨主机且未显式 repo：按仓库身份在目标机 repos 中匹配同仓
+      （matched_basename / matched_remote）；零命中或多义命中抛 409。
+      绝不回退到 repos[host][0]，不写库（调用方在 BEGIN 前完成校验）。
+    - 显式 repo：同项目 → explicit；跨项目默认 409，仅 allow_repo_change=true
+      放行（explicit_forced）。
+    """
+    h, _, b = assigned_route.partition(":")
+    registry = registry or {}
+    repos_by_host = registry.get("repos") or {}
+    orig_host = contract.get("host")
+    orig_repo = contract.get("repo")
+
+    if repo:
+        if orig_repo and not _repos_same_project(orig_repo, repo):
+            if not allow_repo_change:
+                raise PlanOpsError(
+                    f"目标仓库与原仓库身份不一致（原：{orig_repo}，显式：{repo}）；"
+                    f"如确需跨项目换仓，请显式传 allow_repo_change=true", 409)
+            return {"host": h, "backend": b, "repo": repo,
+                    "repo_resolution": "explicit_forced",
+                    "repo_mapped_from": orig_repo, "repo_mapped_to": repo}
+        return {"host": h, "backend": b, "repo": repo,
+                "repo_resolution": "explicit",
+                "repo_mapped_from": orig_repo, "repo_mapped_to": repo}
+
+    if orig_host == h:
+        return {"host": h, "backend": b, "repo": orig_repo,
+                "repo_resolution": "same_host_kept",
+                "repo_mapped_from": orig_repo, "repo_mapped_to": orig_repo}
+
+    if not orig_repo:
+        raise PlanOpsError(
+            f"原合同无 repo，跨主机改派无法匹配目标仓库；请显式指定目标机 repo 路径",
+            409)
+    candidates = repos_by_host.get(h) or []
+    matched = _match_candidate_repos(orig_repo, candidates)
+    if not matched:
+        raise PlanOpsError(
+            f"目标主机 {h} 未登记与 {orig_repo} 匹配的仓库"
+            f"（候选：{candidates}），请显式指定目标机 repo 路径", 409)
+    if len(matched) > 1:
+        raise PlanOpsError(
+            f"目标主机 {h} 有多个与 {orig_repo} 匹配的仓库"
+            f"（候选：{[m[0] for m in matched]}），请显式指定目标机 repo 路径",
+            409)
+    cand, mapped = matched[0]
+    return {"host": h, "backend": b, "repo": mapped,
+            "repo_resolution": "matched_basename",
+            "repo_mapped_from": orig_repo, "repo_mapped_to": mapped}
 
 
 def _sync_contract_to_route(contract: dict, assigned_route: str,
                             registry: dict | None,
-                            repo: str | None = None) -> dict:
-    """REASSIGN-CONSISTENCY：route 解析后同步 contract——host/backend 必改，
-    repo 按目标主机注册表路径联动（registry 无该主机条目时保持原值，
-    由 preflight 的环境校验兜底）。显式 repo 优先于注册表默认路径——
-    注册表只记各主机第一个仓库，跨主机改派多仓库任务会被改错仓库
-    （2026-12-05 三单实证）。"""
-    h, _, b = assigned_route.partition(":")
-    contract["host"], contract["backend"] = h, b
-    if repo:
-        contract["repo"] = repo
-        return contract
-    registry = registry or {}
-    default_repo = _default_repo_for_host(registry, h)
-    if default_repo:
-        contract["repo"] = default_repo
+                            repo: str | None = None,
+                            allow_repo_change: bool = False) -> dict:
+    """REASSIGN-CONSISTENCY 兼容薄封装：委托 resolve_repo_for_route 后整组写回。
+
+    跨主机改派缺同仓候选时抛 PlanOpsError（409），绝不静默取 repos[host][0]。
+    """
+    res = resolve_repo_for_route(contract, assigned_route, registry,
+                                 repo=repo, allow_repo_change=allow_repo_change)
+    contract["host"] = res["host"]
+    contract["backend"] = res["backend"]
+    contract["repo"] = res["repo"]
     return contract
 
 
@@ -381,7 +524,12 @@ def start_plan(prefix: str, actor: str = "app", db: str | Path = DEFAULT_DB,
 def configure_run(prefix: str, run_mode: str | None = None,
                   run_at: str | None = None, assigned_route: str | None = None,
                   actor: str = "app", db: str | Path = DEFAULT_DB) -> dict:
-    """发布/停放配置：run_mode / run_at / assigned_route（未启动才可改）。"""
+    """发布/停放配置：run_mode / run_at（未启动才可改）。
+
+    FIX-REASSIGN-REPO-TOLERANCE（#4）：plans.assigned_route 仅作展示标签，
+    start_plan/派发均不读它，属误导性死配置——/schedule 传 assigned_route
+    直接 400 引导使用节点改派接口，杜绝"以为改了实际没改"的静默失效。
+    """
     if run_mode is not None and run_mode not in plan_layer.RUN_MODES:
         raise PlanOpsError(
             f"run_mode 非法: {run_mode!r}（合法：{plan_layer.RUN_MODES}）", 400)
@@ -391,7 +539,11 @@ def configure_run(prefix: str, run_mode: str | None = None,
         except ValueError:
             raise PlanOpsError(
                 'run_at 须为 ISO 时间或 "free_window"', 400) from None
-    _validate_route(assigned_route)
+    if assigned_route is not None:
+        raise PlanOpsError(
+            "/schedule 不接受 assigned_route（plans.assigned_route 仅作展示"
+            "标签，不影响派发）；请用节点改派 POST /plans/{prefix}/nodes/"
+            "{node}/reassign", 400)
     conn = _connect(db)
     try:
         row = _resolve_plan(conn, prefix)
@@ -408,9 +560,6 @@ def configure_run(prefix: str, run_mode: str | None = None,
         if run_at is not None:
             updates.append("run_at=?")
             args.append(run_at)
-        if assigned_route is not None:
-            updates.append("assigned_route=?")
-            args.append(assigned_route)
         if updates:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -419,7 +568,7 @@ def configure_run(prefix: str, run_mode: str | None = None,
                     " AND revision=?", (*args, plan_id, revision))
                 _event(conn, plan_id, "plan_run_configured", actor,
                        {"revision": revision, "run_mode": run_mode,
-                        "run_at": run_at, "assigned_route": assigned_route})
+                        "run_at": run_at})
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
@@ -446,13 +595,14 @@ def _validate_repo(repo: str | None) -> None:
 def reassign_node(plan_prefix: str, node_prefix: str, assigned_route: str,
                   actor: str = "app", db: str | Path = DEFAULT_DB,
                   registry_path: str | Path | None = None,
-                  repo: str | None = None) -> dict:
+                  repo: str | None = None,
+                  allow_repo_change: bool = False) -> dict:
     """改派：未启动节点的 assigned_route 可改（合法 host:backend 枚举校验）。
 
     REASSIGN-CONSISTENCY（2026-11-24 事故档）：合同联动升级为整组一致写——
-    host/backend/repo 同事务同步（repo 取目标主机注册表默认路径），
-    杜绝"路由指向 mac 而 repo 保持 146 本地路径"的错位。
-    repo 显式给定时刻意覆盖注册表默认路径。
+    host/backend/repo 同事务同步。FIX-REASSIGN-REPO-TOLERANCE：跨主机改派
+    不再静默取 repos[host][0]，按仓库身份匹配同仓，零/多义命中抛 409，
+    校验在 BEGIN IMMEDIATE 前完成，失败零副作用。
     """
     _validate_route(assigned_route)
     _validate_repo(repo)
@@ -483,6 +633,19 @@ def reassign_node(plan_prefix: str, node_prefix: str, assigned_route: str,
         if node["status"] in ("running", "completed"):
             raise PlanOpsError(
                 f"节点状态为 {node['status']}，不可改派", 409)
+        # FIX-REASSIGN-REPO-TOLERANCE：路由/仓库解析放在写事务之前——
+        # 仓库身份校验失败时不得改 plan_nodes / tasks.contract / contract_hash。
+        tid = node["task_id"]
+        orig_contract: dict = {}
+        if tid:
+            _r = conn.execute(
+                "SELECT contract FROM tasks WHERE task_id=?",
+                (tid,)).fetchone()
+            if _r is not None:
+                orig_contract = json.loads(_r["contract"] or "{}")
+        resolved = resolve_repo_for_route(
+            orig_contract, assigned_route, registry,
+            repo=repo, allow_repo_change=allow_repo_change)
         conn.execute("BEGIN IMMEDIATE")
         try:
             conn.execute(
@@ -493,15 +656,15 @@ def reassign_node(plan_prefix: str, node_prefix: str, assigned_route: str,
             # （2026-11-19 用户改派 kimi 仍被 codex 调度实证）。
             # REASSIGN-CONSISTENCY：仅 draft/pending 可改（已派发须走运行期
             # 流程），且 host/backend/repo 整组一致写。
-            tid = node["task_id"]
             if tid:
                 r = conn.execute(
                     "SELECT contract, status FROM tasks WHERE task_id=?",
                     (tid,)).fetchone()
                 if r is not None and r["status"] in ("draft", "pending"):
                     c = json.loads(r["contract"] or "{}")
-                    c = _sync_contract_to_route(c, assigned_route, registry,
-                                                repo)
+                    c["host"] = resolved["host"]
+                    c["backend"] = resolved["backend"]
+                    c["repo"] = resolved["repo"]
                     text = json.dumps(c, ensure_ascii=False)
                     conn.execute(
                         "UPDATE tasks SET contract=?, contract_hash=?,"
@@ -509,7 +672,10 @@ def reassign_node(plan_prefix: str, node_prefix: str, assigned_route: str,
                         (text, _contract_hash(text), _now(), tid))
             _event(conn, plan_id, "plan_node_reassigned", actor,
                    {"revision": revision, "node_id": node["node_id"],
-                    "assigned_route": assigned_route})
+                    "assigned_route": assigned_route,
+                    "old_repo": resolved["repo_mapped_from"],
+                    "new_repo": resolved["repo_mapped_to"],
+                    "repo_resolution": resolved["repo_resolution"]})
             conn.execute("COMMIT")
         except BaseException:
             conn.execute("ROLLBACK")
@@ -603,11 +769,14 @@ def reassign_node_runtime(plan_prefix: str, node_prefix: str,
                           assigned_route: str, actor: str = "app",
                           db: str | Path = DEFAULT_DB,
                           registry_path: str | Path | None = None,
-                          repo: str | None = None) -> dict:
+                          repo: str | None = None,
+                          allow_repo_change: bool = False) -> dict:
     """REASSIGN-CONSISTENCY：运行期改派——已启动计划内 pending/running 节点
     的正规改派入口（事故档 manual-reassign-unknown-binding 修法3）。
 
-    repo 显式给定时刻意覆盖注册表默认路径。
+    FIX-REASSIGN-REPO-TOLERANCE：仓库身份解析在 BEGIN IMMEDIATE 之前完成，
+    跨主机缺同仓候选抛 409 时事务整体未开，plan_nodes / tasks.contract /
+    contract_hash 零改动；allow_repo_change=true 显式换仓放行并审计留痕。
 
     静态期 reassign_node 对 started 计划 409，owner 只能手改 DB 合同走野路子，
     造成 host/backend/repo 错位 + UNKNOWN 孤儿绑定双重损坏（2026-11-24）。
@@ -654,21 +823,34 @@ def reassign_node_runtime(plan_prefix: str, node_prefix: str,
                     "node_id": node["node_id"], "title": node["title"],
                     "assigned_route": assigned_route, "runtime": True,
                     "idempotent_noop": True}
+        # FIX-REASSIGN-REPO-TOLERANCE：路由/仓库解析放在写事务之前——仓库身份
+        # 校验失败时不改 plan_nodes / tasks.contract / contract_hash 任一字段。
+        tid = node["task_id"]
+        orig_contract: dict = {}
+        if tid:
+            _r = conn.execute(
+                "SELECT contract FROM tasks WHERE task_id=?",
+                (tid,)).fetchone()
+            if _r is not None:
+                orig_contract = json.loads(_r["contract"] or "{}")
+        resolved = resolve_repo_for_route(
+            orig_contract, assigned_route, registry,
+            repo=repo, allow_repo_change=allow_repo_change)
         conn.execute("BEGIN IMMEDIATE")
         try:
             conn.execute(
                 "UPDATE plan_nodes SET assigned_route=?, status='ready',"
                 " updated_at=? WHERE node_id=?",
                 (assigned_route, _now(), node["node_id"]))
-            tid = node["task_id"]
             if tid:
                 r = conn.execute(
                     "SELECT contract FROM tasks WHERE task_id=?",
                     (tid,)).fetchone()
                 if r is not None:
                     c = json.loads(r["contract"] or "{}")
-                    c = _sync_contract_to_route(c, assigned_route, registry,
-                                                repo)
+                    c["host"] = resolved["host"]
+                    c["backend"] = resolved["backend"]
+                    c["repo"] = resolved["repo"]
                     text = json.dumps(c, ensure_ascii=False)
                     conn.execute(
                         "UPDATE tasks SET contract=?, contract_hash=?,"
@@ -680,7 +862,10 @@ def reassign_node_runtime(plan_prefix: str, node_prefix: str,
             _event(conn, plan_id, "plan_node_reassigned", actor,
                    {"revision": revision, "node_id": node["node_id"],
                     "assigned_route": assigned_route, "runtime": True,
-                    "binding_released": released})
+                    "binding_released": released,
+                    "old_repo": resolved["repo_mapped_from"],
+                    "new_repo": resolved["repo_mapped_to"],
+                    "repo_resolution": resolved["repo_resolution"]})
             conn.execute("COMMIT")
         except BaseException:
             conn.execute("ROLLBACK")

@@ -137,9 +137,22 @@ def _build_plan_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
         node_row = node_rows.get(key)
         backend = stage.get("backend") or ""
         host = stage.get("host") or ""
+        repo = _stage_repo(stage, defaults)
         if task is not None:
             node_status = _TASK_NODE_STATUS.get(task["status"], "pending")
             task_id = task["task_id"]
+            # FIX-REASSIGN-REPO-TOLERANCE（#3）：已物化节点优先展示
+            # tasks.contract 中实际生效的 repo/host/backend——改派后 stage
+            # 值已漂移，客户端必须看到工人实际执行的仓库，而非原始 stage。
+            _c = {}
+            if task["contract"]:
+                _c = json.loads(task["contract"])
+            if _c.get("repo"):
+                repo = _c["repo"]
+            if _c.get("host"):
+                host = _c["host"]
+            if _c.get("backend"):
+                backend = _c["backend"]
         elif node_row is not None:
             node_status = node_row["status"]
             task_id = node_row["task_id"] or ""
@@ -154,7 +167,7 @@ def _build_plan_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
             host, backend = route.split(":", 1)
         runtime = {
             "key": key, "backend": backend, "host": host,
-            "repo": _stage_repo(stage, defaults),
+            "repo": repo,
             "allowed_paths": stage.get("allowed_paths") or [],
             "status": node_status,
         }
