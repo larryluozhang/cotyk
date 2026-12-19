@@ -28,26 +28,20 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.33(76)**（dc59ed9） |
 | 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.17**） |
 
-**其他仓 HANDOFF 索引**（各自独立会话 cwd 时，向上找不到本文件，看这里）：
-- `~/kimi-desktop`（macOS 客户端开发仓，origin=100.111.255.71 `git-repos/kimi-mobile-macos.git`，HEAD 1.1.27）：**开发正源**，无自行 HANDOFF，参考本文件 §1/§4。
-- `~/kimi-mobile-app`（Android 客户端开发仓，github `kimi-mobile-android`，HEAD 1.1.33(76)）：**开发正源**，无自行 HANDOFF，参考本文件。
-- `~/kimi-ios`（iOS 客户端开发仓，origin=100.111.255.71 `git-repos/kimi-mobile-ios.git`，1.1.10）：独立，参考本文件。
-- `~/cotyk-bridge`（桥开发仓，github `cotyk-bridge`，1.7.13）：**开发正源**，无 HANDOFF，坑见本文件 §7。
-- `~/cotyk-registry`（联邦目录服务，github `cotyk-registry`）。
-- `~/task-ledger`（服务端本机工作副本；**部署正源在 146** 的 `~/task-ledger`，本机 HEAD 可能落后）。
-- `~/design-system`（UI 视觉规范，`~/design-system/UI-视觉规范-v1.0.md`）。
-- **伞仓 `~/cotyk/macos|android|ios` 是旧快照**（macos 1.1.24 / android 1.1.27 / ios 旧），落后于三个客户端仓，别当开发源——客户端改动在独立仓做，伞仓只按发版同步。其他项目（browserd、dianxiaoxia-dev、kblite、merchant-desktop、pptm 等）与 COTYK 无关，不在此索引。
+**其他仓索引**（各自无 HANDOFF，看本文件）：
+- 开发正源：`~/kimi-desktop`（macOS 1.1.27）、`~/kimi-mobile-app`（Android 1.1.33）、`~/kimi-ios`（1.1.10）、`~/cotyk-bridge`（1.7.13）。
+- 服务端部署正源在 **146** `~/task-ledger`（本机 `~/task-ledger` 可能落后）；联邦目录 `~/cotyk-registry`（:9400）；UI 规范 `~/design-system/UI-视觉规范-v1.0.md`。
+- 伞仓 `macos|android|ios` 仅为发版只读快照，勿当开发源；无关项目（browserd、dianxiaoxia-dev 等）不在此索引。
 
 ## 2. 架构一句话
 
-- **task-ledger**：账本（SQLite `~/task-ledger/data/task-ledger.db`，realms 另见 `data/realms/<realm>/`）+ 调度器（systemd-user `task-ledger-scheduler.service` 自动派单/监控/门禁/重试/合并门禁，`-family` 为 family realm）+ inbox API（:9300 admin 管理台）+ g15 异步评审 worker。
-- **cotyk-bridge**：把各机 CLI（kimi/claude/codex）包装成统一 HTTP/WS API；E1 worktree 闭环：分支 `bridge/<wsid>`，`GET /sessions/{id}/worktree`、`POST .../worktree:close {force,push}`，close 默认拒拆 dirty 或未汇流提交。桥自己的 worktree 在 `~/.kimi-bridge/worktrees/<wsid>`。另有 `cotyk-registry`（:9400 联邦目录，146）。
-- **客户端**：Android(Kotlin) / macOS Compose / iOS SwiftUI。`android/ macos/ ios/` 在伞仓里直接开发；`ledger/ bridge/` 只是快照。
+- **task-ledger**：SQLite 账本 + 调度器（`task-ledger-scheduler.service`，`-family` 独立 realm）+ inbox API（:9300）+ g15 评审 worker。
+- **cotyk-bridge**：统一包装各机 CLI（kimi/claude/codex）为 HTTP/WS API；E1 worktree 闭环（分支 `bridge/<wsid>`，`worktree:close` 拒拆 dirty/未汇流提交），worktree 在 `~/.kimi-bridge/worktrees/`。
+- **客户端**：Android / macOS Compose / iOS SwiftUI（独立仓开发，伞仓只读快照）。
 
 ## 3. 此刻在途（账本）
 
-- **近期已 merged**：`0b06732f` 预算追加（v0.12.15）、`5464591d` write_paths/forbidden_paths + prompt 只读告警（v0.12.16）、`df664e8f` 可信 Acceptance 门禁 G-accept（v0.12.17）、`c970914c` 手建会话原生优先 v1.7.12、`2482a0c9` P3 Attempt 生命周期状态机。第二批三单全部闭环。
-- **draft 待定**：`8476531d` 派单静默悬挂零可观测；`d87656c7` compact 独立 turn 语义（**实际已在桥 1.7.6 落地，状态没更新**）；`c8d2d61e` compact 进度提示；`2f178437` 短 attempt 携旧 head 复活；`abc7939d` 批2→合并原子性。（以上均 12-07/08 生成，已 stale，入场时先判断是关单还是重派）
+- **stale draft（12-07/08，入场先判关单或重派）**：`8476531d` 派单悬挂可观测；`d87656c7` compact 独立 turn（桥 1.7.6 已落地待关单）；`c8d2d61e` compact 进度提示；`2f178437` 旧 head 复活；`abc7939d` 批2原子性。
 
 ## 4. 已知问题 / 下一步（按优先级）
 
