@@ -24,12 +24,12 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 |---|---|---|---|---|
 | 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.17**（553b0d6） |
 | 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（uvicorn :9102） | 本机 launchd `com.cherrot.kimi-bridge`；146 systemd-user 多实例；零刻/beelink 亦有 | **v1.7.12**（`88efee8`，B1 版本号已修并推 GitHub；`/api/v1/version`=1.7.12 实测生效） |
-| 客户端 桌面 | 同一仓 `kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop` | 用户 Mac 装机 | **v1.1.27**（`da115c5`，子代理面板已合并，待打 DMG） |
-| 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.33(76)**（dc59ed9） |
+| 客户端 桌面 | 同一仓 `kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop` | 用户 Mac 装机 | **v1.1.27**（`da115c5`，已发 DMG，sha256=548e7b94…，含新建工作区入口+子代理面板） |
+| 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.34(77)**（df03a91，已发 APK，sha256=5343af75…，含新建工作区入口） |
 | 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.17**） |
 
 **其他仓索引**（各自无 HANDOFF，看本文件）：
-- 开发正源：`~/kimi-desktop`（macOS 1.1.27）、`~/kimi-mobile-app`（Android 1.1.33）、`~/kimi-ios`（1.1.10）、`~/cotyk-bridge`（1.7.13）。
+- 开发正源：`~/kimi-desktop`（macOS 1.1.27）、`~/kimi-mobile-app`（Android 1.1.34）、`~/kimi-ios`（1.1.10）、`~/cotyk-bridge`（1.7.13）。
 - 服务端部署正源在 **146** `~/task-ledger`（本机 `~/task-ledger` 可能落后）；联邦目录 `~/cotyk-registry`（:9400）；UI 规范 `~/design-system/UI-视觉规范-v1.0.md`。
 - 伞仓 `macos|android|ios` 仅为发版只读快照，勿当开发源；无关项目（browserd、dianxiaoxia-dev 等）不在此索引。
 
@@ -49,12 +49,12 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 |---|---|---|---|
 | 1 | 桌面端新建会话误落到「调度任务区」：客户端「新建到」停留在调度任务态，请求带 `__agent_dispatch__` | **代码未修**（12-17 会话 f47efd1a） | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID`；修后发 1.1.27 |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
-| 3b | 桌面端子代理面板 `disp-8a8050ae`（S1 `18a5589e` + S2 `3846b046` → **v1.1.27 已 merged**） | 待 `clean packageDmg` 发版并实机视觉核验；Android/iOS 子代理 UI 未排期 | `~/kimi-desktop` `SubagentUi.kt` / `SubagentSessionStore.kt` |
+| 3b | 桌面端子代理面板 `disp-8a8050ae`（S1 `18a5589e` + S2 `3846b046` → **v1.1.27 已 merged 且已发版**） | 待实机视觉核验；Android/iOS 子代理 UI 未排期 | `~/kimi-desktop` `SubagentUi.kt` / `SubagentSessionStore.kt` |
 | 3f | **产品化整改**：桥 `codex_backend.py` 的 `_offpeak_model` / `_available_offpeak_model` / `list_models` 写死了个人 `auto:146codex` 路由组、周末促销时段与 FreeLLMAPI `/models` 探测，须改为通用可配置模型策略（默认跟随 CLI/桥配置 `default_model`，环境路由规则外置配置，模型不可用走通用错误与重试，不绑私有网关） | 已立计划 `disp-5b2f2f9a` Rev1（固定 `mac:claude`，待 owner 启动）；全局红线已入 `~/AGENTS.md` §10 | `cotyk-bridge/bridge/codex_backend.py:35-90, 216, 700` |
 | 3e | 账本 `BridgeClient.send_prompt` 未把合同 `model` 传给桥（仅校验额度，resume 时丢模型）；mac codex 周末/夜间曾盲发已下线 `auto:146codex` | 桥侧已修 v1.7.13 并重启 9101；**账本 `send_prompt` 丢 model 待修** | `task-ledger/ledger/bridge_client.py:73` |
 | 3d | 账本跨机改派静默换仓容错修复 `disp-30c8e2b5` Rev1（同仓匹配/无同仓 409 拒绝、废除 `repos[host][0]` 兜底、修正 `test_reassign_repo.py` 错误断言、修 `plan_read` 仓库展示漂移） | `awaiting_approval`/`manual`，固定 `mac:codex` + `/Users/cherrot/task-ledger`，待 owner 启动 | `ledger/plan_ops.py:121`、`ledger/plan_read.py:149` |
 | 3c | 桥重启致孤儿 turn 静默中断（如 9557653c 在 06:35 随 9102 重启断流）：重启后内存 busy 丢失，无失败提示 | 待修：启动时扫描中断 turn 并补发 `turn.upsert failed`/审计事件；客户端同步渲染 `llm.failed`/`turn.upsert failed`（桌面 `WsClient.kt` 目前忽略） | `bridge/kimi_sdk_backend.py`；`kimi-desktop/WsClient.kt` |
-| 4 | `~/kimi-desktop` 本地落后 origin 4 提交 | 待 `git pull --rebase` | — |
+| 4 | （已清）`~/kimi-desktop` 与 origin/main 同步（da115c5） | — | — |
 | 5 | 伞仓快照漂移：`~/cotyk/bridge` 残留已删的 memos_recall.py / docs/20261207-acp-memos-recall.md / tests/test_memos_recall.py；`~/cotyk/ledger` 残留 feishu_dispatch.py、docs/feishu-dispatch.service | 同步要用 `tar --delete` 等价方式（先清目录再 `git archive \| tar -x`） | `~/cotyk/scripts/SNAPSHOT-SYNC.txt` |
 | 6 | 146 上 `cotyk-bridge-t-key-heartbeat.service`（ExecStart=`/tmp/tmpmaz8x0ct/d/bridge-heartbeat.py`，11-23 创建）failed/auto-restart、`cotyk-bridge-t-idem-heartbeat.service` 在跑——都是 `/tmp` 临时测试残留，脚本已不存在；本机有对应 launchd `ai.cotyk.*` 两枚 | 待用户确认后清理 | `systemctl --user disable --now cotyk-bridge-t-key-heartbeat cotyk-bridge-t-idem-heartbeat`；本机 `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/ai.cotyk.*.plist` |
 | 7 | 账本 `d87656c7` 状态应更新（已落地） | 待办 | 账本 API |
