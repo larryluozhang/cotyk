@@ -55,7 +55,8 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 |---|---|---|---|
 | 1 | 桌面端新建会话误落到「调度任务区」：客户端「新建到」停留在调度任务态，请求带 `__agent_dispatch__` | **代码未修**（12-17 会话 f47efd1a） | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID`；修后发 1.1.27 |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
-| 3b | 桌面端子代理面板计划 `disp-8a8050ae` **Rev2**（S1 `18a5589e` `subagent_protocol` → S2 `3846b046` `subagent_panel_ui`，1.1.27） | S1 **running（mac:claude）**；S2 pending（deps S1 merged） | **坑**：计划批准时若改 `assigned_route`，`_sync_contract_to_route` 会把 repo 改成目标机注册表首仓（曾误落 146 Android 仓）；跨机改派必须显式传 `repo` |
+| 3b | 桌面端子代理面板计划 `disp-8a8050ae` **Rev2**（S1 `18a5589e` `subagent_protocol` → S2 `3846b046` `subagent_panel_ui`，1.1.27） | S1 **running（mac:claude）**；S2 pending（deps S1 merged） | 跨机改派静默换仓缺陷已立修复单 `disp-30c8e2b5`（Rev1，待 owner 启动） |
+| 3d | 账本跨机改派静默换仓容错修复 `disp-30c8e2b5` Rev1（同仓匹配/无同仓 409 拒绝、废除 `repos[host][0]` 兜底、修正 `test_reassign_repo.py` 错误断言、修 `plan_read` 仓库展示漂移） | `awaiting_approval`/`manual`，固定 `mac:codex` + `/Users/cherrot/task-ledger`，待 owner 启动 | `ledger/plan_ops.py:121`、`ledger/plan_read.py:149` |
 | 3c | 桥重启致孤儿 turn 静默中断（如 9557653c 在 06:35 随 9102 重启断流）：重启后内存 busy 丢失，无失败提示 | 待修：启动时扫描中断 turn 并补发 `turn.upsert failed`/审计事件；客户端同步渲染 `llm.failed`/`turn.upsert failed`（桌面 `WsClient.kt` 目前忽略） | `bridge/kimi_sdk_backend.py`；`kimi-desktop/WsClient.kt` |
 | 4 | `~/kimi-desktop` 本地落后 origin 4 提交 | 待 `git pull --rebase` | — |
 | 5 | 伞仓快照漂移：`~/cotyk/bridge` 残留已删的 memos_recall.py / docs/20261207-acp-memos-recall.md / tests/test_memos_recall.py；`~/cotyk/ledger` 残留 feishu_dispatch.py、docs/feishu-dispatch.service | 同步要用 `tar --delete` 等价方式（先清目录再 `git archive \| tar -x`） | `~/cotyk/scripts/SNAPSHOT-SYNC.txt` |
