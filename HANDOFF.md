@@ -25,11 +25,11 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.18**（1d05722） |
 | 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（uvicorn :9102） | 本机 launchd `com.cherrot.kimi-bridge`；146 systemd-user 多实例；零刻/beelink 亦有 | **v1.7.12**（`88efee8`，B1 版本号已修并推 GitHub；`/api/v1/version`=1.7.12 实测生效） |
 | 客户端 桌面 | 同一仓 `kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop` | 用户 Mac 装机 | **v1.1.30**（`523682a`，已发 DMG，sha256=ed96957a…；新建工作区入口置顶+侧栏直达+选择器可滚动） |
-| 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.35(78)**（b5f7f4f，已发 APK；新建工作区入口置顶） |
+| 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.36(79)**（`3e67221`，已发 APK；修新建会话默认模型 502+入口置顶） |
 | 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.18** / bridge **1.7.14**） |
 
 **其他仓索引**（各自无 HANDOFF，看本文件）：
-- 开发正源：`~/kimi-desktop`（macOS 1.1.30）、`~/kimi-mobile-app`（Android 1.1.35）、`~/kimi-ios`（1.1.10）、`~/cotyk-bridge`（1.7.13）。
+- 开发正源：`~/kimi-desktop`（macOS 1.1.30）、`~/kimi-mobile-app`（Android 1.1.36）、`~/kimi-ios`（1.1.10）、`~/cotyk-bridge`（1.7.13）。
 - 服务端部署正源在 **146** `~/task-ledger`（本机 `~/task-ledger` 可能落后）；联邦目录 `~/cotyk-registry`（:9400）；UI 规范 `~/design-system/UI-视觉规范-v1.0.md`。
 - 伞仓 `macos|android|ios` 仅为发版只读快照，勿当开发源；无关项目（browserd、dianxiaoxia-dev 等）不在此索引。
 
