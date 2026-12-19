@@ -22,11 +22,11 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 | 组件 | 独立开发仓 | 本机位置 | 部署机 | 当前版本 |
 |---|---|---|---|---|
-| 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.17**（553b0d6） |
+| 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.18**（1d05722） |
 | 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（uvicorn :9102） | 本机 launchd `com.cherrot.kimi-bridge`；146 systemd-user 多实例；零刻/beelink 亦有 | **v1.7.12**（`88efee8`，B1 版本号已修并推 GitHub；`/api/v1/version`=1.7.12 实测生效） |
 | 客户端 桌面 | 同一仓 `kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop` | 用户 Mac 装机 | **v1.1.28**（`ed2df76`，已发 DMG，sha256=e26d5182…；新建工作区入口置顶+侧栏「＋ 工作区」直达） |
 | 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.35(78)**（b5f7f4f，已发 APK；新建工作区入口置顶） |
-| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.17**） |
+| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.18**） |
 
 **其他仓索引**（各自无 HANDOFF，看本文件）：
 - 开发正源：`~/kimi-desktop`（macOS 1.1.28）、`~/kimi-mobile-app`（Android 1.1.35）、`~/kimi-ios`（1.1.10）、`~/cotyk-bridge`（1.7.13）。
@@ -50,7 +50,8 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 1 | 桌面端新建会话误落到「调度任务区」：客户端「新建到」停留在调度任务态，请求带 `__agent_dispatch__` | **代码未修**（12-17 会话 f47efd1a） | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID`；修后发 1.1.27 |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
 | 3b | 桌面端子代理面板 `disp-8a8050ae`（S1 `18a5589e` + S2 `3846b046` → **v1.1.27 已 merged 且已发版**） | 待实机视觉核验；Android/iOS 子代理 UI 未排期 | `~/kimi-desktop` `SubagentUi.kt` / `SubagentSessionStore.kt` |
-| 3f | **产品化整改**：桥 `codex_backend.py` 的 `_offpeak_model` / `_available_offpeak_model` / `list_models` 写死了个人 `auto:146codex` 路由组、周末促销时段与 FreeLLMAPI `/models` 探测，须改为通用可配置模型策略 | 在途：`disp-5b2f2f9a`（`b9efa561`，实际执行 `mac:kimi`）已纠正仓库回 `/Users/cherrot/cotyk-bridge`（v1.7.14）运行中；全局红线见 `~/AGENTS.md` §10 | `cotyk-bridge/bridge/codex_backend.py:35-90, 216, 700` |
+| 3f | **产品化整改**：桥 `codex_backend.py` 清除私有模型别名/促销时段/FreeLLMAPI 探测，改为通用可配置 `model_routing` | `disp-5b2f2f9a`（`b9efa561`，v1.7.14）G0/G1 已过，MR `9538035a` 待 owner 批准合并；合并后需把个人时段规则迁入 `~/.codex-bridge/config.json` 并重启 9101 | `cotyk-bridge/bridge/model_routing.py`、`codex_backend.py` |
+| 3g | **子代理 UI 断层（owner 1.1.28 实测）**：仅 Kimi SDK 实时发 `subagent.*`；原生 Kimi 无 WS 订阅、Claude Code 当普通工具、Codex 丢弃 collab 事件；桌面端无常驻入口且不补历史 | 已立两计划待 owner 批准启动：① 桥端 `unified-subagents-v11715` Rev2（`mac:claude`，v1.7.15，依赖 3f 合并）② 桌面端 `desktop-subagent-history` Rev1（`mac:kimi`，v1.1.29） | `cotyk-bridge/bridge/{kimi_native_watcher,translate,codex_translate}.py`；`kimi-desktop/.../SubagentSessionStore.kt` |
 | 3e | 账本 `BridgeClient.send_prompt` 未把合同 `model` 传给桥（仅校验额度，resume 时丢模型）；mac codex 周末/夜间曾盲发已下线 `auto:146codex` | 桥侧已修 v1.7.13 并重启 9101；**账本 `send_prompt` 丢 model 待修** | `task-ledger/ledger/bridge_client.py:73` |
 | 3d | 账本跨机改派静默换仓容错修复 `disp-30c8e2b5` Rev1（同仓匹配/无同仓 409 拒绝、废除 `repos[host][0]` 兜底、修正 `test_reassign_repo.py` 错误断言、修 `plan_read` 仓库展示漂移） | `awaiting_approval`/`manual`，固定 `mac:codex` + `/Users/cherrot/task-ledger`，待 owner 启动 | `ledger/plan_ops.py:121`、`ledger/plan_read.py:149` |
 | 3c | 桥重启致孤儿 turn 静默中断（如 9557653c 在 06:35 随 9102 重启断流）：重启后内存 busy 丢失，无失败提示 | 待修：启动时扫描中断 turn 并补发 `turn.upsert failed`/审计事件；客户端同步渲染 `llm.failed`/`turn.upsert failed`（桌面 `WsClient.kt` 目前忽略） | `bridge/kimi_sdk_backend.py`；`kimi-desktop/WsClient.kt` |
