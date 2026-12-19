@@ -24,15 +24,15 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 |---|---|---|---|---|
 | 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.17**（553b0d6） |
 | 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（uvicorn :9102） | 本机 launchd `com.cherrot.kimi-bridge`；146 systemd-user 多实例；零刻/beelink 亦有 | **v1.7.12**（`88efee8`，B1 版本号已修并推 GitHub；`/api/v1/version`=1.7.12 实测生效） |
-| 客户端 桌面 | 同一仓 `kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop` | 用户 Mac 装机 | **v1.1.26**（ef382ba）★ 本地落后 origin 4 提交 |
+| 客户端 桌面 | 同一仓 `kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop` | 用户 Mac 装机 | **v1.1.27**（`da115c5`，子代理卡片+只读面板已合并；待打 DMG 发版） |
 | 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.33(76)**（dc59ed9） |
 | 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.17**） |
 
 **其他仓 HANDOFF 索引**（各自独立会话 cwd 时，向上找不到本文件，看这里）：
-- `~/kimi-desktop`（macOS 客户端开发仓，origin=100.111.255.71 `git-repos/kimi-mobile-macos.git`，HEAD 1.1.26）：**开发正源**，无自行 HANDOFF，参考本文件 §1/§4。
+- `~/kimi-desktop`（macOS 客户端开发仓，origin=100.111.255.71 `git-repos/kimi-mobile-macos.git`，HEAD 1.1.27）：**开发正源**，无自行 HANDOFF，参考本文件 §1/§4。
 - `~/kimi-mobile-app`（Android 客户端开发仓，github `kimi-mobile-android`，HEAD 1.1.33(76)）：**开发正源**，无自行 HANDOFF，参考本文件。
 - `~/kimi-ios`（iOS 客户端开发仓，origin=100.111.255.71 `git-repos/kimi-mobile-ios.git`，1.1.10）：独立，参考本文件。
-- `~/cotyk-bridge`（桥开发仓，github `cotyk-bridge`，1.7.12）：**开发正源**，无 HANDOFF，坑见本文件 §7。
+- `~/cotyk-bridge`（桥开发仓，github `cotyk-bridge`，1.7.13）：**开发正源**，无 HANDOFF，坑见本文件 §7。
 - `~/cotyk-registry`（联邦目录服务，github `cotyk-registry`）。
 - `~/task-ledger`（服务端本机工作副本；**部署正源在 146** 的 `~/task-ledger`，本机 HEAD 可能落后）。
 - `~/design-system`（UI 视觉规范，`~/design-system/UI-视觉规范-v1.0.md`）。
@@ -55,7 +55,8 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 |---|---|---|---|
 | 1 | 桌面端新建会话误落到「调度任务区」：客户端「新建到」停留在调度任务态，请求带 `__agent_dispatch__` | **代码未修**（12-17 会话 f47efd1a） | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID`；修后发 1.1.27 |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
-| 3b | 桌面端子代理面板计划 `disp-8a8050ae` **Rev2**（S1 `18a5589e` `subagent_protocol` → S2 `3846b046` `subagent_panel_ui`，1.1.27） | S1 **running（mac:claude）**；S2 pending（deps S1 merged） | 跨机改派静默换仓缺陷已立修复单 `disp-30c8e2b5`（Rev1，待 owner 启动） |
+| 3b | 桌面端子代理面板 `disp-8a8050ae`（S1 `18a5589e` + S2 `3846b046` → **v1.1.27 已 merged**） | 待 `clean packageDmg` 发版并实机视觉核验；Android/iOS 子代理 UI 未排期 | `~/kimi-desktop` `SubagentUi.kt` / `SubagentSessionStore.kt` |
+| 3e | 账本 `BridgeClient.send_prompt` 未把合同 `model` 传给桥（仅校验额度，resume 时丢模型）；mac codex 周末/夜间曾盲发已下线 `auto:146codex` | 桥侧已修 v1.7.13 并重启 9101；**账本 `send_prompt` 丢 model 待修** | `task-ledger/ledger/bridge_client.py:73` |
 | 3d | 账本跨机改派静默换仓容错修复 `disp-30c8e2b5` Rev1（同仓匹配/无同仓 409 拒绝、废除 `repos[host][0]` 兜底、修正 `test_reassign_repo.py` 错误断言、修 `plan_read` 仓库展示漂移） | `awaiting_approval`/`manual`，固定 `mac:codex` + `/Users/cherrot/task-ledger`，待 owner 启动 | `ledger/plan_ops.py:121`、`ledger/plan_read.py:149` |
 | 3c | 桥重启致孤儿 turn 静默中断（如 9557653c 在 06:35 随 9102 重启断流）：重启后内存 busy 丢失，无失败提示 | 待修：启动时扫描中断 turn 并补发 `turn.upsert failed`/审计事件；客户端同步渲染 `llm.failed`/`turn.upsert failed`（桌面 `WsClient.kt` 目前忽略） | `bridge/kimi_sdk_backend.py`；`kimi-desktop/WsClient.kt` |
 | 4 | `~/kimi-desktop` 本地落后 origin 4 提交 | 待 `git pull --rebase` | — |

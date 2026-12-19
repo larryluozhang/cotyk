@@ -246,6 +246,9 @@ class AppState {
 
     var wsClient: WsClient? = null
 
+    /** Stage 2：会话级子代理状态（按 "$profileId:$sessionId" 隔离；turn 结束 refreshHistory 不清空） */
+    val subagents = SubagentSessionStore()
+
     /** 当前会话的模式档（agent_config）；null=未加载 */
     var sessionProfile by mutableStateOf<Api.SessionProfile?>(null)
     var profileLoading by mutableStateOf(false)

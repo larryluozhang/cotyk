@@ -124,7 +124,8 @@ CLASSPATH=$APP_HOME/gradle/wrapper/gradle-wrapper.jar
 # fails `java -version`, so probe with an actual run before trusting PATH.
 if [ -z "$JAVA_HOME" ] && ! java -version >/dev/null 2>&1; then
     for candidate in \
-        "$APP_HOME/../kimi-desktop-toolchain/jdk"
+        "$APP_HOME/../kimi-desktop-toolchain/jdk" \
+        "/Users/cherrot/kimi-desktop-toolchain/jdk"
     do
         if [ -x "$candidate/bin/java" ]; then
             JAVA_HOME=$candidate

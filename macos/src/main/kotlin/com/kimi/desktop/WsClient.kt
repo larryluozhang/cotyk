@@ -62,6 +62,8 @@ class WsClient(
         fun onContextUsage(contextTokens: Long, maxContextTokens: Long) {}
         /** 审批/问答交互推送（2.7.0 新协议 interaction 帧，完整 JSON）。默认空实现 */
         fun onInteraction(json: JSONObject) {}
+        /** 子代理生命周期/用量流（cotyk-bridge v1.7.11+ subagent.* op）。默认空实现 */
+        fun onSubagentEvent(event: SubagentStreamEvent) {}
     }
 
     private enum class Proto { OLD, NEW }
@@ -478,6 +480,19 @@ class WsClient(
     internal fun handleNew(msg: JSONObject) {
         when (msg.optString("type")) {
             "ping" -> answerJsonPing(msg)
+            "transcript.op" -> {
+                // 桥 subscribe_v3 / 2.7.0 新协议单 op 信封：{"type":"transcript.op","op":{...},"seq":N}
+                val op = msg.optJSONObject("op") ?: return
+                if (isSubagentOp(op)) dispatchSubagentOp(op) else dispatchOps(JSONArray().put(op))
+            }
+            "transcript.ops" -> {
+                // 防御：新协议通道收到批帧时同样提取子代理 op，不触碰普通帧过滤
+                val ops = msg.optJSONObject("payload")?.optJSONArray("ops") ?: return
+                for (i in 0 until ops.length()) {
+                    val op = ops.optJSONObject(i) ?: continue
+                    if (isSubagentOp(op)) dispatchSubagentOp(op)
+                }
+            }
             "response" -> AppLog.log("WS", "response request_id=${msg.optString("request_id")} code=${msg.optInt("code")}")
             "agent" -> {
                 if (!isMainAgent(msg)) return
@@ -770,7 +785,57 @@ class WsClient(
                     val err = if (turn.isNull("error")) null else turn.getString("error")
                     listener.onTurnState(state, err)
                 }
+                "subagent.started", "subagent.event", "subagent.finished" -> dispatchSubagentOp(op)
+                // 旧版兼容 op {"op":"subagent","event":{...}}：与结构化 subagent.* 同批下发，忽略避免重复计数
             }
         }
+    }
+
+    private fun isSubagentOp(op: JSONObject): Boolean =
+        op.optString("op") in setOf("subagent.started", "subagent.event", "subagent.finished")
+
+    /** 解析桥端 subagent.started / subagent.event / subagent.finished 裸 op（旧 transcript.ops 与新 transcript.op 共用） */
+    private fun dispatchSubagentOp(op: JSONObject) {
+        val agentId = op.optString("agent_id", "")
+        if (!SubagentTracker.isValidSubagentId(agentId)) return
+        val type = op.optString("subagent_type", "")
+        // flush_subagents 兜底 finished 无 parent_tool_call_id：保留 null 交 Tracker 按 agentId 归并
+        val parentToolCallId = op.optString("parent_tool_call_id", "").takeIf {
+            it.isNotEmpty() && it != "null"
+        }
+        val usage = parseSubagentUsage(op.optJSONObject("usage"))
+        val event: SubagentStreamEvent = when (op.optString("op")) {
+            "subagent.started" -> SubagentStreamEvent.Started(agentId, type, parentToolCallId, usage)
+            "subagent.event" -> SubagentStreamEvent.Updated(
+                agentId = agentId,
+                subagentType = type,
+                parentToolCallId = parentToolCallId,
+                eventType = op.optString("event_type", ""),
+                usage = usage
+            )
+            "subagent.finished" -> SubagentStreamEvent.Finished(agentId, type, parentToolCallId, usage)
+            else -> return
+        }
+        listener.onSubagentEvent(event)
+    }
+
+    private fun parseSubagentUsage(obj: JSONObject?): SubagentUsage {
+        if (obj == null) return SubagentUsage()
+        val tokenUsage = obj.optJSONObject("token_usage")
+        return SubagentUsage(
+            contextUsage = if (obj.has("context_usage") && !obj.isNull("context_usage")) obj.optDouble("context_usage") else null,
+            contextTokens = if (obj.has("context_tokens") && !obj.isNull("context_tokens")) obj.optLong("context_tokens") else null,
+            maxContextTokens = if (obj.has("max_context_tokens") && !obj.isNull("max_context_tokens")) obj.optLong("max_context_tokens") else null,
+            tokenInput = tokenUsage?.let {
+                when {
+                    it.has("input") && !it.isNull("input") -> it.optLong("input")
+                    it.has("input_other") && !it.isNull("input_other") -> it.optLong("input_other")
+                    else -> null
+                }
+            },
+            tokenOutput = tokenUsage?.let {
+                if (it.has("output") && !it.isNull("output")) it.optLong("output") else null
+            }
+        )
     }
 }

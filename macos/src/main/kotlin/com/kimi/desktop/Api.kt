@@ -4,7 +4,14 @@ import java.io.IOException
 import org.json.JSONArray
 import org.json.JSONObject
 
-class ApiException(val httpCode: Int, message: String) : Exception(message)
+open class ApiException(val httpCode: Int, message: String) : Exception(message)
+
+/** 桥/服务端在 HTTP 200 信封中返回非 0 业务 code（如子代理 40404 转录不存在、40001 非法 agent_id） */
+class ApiBusinessException(
+    httpCode: Int,
+    val businessCode: Int,
+    message: String
+) : ApiException(httpCode, message)
 
 /** 模型池条目适用范围取值（GET /api/v1/model-pool models[].routable_scope，
  *  model-pool-routable-scope-01；与 task-ledger ROUTABLE_SCOPES 同集合） */
@@ -407,15 +414,15 @@ object Api {
 
     private fun checkAuth(code: Int, body: String): JSONObject {
         if (code == 401 || code == 403) throw ApiException(code, "Token 无效或已过期（HTTP $code）")
-        if (code != 200) throw ApiException(code, "HTTP $code: ${body.take(200)}")
-        val obj = JSONObject(body)
-        val code0 = obj.optInt("code", 0)
+        val obj = try { JSONObject(body) } catch (e: Exception) { null }
+        val code0 = obj?.optInt("code", 0) ?: 0
         if (code0 != 0) {
-            // 服务端把业务错误包在 HTTP 200 里返回；记录 body 摘要便于排查
-            AppLog.log("HTTP", "业务错误 code=$code0 body=${body.take(300)}")
-            throw ApiException(200, obj.optString("msg", "服务器返回错误 code=$code0"))
+            // 服务端把业务错误包在 HTTP 200（或 4xx JSON 信封）里返回；保留业务 code 供调用方区分
+            AppLog.log("HTTP", "业务错误 http=$code code=$code0 body=${body.take(300)}")
+            throw ApiBusinessException(code, code0, obj!!.optString("msg", "服务器返回错误 code=$code0"))
         }
-        return obj.optJSONObject("data") ?: JSONObject()
+        if (code != 200) throw ApiException(code, "HTTP $code: ${body.take(200)}")
+        return obj?.optJSONObject("data") ?: JSONObject()
     }
 
     /** 幻影消息：系统注入的 user 文本（官方 UI 不显示），整条隐藏 */
@@ -547,6 +554,17 @@ object Api {
             )
         }
         return out
+    }
+
+    /** 登记新工作区（主机目录）：POST /api/v1/workspaces {path}，返回该工作区条目。目录不存在抛 ApiException。 */
+    fun createWorkspace(server: String, token: String, path: String): WorkspaceItem {
+        val payload = JSONObject().put("path", path.trim())
+        val data = postData(server, token, "/api/v1/workspaces", payload)
+        return WorkspaceItem(
+            id = data.optString("id"),
+            name = data.optString("name", "").ifEmpty { data.optString("root", "") },
+            root = data.optString("root", "")
+        )
     }
 
     fun createSession(server: String, token: String, workspace: WorkspaceItem?): SessionItem {
@@ -938,6 +956,114 @@ object Api {
             }
         }
         return out to minOrdinal
+    }
+
+    /**
+     * 拉取指定子代理的只读 turns 历史（cotyk-bridge v1.7.11+）：
+     * GET {server}/api/v1/sessions/{sessionId}/agents/{agentId}/turns?page_size=N[&before_ordinal=M]
+     * - 最新在前（ordinal 降序），下一页游标取 turns.last().ordinal 作为 before_ordinal；
+     * - 子代理转录尚未落盘/不存在时抛 [ApiBusinessException]（businessCode=40404），调用方可与网络/鉴权错误区分；
+     * - agent_id="main" 委托主会话 turns（无 meta / readonly）。
+     */
+    fun fetchSubagentTurns(
+        server: String,
+        token: String,
+        sessionId: String,
+        agentId: String,
+        pageSize: Int = 50,
+        beforeOrdinal: Int = 0
+    ): SubagentTurnsPage {
+        require(pageSize in 1..500) { "pageSize 超出范围" }
+        require(beforeOrdinal >= 0) { "beforeOrdinal 不能为负" }
+        val base = server.trim().trimEnd('/')
+        val sid = agentPathSegment(sessionId, "sessionId")
+        if (agentId == "main") {
+            var path = "/api/v1/sessions/$sid/agents/main/turns?page_size=$pageSize"
+            if (beforeOrdinal > 0) path += "&before_ordinal=$beforeOrdinal"
+            val data = getData(base, token, path)
+            return parseSubagentTurnsPage(data, agentId = "main")
+        }
+        require(SubagentTracker.isValidSubagentId(agentId)) { "非法的 agentId" }
+        val aid = agentPathSegment(agentId, "agentId")
+        var path = "/api/v1/sessions/$sid/agents/$aid/turns?page_size=$pageSize"
+        if (beforeOrdinal > 0) path += "&before_ordinal=$beforeOrdinal"
+        val data = getData(base, token, path)
+        return parseSubagentTurnsPage(data, agentId = agentId)
+    }
+
+    /** 校验并编码 URL path segment：拒绝空、路径分隔符、.. 穿越与控制字符 */
+    private fun agentPathSegment(value: String, label: String): String {
+        require(value.isNotBlank() && value != "." && value != ".." && !value.contains("..") &&
+            value.none { it == '/' || it == '\\' || it.isISOControl() || it.isWhitespace() }) {
+            "非法的 $label"
+        }
+        return ledgerPathSegment(value)
+    }
+
+    internal fun parseSubagentTurnsPage(data: JSONObject, agentId: String = ""): SubagentTurnsPage {
+        val meta = data.optJSONObject("meta")
+        val turnsArr = data.optJSONArray("turns") ?: JSONArray()
+        val turns = ArrayList<SubagentTurn>(turnsArr.length())
+        var oldest: Int? = null
+        for (i in 0 until turnsArr.length()) {
+            val t = turnsArr.optJSONObject(i) ?: continue
+            val ordinal = t.optInt("ordinal", -1)
+            if (ordinal >= 0 && (oldest == null || ordinal < oldest)) oldest = ordinal
+            val itemsArr = t.optJSONArray("items") ?: JSONArray()
+            val items = ArrayList<SubagentTurnItem>(itemsArr.length())
+            for (j in 0 until itemsArr.length()) {
+                val it = itemsArr.optJSONObject(j) ?: continue
+                items.add(parseSubagentTurnItem(it))
+            }
+            turns.add(
+                SubagentTurn(
+                    ordinal = ordinal,
+                    agentId = t.optString("agent_id", agentId),
+                    readonly = t.optBoolean("readonly", agentId != "main"),
+                    items = items
+                )
+            )
+        }
+        return SubagentTurnsPage(
+            turns = turns,
+            hasMore = data.optBoolean("has_more", false),
+            oldestOrdinal = oldest,
+            metaDescription = meta?.optString("description", "") ?: "",
+            metaAgentId = meta?.optString("agent_id", "") ?: "",
+            metaSubagentType = meta?.optString("subagent_type", "") ?: "",
+            metaStatus = meta?.optString("status", "") ?: ""
+        )
+    }
+
+    private fun parseSubagentTurnItem(it: JSONObject): SubagentTurnItem {
+        val atts = ArrayList<SubagentAttachment>()
+        val arr = it.optJSONArray("attachments")
+        if (arr != null) {
+            for (k in 0 until arr.length()) {
+                val a = arr.optJSONObject(k) ?: continue
+                atts.add(
+                    SubagentAttachment(
+                        kind = a.optString("kind", ""),
+                        fileId = a.optString("file_id", ""),
+                        url = a.optString("url", ""),
+                        name = a.optString("name", ""),
+                        mimeType = a.optString("mime_type", "")
+                    )
+                )
+            }
+        }
+        val name = it.optString("name", "")
+        return SubagentTurnItem(
+            itemId = it.optString("item_id", ""),
+            type = it.optString("type", ""),
+            text = it.optString("text", ""),
+            createdAt = it.optString("created_at", ""),
+            name = name,
+            toolName = it.optString("tool_name", name),
+            toolDone = it.optBoolean("tool_done", it.optString("status") != "running"),
+            status = it.optString("status", ""),
+            attachments = atts
+        )
     }
 
     /**

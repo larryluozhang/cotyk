@@ -121,6 +121,13 @@ class CliConfigBackendTest {
             assertEquals("b1", macConfig.backend)
             assertEquals("b2", x1Config.backend)
             assertEquals(listOf("/models-mac", "/models-x1"), requestedModels)
+            // 切主机草稿防回退：codex 专有键不得残留进 kimi 的 values（load() 内 drafts.clear() 后
+            //  仅按 kimi 可见字段重建，数据层等价于草稿不残留上一后端字段）
+            assertEquals(setOf("model", "model_provider"), x1Config.values.keys)
+            for (codexOnly in listOf("sandbox_mode", "approval_policy", "model_context_window")) {
+                assertTrue("切到 kimi 后不得残留 $codexOnly", codexOnly !in x1Config.values)
+                assertTrue("切到 kimi 后 $codexOnly 应脱敏进 nested", codexOnly in x1Config.nested)
+            }
         }
     }
 

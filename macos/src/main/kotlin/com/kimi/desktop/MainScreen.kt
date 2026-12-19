@@ -1184,6 +1184,11 @@ private fun Sidebar(
     var wsFilterMenuOpen by remember { mutableStateOf(false) }
     var targetPickerOpen by remember { mutableStateOf(false) }
     var targetPickerHostId by remember { mutableStateOf("") } // 目标选择对话框：空=选主机步，非空=选该主机工作区步
+    // 新建工作区（在主机目录上登记）：对话框内输入绝对路径 → POST /api/v1/workspaces
+    var newWsDialogOpen by remember { mutableStateOf(false) }
+    var newWsPath by remember { mutableStateOf("") }
+    var newWsError by remember { mutableStateOf<String?>(null) }
+    var newWsBusy by remember { mutableStateOf(false) }
     var statusFilter by remember { mutableStateOf(SessionStatusFilter.All) }
     /** 功能区（落点指示/状态筛选/主机·工作区筛选）折叠状态，持久化 */
     var filtersCollapsed by remember { mutableStateOf(Prefs.filtersCollapsed()) }
@@ -1387,6 +1392,17 @@ private fun Sidebar(
                                     Text(w.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 HorizontalDivider(color = BorderSubtle, thickness = Dp.Hairline)
+                            }
+                            HorizontalDivider(color = BorderSubtle, thickness = Dp.Hairline)
+                            QuietButton(
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp),
+                                onClick = {
+                                    newWsError = null
+                                    newWsPath = ""
+                                    newWsDialogOpen = true
+                                }
+                            ) {
+                                Text("＋ 新建工作区（输入主机目录）…", color = InteractionAccent, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -1750,6 +1766,74 @@ private fun Sidebar(
                     }
                 }
             }
+        }
+        if (newWsDialogOpen) {
+            val host = state.profiles.firstOrNull { it.id == targetPickerHostId }
+            AlertDialog(
+                modifier = Modifier.dialogShadow(),
+                shape = ShapeXl,
+                containerColor = SurfaceOverlay,
+                tonalElevation = 0.dp,
+                onDismissRequest = { if (!newWsBusy) newWsDialogOpen = false },
+                title = { Text("新建工作区 · ${host?.name ?: ""}") },
+                text = {
+                    Column {
+                        Text(
+                            "输入主机上的目录绝对路径（如 /Users/cherrot/cotyk）。目录须已存在；登记后即可在「新建到」里选它，之后在该目录新建的会话自动归入。",
+                            fontSize = 12.sp, color = TextSecondary,
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
+                        BasicTextField(
+                            value = newWsPath,
+                            onValueChange = { newWsPath = it; newWsError = null },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.labelLarge.copy(color = TextPrimary),
+                            cursorBrush = SolidColor(InteractionAccent),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp)
+                                .background(SurfaceRaised, ShapeMd)
+                                .border(1.dp, BorderDefault, ShapeMd),
+                            decorationBox = { inner ->
+                                Box(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                    if (newWsPath.isEmpty()) Text("/abs/path/to/project", style = MetadataTextStyle)
+                                    inner()
+                                }
+                            }
+                        )
+                        newWsError?.let {
+                            Text(it, color = StatusDanger, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+                        }
+                    }
+                },
+                confirmButton = {
+                    QuietButton(accent = true, onClick = {
+                        val h = host ?: return@QuietButton
+                        val path = newWsPath.trim()
+                        if (path.isEmpty() || !path.startsWith("/")) {
+                            newWsError = "请输入绝对路径（以 / 开头）"
+                            return@QuietButton
+                        }
+                        newWsBusy = true
+                        scope.launch {
+                            try {
+                                val ws = withContext(Dispatchers.IO) { Api.createWorkspace(state.server(h), state.token(h), path) }
+                                val old = state.workspacesByProfile[h.id].orEmpty()
+                                if (old.none { it.id == ws.id }) state.workspacesByProfile[h.id] = old + ws
+                                state.setNewTarget(h.id, ws.id)
+                                newWsDialogOpen = false
+                            } catch (e: ApiException) {
+                                newWsError = e.message ?: "登记失败"
+                            } catch (e: Exception) {
+                                newWsError = e.message ?: "登记失败"
+                            } finally {
+                                newWsBusy = false
+                            }
+                        }
+                    }) { Text(if (newWsBusy) "登记中…" else "确定") }
+                },
+                dismissButton = {
+                    QuietButton(onClick = { if (!newWsBusy) newWsDialogOpen = false }) { Text("取消") }
+                }
+            )
         }
         if (archiveManagerOpen) {
             ArchiveManagerDialog(state, scope, onDismiss = { archiveManagerOpen = false })
@@ -2123,6 +2207,12 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
     val sessionId = state.activeSessionId
     val profileId = state.activeProfileId
     val sessionKey = "$profileId:$sessionId"
+    // 会话级子代理状态：切换会话先激活目标 sessionKey，旧 WS 的迟到回调因 key 不匹配被丢弃（防串台）；
+    // 面板选中态按 sessionKey 记忆，切会话自动关闭面板
+    state.subagents.activate(sessionKey)
+    var selectedSubagent by remember(sessionKey) { mutableStateOf<SubagentRun?>(null) }
+    val selectedAgentId = selectedSubagent?.agentId
+    val selectedRun = selectedSubagent?.let { sel -> state.subagents.runs.firstOrNull { it.agentId == sel.agentId } ?: sel }
     // 输入框草稿按主机 + 会话隔离（state.drafts 持久于重组，切走再切回时恢复）
     var input by remember(sessionKey) { mutableStateOf(state.drafts[sessionKey] ?: "") }
     // 待发图片与上传中标记（切会话不保留；输入框文本则按会话保留在 state.drafts）
@@ -2250,6 +2340,11 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                 }
             }
             override fun onTranscriptReset() { state.frames.clear() }
+            override fun onSubagentEvent(event: SubagentStreamEvent) {
+                // 双重校验：WS 所属会话仍是当前激活会话 + Store 内 sessionKey 匹配，慢回调不串台
+                if (state.activeSessionId != sessionId || state.activeProfileId != profileId) return
+                state.subagents.onEvent(sessionKey, event)
+            }
             override fun onContextUsage(contextTokens: Long, maxContextTokens: Long) {
                 state.contextTokens = contextTokens
                 if (maxContextTokens > 0) state.maxContextTokens = maxContextTokens
@@ -2482,7 +2577,8 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
     // 顶部），须再补一帧把末项底边对齐到列表底——等价旧 Column 的 scrollTo(MAX_VALUE) 钳制语义
     var initialScrollUntil by remember(sessionKey) { mutableStateOf(0L) }
     var lastScrollNonce by remember(sessionKey) { mutableStateOf(0) }
-    val itemCount = state.messages.size + state.frames.size
+    val subagentRuns = state.subagents.runs
+    val itemCount = state.messages.size + state.frames.size + subagentRuns.size
     // 自动跟随手势锁（FIX-FOLLOW-LOCK）：与会话 key 绑定，切换会话重置为 true。
     // 用户上滑离开底部 → false（读最近几条/尾部内容不被自动刷新拽回底）；
     // 滑回底部 / 发消息 / 点回底钮 → true 重新跟随。程序化滚动期间由 programmaticScroll 屏蔽，不误判手势。
@@ -2781,7 +2877,7 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                             }
                         }
                     }
-                    if (!state.historyLoading && state.messages.isEmpty() && state.frames.isEmpty()) {
+                    if (!state.historyLoading && state.messages.isEmpty() && state.frames.isEmpty() && subagentRuns.isEmpty()) {
                         item(key = "chat-empty", contentType = "status") {
                             Row(Modifier.fillMaxWidth().padding(24.dp), horizontalArrangement = Arrangement.Center) {
                                 Text(state.chatEmptyHint.ifEmpty { "暂无消息" }, color = TextSecondary, style = MaterialTheme.typography.bodyMedium)
@@ -2855,6 +2951,15 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                             if (!dupUserFrame) {
                                 MessageBubble(role, f.text, streaming = true)
                             }
+                        }
+                    }
+                    // 当轮子代理卡片独立 section：只走 WS 不落主 messages jsonl，refreshHistory / frames.clear() 不清空
+                    if (subagentRuns.isNotEmpty()) {
+                        item(key = "subagent-section", contentType = "subagent-section") {
+                            SubagentCardList(
+                                runs = subagentRuns,
+                                onSelect = { run -> selectedSubagent = run }
+                            )
                         }
                     }
                     if (state.historyLoading) {
@@ -3303,5 +3408,23 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
             }
             }
         )
+    }
+
+    // 只读子代理过程面板：选中后拉取 turns（40404 空态 / 重试 / 加载更早 / Running 2.5s 静默刷新）
+    if (selectedRun != null && selectedAgentId != null && sessionId.isNotEmpty()) {
+        val profile = state.activeProfile()
+        if (profile != null) {
+            val loader = remember(sessionKey, selectedAgentId) {
+                apiSubagentTranscriptLoader(state.server(profile), state.token(profile), sessionId)
+            }
+            SubagentReadonlyPanel(
+                run = selectedRun,
+                loader = loader,
+                onDismiss = { selectedSubagent = null },
+                isActive = {
+                    state.activeSessionId == sessionId && state.activeProfileId == profileId && selectedSubagent != null
+                }
+            )
+        }
     }
 }

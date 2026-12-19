@@ -1,5 +1,11 @@
 # 版本记录
 
+## 1.1.27 (2026-12-19)
+- **对话内子代理工作状态卡片**：消费 Stage 1 `WsClient.onSubagentEvent`，在主对话流 `frames` 之后新增独立「子代理」section（只走 WS 不落主 messages jsonl，`turn.upsert` 结束 `refreshHistory` / `frames.clear()` 不清空当轮卡片）。卡片对齐 `ToolActivityRow` 几何（宽上限 560.dp、水平 padding 32.dp、`SurfaceRaised` + `ShapeSm`）：运行中 `StatusInfo` 呼吸圆点 + 「子代理 · {subagentType} 工作中」，已完成 `StatusSuccess` 圆点 + 「子代理 · {subagentType} 已完成 ✓」+ `InteractionAccent`「查看过程 ›」；右侧 `numeric` 字阶实时显示 `↑{input} ↓{output} tokens`（无 token 维度时回落上下文占用）；固定右侧操作槽宽度保证状态切换零位移；整行支持点击与 Enter/Space 键盘激活，带 `contentDescription` 与 `focusRing`。
+- **只读子代理过程面板**：点击卡片弹出同窗口居中 `Popup`（`focusable=true, dismissOnBackPress=true, dismissOnClickOutside=true` + 半透明遮罩 + `SurfaceOverlay` + `ShapeLg` + `dialogShadow()`，宽 `min(720.dp, 窗口宽*0.85)`、高 `min(560.dp, 窗口高*0.8)`），标题栏 `panelTitle`「子代理过程 · {subagentType}」+ `TextTertiary` `agentId` + 「只读」徽标 + 关闭按钮；有 `meta.description` 时展示任务描述。内容区复用 `MessageBubble`（user/assistant/thinking）与 `ToolActivityRow`（tool_call 名称/摘要/完成态），纯只读无输入/重试/steer/cancel；支持顶部「加载更早」（`hasMore` + `beforeOrdinal=oldestOrdinal` 前插并保持滚动位置不跳）、加载中 / 40404 空态（「子代理尚未产出可读取的转录」）/ 失败重试；Running 期间每 2.5s 静默刷新最新页（仅底部附近跟随滚动），Finished 或关闭即停；Esc / 点击遮罩 / 关闭按钮退出。
+- **会话级状态隔离**：`AppState.subagents`（`SubagentSessionStore`）按 `sessionKey = "$profileId:$sessionId"` 维护子代理状态；切会话自动激活目标 key 并关闭旧面板，WS `onSubagentEvent` 双重校验 `activeSessionId/activeProfileId` 与 `sessionKey`，迟到回调直接丢弃防串台。
+- **测试与视觉核验**：新增 `SubagentStage2UiTest` 7 用例（运行→完成切换、点击/Enter/Space 打开、关闭按钮/遮罩/Esc 关闭、40404 空态、失败重试 + `beforeOrdinal` 加载更早、防串台与驻留可查、`refreshLatest` 归并）与 `SubagentStage2RenderTest` 离屏渲染截图（`build/reports/subagent-ui/subagent-card-and-panel.png`、`subagent-cards.png`）；全部复用现有 `Theme.kt`/`CotykTypography` 令牌，无新增色值、无 `copy(alpha=)`、无渐变、无三层卡片嵌套。
+
 ## 1.1.26 (2026-12-17)
 - **多主机侧栏刷新故障隔离**：旧 `loadSidebar` 一轮 `awaitAll` 等最慢主机（beelink 离线 4×30s 超时 ≈121s，6 主机 `limitedParallelism(3)` 分 2 波最坏 ~240s）且失败主机的会话被 `reconcileSessions` 删光。改为**每主机独立拉取 + 先完成先发布**（任一台回来即合并全部主机快照上屏，不等 `awaitAll`）；单请求超时 30s→**8s**（仅列表端点 `listSessions/listWorkspaces/listArchivedSessions/getMeta` 新增 `timeoutMs` 参数，聊天长接口不动）、单主机本轮总预算 **12s**（`withTimeoutOrNull`）、主机并发度 **8**（全并行取消分波）
 - **失败保留旧快照 + 过期标注**：`HostSidebarSnapshot` 进程内保存每台主机上次成功数据（sessions/workspaces/archived/serverType/fetchedAtMs），失败时 `isStale=true` 保留旧会话（不消失、标 `staleProfiles`）；侧栏行透明度 0.65、状态显示「离线」且 busy 呼吸绿点降为静态灰点（防把旧数据的「运行中」当真）、行内标注「离线 · 数据截至 HH:mm」；横幅改按主机分组「主机名：离线/认证失效（原因）」（`sidebarErrorText`）
@@ -19,6 +25,7 @@
 - `FederationApi.editableFieldsFor(backend)` 取代常量 `editableFields`：codex 全量（model/model_provider/sandbox_mode/approval_policy/model_context_window，防回归锚点 `codexEditableFields()`）；kimi 与 claude 只保留 model/model_provider，codex 专有键一律不渲染为可编辑字段（进脱敏只读 nested）
 - claude 的 model_provider 只读展示（`readOnlyFieldsFor`）；`visibleFieldsFor` 去重（editable+readOnly 并集）防 model_provider 重复渲染；字段标签表 `configLabels(backend)` 按后端分组，claude/kimi 不再硬套 codex 通用表
 - 空模型清单不再假警告：`modelOptions` 清单空时不把当前值当「自定义项」、`modelWarning` 清单空时返回 null，UI 改显示中性提示「该主机的模型清单暂不可用」——根治「该值不在可用清单」的误导警告
+- CLI backend 区块下新增一行说明「由主机档案名决定（host:backend），不可单独修改」，讲清来源、杜绝用户误以为可独立配置
 - `saveCliConfig` 保存白名单改用 `editableFieldsFor(backend)` 前置校验：kimi/claude 越界（沙箱/审批/上下文窗口）本地直接拒绝、不发请求
 - 实测脚本 `scripts/verify-federation-field-matrix.py`（task 748f2943e677）：对 9100(claude)/9102(kimi) 双桥实调 /models、/cli-config，代入客户端决策逻辑输出「字段 x 后端 -> 渲染决策」对照表，不可达端点/不支持字段标 N/A 不报错
 - 测试：`CliConfigBackendTest` 增 8 用例（三后端字段集合差异 / codex 字段集合与改动前完全一致防回归 / claude provider 只读 / kimi load 只收可见字段 / 越界本地拒写不发请求 / kimi save 白名单 / 空清单不假警告）

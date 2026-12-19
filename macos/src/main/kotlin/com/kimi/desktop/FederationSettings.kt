@@ -204,6 +204,7 @@ fun CliConfigPanel(state: AppState) {
         Column(Modifier.fillMaxWidth()) {
             FieldLabel("CLI backend（随主机档案自动识别）")
             Text(backend, style = CotykTypography.body, color = TextPrimary)
+            Text("由主机档案名决定（host:backend），不可单独修改", style = CotykTypography.metadata, color = TextTertiary)
         }
         FederationStatus(error, true)
         modelsError?.let { Text("模型清单不可用：$it（下拉仅显示当前值）", style = CotykTypography.metadata, color = StatusWarning) }
