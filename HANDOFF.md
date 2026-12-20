@@ -47,6 +47,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 | # | 事项 | 状态 | 入口 |
 |---|---|---|---|
+| 0 | **模型池与目标机同步（修原生会话选错模型 502）**：① 账本 `/model-pool` 按 `runner_id` 过滤（`disp-207fbfa9` / `273a800c`，146:codex）② 桥发送前校验 + 授权模型自动同步原生 `config.toml`（`disp-43a3e26a` / `2a1253ac`，mac:codex）③ Android 选择器传 `runner_id`（`disp-93e42ccf` / `fdd09e7e`，已挂跨计划依赖等 ① merged）。另：`dispatch_cli.py` 计划通道会丢 `--deps`，本次手动补了 `task_dependencies` | 在途（12-21 已批） | `~/task-ledger/ledger/model_pool*.py`、`~/cotyk-bridge/bridge/{api_sessions,cred_sync}.py`、`~/kimi-mobile-app` |
 | 1 | 桌面端新建会话误落到「调度任务区」：客户端「新建到」停留在调度任务态，请求带 `__agent_dispatch__` | **代码未修**（12-17 会话 f47efd1a） | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID`；修后发 1.1.27 |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
 | 3b | 桌面端子代理面板 `disp-8a8050ae`（S1 `18a5589e` + S2 `3846b046` → **v1.1.27 已 merged 且已发版**） | 待实机视觉核验；Android/iOS 子代理 UI 未排期 | `~/kimi-desktop` `SubagentUi.kt` / `SubagentSessionStore.kt` |
