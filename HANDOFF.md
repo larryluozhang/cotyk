@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-19 06:36 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-21 12:25 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -23,13 +23,13 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 组件 | 独立开发仓 | 本机位置 | 部署机 | 当前版本 |
 |---|---|---|---|---|
 | 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.18**（1d05722） |
-| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（uvicorn :9102） | 本机 launchd `com.cherrot.kimi-bridge`；146 systemd-user 多实例；零刻/beelink 亦有 | **v1.7.12**（`88efee8`，B1 版本号已修并推 GitHub；`/api/v1/version`=1.7.12 实测生效） |
+| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（uvicorn :9102） | 本机 launchd `com.cherrot.kimi-bridge`；146 systemd-user 多实例；零刻 `C:\Users\15689\cotyk-bridge`（v1.7.7，计划任务 `cotyk-bridge-kimi` + 5min 看门狗 `CotykBridgeWatchdog`，12-21 已修空闲停服并实测自动拉起） | 本机 **v1.7.15**（`ecc5ad7`）；`/api/v1/version` 实测生效 |
 | 客户端 桌面 | 同一仓 `kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop` | 用户 Mac 装机 | **v1.1.30**（`523682a`，已发 DMG，sha256=ed96957a…；新建工作区入口置顶+侧栏直达+选择器可滚动） |
 | 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.36(79)**（`3e67221`，已发 APK；修新建会话默认模型 502+入口置顶） |
-| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.18** / bridge **1.7.14**） |
+| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.17** / bridge **1.7.13**） |
 
 **其他仓索引**（各自无 HANDOFF，看本文件）：
-- 开发正源：`~/kimi-desktop`（macOS 1.1.30）、`~/kimi-mobile-app`（Android 1.1.36）、`~/kimi-ios`（1.1.10）、`~/cotyk-bridge`（1.7.13）。
+- 开发正源：`~/kimi-desktop`（macOS 1.1.30）、`~/kimi-mobile-app`（Android 1.1.36）、`~/kimi-ios`（1.1.10）、`~/cotyk-bridge`（1.7.15）。
 - 服务端部署正源在 **146** `~/task-ledger`（本机 `~/task-ledger` 可能落后）；联邦目录 `~/cotyk-registry`（:9400）；UI 规范 `~/design-system/UI-视觉规范-v1.0.md`。
 - 伞仓 `macos|android|ios` 仅为发版只读快照，勿当开发源；无关项目（browserd、dianxiaoxia-dev 等）不在此索引。
 
@@ -55,7 +55,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 3e | 账本 `BridgeClient.send_prompt` 未把合同 `model` 传给桥（仅校验额度，resume 时丢模型）；mac codex 周末/夜间曾盲发已下线 `auto:146codex` | 桥侧已修 v1.7.13 并重启 9101；**账本 `send_prompt` 丢 model 待修** | `task-ledger/ledger/bridge_client.py:73` |
 | 3d | 账本跨机改派静默换仓容错修复 `disp-30c8e2b5` Rev1（同仓匹配/无同仓 409 拒绝、废除 `repos[host][0]` 兜底、修正 `test_reassign_repo.py` 错误断言、修 `plan_read` 仓库展示漂移） | `awaiting_approval`/`manual`，固定 `mac:codex` + `/Users/cherrot/task-ledger`，待 owner 启动 | `ledger/plan_ops.py:121`、`ledger/plan_read.py:149` |
 | 3c | 桥重启致孤儿 turn 静默中断（如 9557653c 在 06:35 随 9102 重启断流）：重启后内存 busy 丢失，无失败提示 | 待修：启动时扫描中断 turn 并补发 `turn.upsert failed`/审计事件；客户端同步渲染 `llm.failed`/`turn.upsert failed`（桌面 `WsClient.kt` 目前忽略） | `bridge/kimi_sdk_backend.py`；`kimi-desktop/WsClient.kt` |
-| 4 | （已清）`~/kimi-desktop` 与 origin/main 同步（da115c5） | — | — |
+| 4 | `~/kimi-desktop` `HostSidebar.kt` 注释改指伞仓 `docs/20261217-t3-vs-cotyk-review.md`（未提交，仅注释） | 待提交 | `~/kimi-desktop` |
 | 5 | 伞仓快照漂移：`~/cotyk/bridge` 残留已删的 memos_recall.py / docs/20261207-acp-memos-recall.md / tests/test_memos_recall.py；`~/cotyk/ledger` 残留 feishu_dispatch.py、docs/feishu-dispatch.service | 同步要用 `tar --delete` 等价方式（先清目录再 `git archive \| tar -x`） | `~/cotyk/scripts/SNAPSHOT-SYNC.txt` |
 | 6 | 146 上 `cotyk-bridge-t-key-heartbeat.service`（ExecStart=`/tmp/tmpmaz8x0ct/d/bridge-heartbeat.py`，11-23 创建）failed/auto-restart、`cotyk-bridge-t-idem-heartbeat.service` 在跑——都是 `/tmp` 临时测试残留，脚本已不存在；本机有对应 launchd `ai.cotyk.*` 两枚 | 待用户确认后清理 | `systemctl --user disable --now cotyk-bridge-t-key-heartbeat cotyk-bridge-t-idem-heartbeat`；本机 `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/ai.cotyk.*.plist` |
 | 7 | 账本 `d87656c7` 状态应更新（已落地） | 待办 | 账本 API |
