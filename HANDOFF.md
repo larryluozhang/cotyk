@@ -22,7 +22,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 | 组件 | 独立开发仓 | 本机位置 | 部署机 | 当前版本 |
 |---|---|---|---|---|
-| 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.18**（1d05722） |
+| 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.19**（`8ffbda6`，12-21 已同步 146 部署目录并重启 inbox/scheduler，GitHub 已推） |
 | 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（uvicorn :9102） | 本机 launchd `com.cherrot.kimi-bridge`（**v1.7.16** 已重启生效）；146 `/mnt/存储/cotyk-bridge` 三服务（**v1.7.16** 已重启，旧本地 auto:codex 改名 stash 在 146）；零刻 `C:\Users\15689\cotyk-bridge`（v1.7.7，计划任务 `cotyk-bridge-kimi` + 5min 看门狗 `CotykBridgeWatchdog`） | 本机/146 **v1.7.16**（`a031f51`）；`/api/v1/version` 实测生效 |
 | 客户端 桌面 | 同一仓 `kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop` | 用户 Mac 装机 | **v1.1.31**（`09a1787`，代码已推 origin 未发 DMG；修预算耗尽重派 409 + hook_result 排序兜底）；装机运行 1.1.30 |
 | 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.36(79)**（`3e67221`，已发 APK；修新建会话默认模型 502+入口置顶） |
@@ -47,7 +47,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 | # | 事项 | 状态 | 入口 |
 |---|---|---|---|
-| 0 | **模型池与目标机同步（修原生会话选错模型 502）**：① 账本 `/model-pool` 按 `runner_id` 过滤（`disp-207fbfa9` / `273a800c`，146:codex）② 桥发送前校验 + 授权模型自动同步原生 `config.toml`（`disp-43a3e26a` / `2a1253ac`，mac:codex）③ Android 选择器传 `runner_id`（`disp-93e42ccf` / `fdd09e7e`，已挂跨计划依赖等 ① merged）。另：`dispatch_cli.py` 计划通道会丢 `--deps`，本次手动补了 `task_dependencies` | 在途（12-21 已批） | `~/task-ledger/ledger/model_pool*.py`、`~/cotyk-bridge/bridge/{api_sessions,cred_sync}.py`、`~/kimi-mobile-app` |
+| 0 | **模型池与目标机同步（修原生会话选错模型 502）**：① 账本 `/model-pool` 按 `runner_id` 过滤（`273a800c`，146:codex）——代码 `8ffbda6`（v0.12.19）已于 12-21 11:35 合入 origin/main 并部署，但账本状态仍停 `blocked`（empty_delivery×3），待走 MR/关单流程；② 桥发送前校验 + 授权模型自动同步原生 `config.toml`（`2a1253ac`，mac:codex）——空交付根因已查明：codex 上游 `modelscope/deepseek-ai/DeepSeek-V4-Flash-0731` 报 400 `has no provider supported`（免费档限流回退到已下线模型），需换可用模型后重派；③ Android 选择器传 `runner_id`（`fdd09e7e`，draft）。另：`dispatch_cli.py` 计划通道会丢 `--deps` | ① 待关单；② 待换模型重派 | `~/task-ledger/ledger/model_pool*.py`、`~/cotyk-bridge/bridge/{api_sessions,cred_sync}.py`、`~/kimi-mobile-app` |
 | 1 | 桌面端新建会话误落到「调度任务区」：客户端「新建到」停留在调度任务态，请求带 `__agent_dispatch__` | **代码未修**（12-17 会话 f47efd1a） | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID` |
 | 1b | **用户消息总排在最尾部 + 预算耗尽重派 409（12-21 修复）**：① 桥 v1.7.16 剥离 `<hook_result>` 并过滤 `<notification>`/`<skill-loaded>` 纯注入项（本机 9102 与 146 三服务已重启生效，真实会话 turns 已验证干净）② 桌面 v1.1.31 重派弹窗补预算追加理由（`./gradlew check` 全绿，未发 DMG、待实机验证）；阻塞单 `273a800c` / `2a1253ac` 均为 `empty_delivery` ×3 耗尽预算，是否追加预算重派待 owner 决定 | 代码已修已推，待桌面发版/实机核验 | `cotyk-bridge/bridge/{wire_canonical,api_interactions,wire_warmup}.py`；`kimi-desktop/.../{InboxScreen,Api,OwnerInboxState}.kt` |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
