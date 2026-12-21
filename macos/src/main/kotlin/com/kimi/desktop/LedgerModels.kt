@@ -59,6 +59,12 @@ data class OwnerInboxAction(
 /** G15-REJECT：服务端 g15_reason 拒因回注要求（占位提示 ≥10 字） */
 const val G15_REJECT_REASON_MIN_LENGTH = 10
 
+/** BUDGET-AMENDMENT：与服务端 task_action 预算耗尽门禁一致 */
+val BUDGET_EXHAUSTED_REASONS = setOf("dispatch_budget_exhausted", "attempts_exhausted", "reworks_exhausted")
+const val BUDGET_AMEND_REASON_MIN_LENGTH = 10
+
+internal fun isBudgetExhaustedReason(reason: String): Boolean = reason in BUDGET_EXHAUSTED_REASONS
+
 internal fun ownerInboxGroup(kind: String): OwnerInboxGroup = when (kind) {
     "merge_approval", "plan_approval", "batch_merge", "batch_merge_approval", "g15_approval" -> OwnerInboxGroup.Approvals
     "shadow_progress", "auto_merge" -> OwnerInboxGroup.Decisions

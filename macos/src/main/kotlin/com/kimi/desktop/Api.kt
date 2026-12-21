@@ -281,9 +281,16 @@ object Api {
      * action ∈ cancel（终止）/ redispatch（重派）/ takeover（接管失联/超时任务）。
      * note：人工重派附言，服务端注入工人下一轮 prompt（FIX-NOTE-REPLAY）。
      */
-    fun taskAction(baseUrl: String, taskPrefix: String, action: String, note: String = "") {
+    fun taskAction(
+        baseUrl: String, taskPrefix: String, action: String, note: String = "",
+        budgetAmendment: Boolean = false, amendReason: String = ""
+    ) {
         val payload = JSONObject().put("action", action)
         if (note.isNotBlank()) payload.put("note", note.trim())
+        if (budgetAmendment) {
+            payload.put("budget_amendment", true)
+            if (amendReason.isNotBlank()) payload.put("amend_reason", amendReason.trim())
+        }
         val resp = MiniHttp.post("${baseUrl.trimEnd('/')}/api/v1/tasks/${ledgerPathSegment(taskPrefix)}/action", ledgerHeaders(), payload.toString(), timeoutMs = 15_000)
         checkInboxAction(resp.code, resp.body)
     }
@@ -324,7 +331,10 @@ object Api {
         )
     }
 
-    fun performOwnerInboxAction(baseUrl: String, item: InboxItem, action: OwnerInboxAction, input: String = "", note: String = "") {
+    fun performOwnerInboxAction(
+        baseUrl: String, item: InboxItem, action: OwnerInboxAction,
+        input: String = "", note: String = "", amendReason: String = ""
+    ) {
         // g15_approval 固定走 /approve + kind 契约（风险二次确认凭据），不走 actions 声明的地址
         if (item.kind == "g15_approval") {
             when (action.name) {
@@ -367,7 +377,11 @@ object Api {
                 val payload = JSONObject().put("action", "approve").put("token", item.batchToken)
                 postLedgerAction(baseUrl, "/api/v1/plans/${ledgerPathSegment(item.planPrefix.ifEmpty { item.planId })}/merge-batch", payload)
             }
-            action.name in setOf("redispatch", "takeover", "cancel") && item.taskId.isNotEmpty() -> taskAction(baseUrl, item.taskId, action.name, note)
+            action.name in setOf("redispatch", "takeover", "cancel") && item.taskId.isNotEmpty() -> taskAction(
+                baseUrl, item.taskId, action.name, note,
+                budgetAmendment = action.name != "cancel" && isBudgetExhaustedReason(item.reason),
+                amendReason = amendReason
+            )
             else -> throw ApiException(501, "账本尚未提供「${action.label}」接口，请通过来源会话或飞书处理")
         }
     }
@@ -430,6 +444,17 @@ object Api {
         if (role != "user") return false
         val t = text.trimStart()
         return t.startsWith("<system-reminder>") || t.startsWith("<cron-fire") || t.startsWith("<notification")
+    }
+
+    /** 兼容剥离历史 user 文本开头的 <hook_result>…</hook_result>（旧桥或原生透传兜底） */
+    internal fun stripHookResultPrefix(text: String): String {
+        var s = text.trimStart()
+        while (s.startsWith("<hook_result")) {
+            val end = s.indexOf("</hook_result>", startIndex = 12)
+            if (end < 0) break
+            s = s.substring(end + "</hook_result>".length).trimStart()
+        }
+        return s
     }
 
 
@@ -865,8 +890,10 @@ object Api {
             }
         }
         if (sb.isEmpty() && imageFileIds.isEmpty()) return null
+        val finalText = if (role == "user") stripHookResultPrefix(sb.toString()) else sb.toString()
+        if (finalText.isEmpty() && imageFileIds.isEmpty()) return null
         return HistoryMessage(
-            m.optString("id"), role, sb.toString(), m.optString("created_at", ""), imageFileIds,
+            m.optString("id"), role, finalText, m.optString("created_at", ""), imageFileIds,
             // canonical 桥未把 tool_name/tool_done 随 items 透出，这里容忍两种携带位置
             toolName = m.optString("tool_name", m.optJSONObject("tool")?.optString("tool_name", "") ?: ""),
             toolDone = m.optBoolean("tool_done", true),
@@ -934,7 +961,7 @@ object Api {
                     val kind = item.optJSONObject("origin")?.optString("kind") ?: ""
                     if (kind != "user") continue
                 }
-                val text = item.optString("text", "")
+                val text = if (role == "user") stripHookResultPrefix(item.optString("text", "")) else item.optString("text", "")
                 if (text.isNotEmpty() && isPhantomUserText(role, text)) continue
                 val imageFileIds = ArrayList<String>()
                 val atts = item.optJSONArray("attachments")
@@ -1030,8 +1057,9 @@ object Api {
             oldestOrdinal = oldest,
             metaDescription = meta?.optString("description", "") ?: "",
             metaAgentId = meta?.optString("agent_id", "") ?: "",
-            metaSubagentType = meta?.optString("subagent_type", "") ?: "",
-            metaStatus = meta?.optString("status", "") ?: ""
+            metaSubagentType = meta?.optString("subagent_type", meta.optString("agentType", "")) ?: "",
+            metaStatus = meta?.optString("status", if (meta.optBoolean("finished", false)) "finished" else "") ?: "",
+            metaUsage = meta?.optJSONObject("usage")
         )
     }
 
@@ -1063,6 +1091,92 @@ object Api {
             toolDone = it.optBoolean("tool_done", it.optString("status") != "running"),
             status = it.optString("status", ""),
             attachments = atts
+        )
+    }
+
+    /** 桥子代理列表端点（若桥提供 `GET /sessions/{sid}/subagents` 则优先使用；404 时返回 null 由调用方回退历史回补） */
+    fun fetchSessionSubagents(server: String, token: String, sessionId: String): List<SubagentHistoryCandidate>? {
+        val sid = agentPathSegment(sessionId, "sessionId")
+        val data = try {
+            getData(server, token, "/api/v1/sessions/$sid/subagents")
+        } catch (e: ApiException) {
+            if (e.httpCode == 404) return null
+            throw e
+        }
+        val arr = data.optJSONArray("subagents") ?: data.optJSONArray("agents") ?: data.optJSONArray("items") ?: return null
+        val out = ArrayList<SubagentHistoryCandidate>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val aid = o.optString("agent_id", o.optString("agentId"))
+            if (!SubagentTracker.isValidSubagentId(aid)) continue
+            val st = o.optString("status", "")
+            out.add(
+                SubagentHistoryCandidate(
+                    agentId = aid,
+                    subagentType = o.optString("subagent_type", o.optString("agentType")),
+                    description = o.optString("description"),
+                    parentToolCallId = o.optString("parent_tool_call_id").takeIf { it.isNotEmpty() && it != "null" },
+                    finished = st != "running" && st != "pending"
+                )
+            )
+        }
+        return out
+    }
+
+    /** 拉取主会话原始 turns 页（含 tool_call / collabAgentToolCall 完整 input/result，供历史子代理回补） */
+    fun fetchMainTurnsRaw(
+        server: String,
+        token: String,
+        sessionId: String,
+        pageSize: Int = 200,
+        beforeOrdinal: Int = 0
+    ): JSONObject {
+        val sid = agentPathSegment(sessionId, "sessionId")
+        var path = "/api/v1/sessions/$sid/agents/main/turns?page_size=$pageSize"
+        if (beforeOrdinal > 0) path += "&before_ordinal=$beforeOrdinal"
+        return getData(server, token, path)
+    }
+
+    /** 拉取 canonical /messages 原始 items（旧桥无 turns 路由时回退，含 tool_name / content） */
+    fun fetchCanonicalMessagesRaw(server: String, token: String, sessionId: String): JSONObject {
+        val sid = agentPathSegment(sessionId, "sessionId")
+        return getData(server, token, "/api/v1/sessions/$sid/messages?page_size=200")
+    }
+
+    /** 探测单个子代理 REST turns meta（状态/描述/类型/用量）；40404 表示转录尚未产出 */
+    fun probeSubagentMeta(server: String, token: String, sessionId: String, agentId: String): SubagentTurnsPage? =
+        try {
+            fetchSubagentTurns(server, token, sessionId, agentId, pageSize = 1)
+        } catch (e: ApiBusinessException) {
+            if (e.businessCode == 40404) null else throw e
+        }
+
+    /** 从子代理 turns meta 提取归并后的运行状态与用量 */
+    internal fun subagentRunFromMeta(agentId: String, page: SubagentTurnsPage?): SubagentRun? {
+        if (page == null) return null
+        val metaStatus = page.metaStatus.lowercase(java.util.Locale.US)
+        val running = metaStatus in setOf("running", "in_progress", "pending", "started")
+        val usageObj = page.metaUsage
+        val usage = usageObj?.let { u ->
+            val tu = u.optJSONObject("token_usage")
+            SubagentUsage(
+                contextUsage = if (u.has("context_usage") && !u.isNull("context_usage")) u.optDouble("context_usage") else null,
+                contextTokens = if (u.has("context_tokens") && !u.isNull("context_tokens")) u.optLong("context_tokens") else null,
+                maxContextTokens = if (u.has("max_context_tokens") && !u.isNull("max_context_tokens")) u.optLong("max_context_tokens") else null,
+                tokenInput = tu?.let { if (it.has("input")) it.optLong("input") else it.optLong("input_other") },
+                tokenOutput = tu?.optLong("output")
+            )
+        } ?: SubagentUsage()
+        return SubagentRun(
+            agentId = agentId,
+            subagentType = page.metaSubagentType,
+            status = if (running) SubagentStatus.Running else SubagentStatus.Finished,
+            description = page.metaDescription,
+            contextUsage = usage.contextUsage,
+            contextTokens = usage.contextTokens,
+            maxContextTokens = usage.maxContextTokens,
+            tokenInput = usage.tokenInput,
+            tokenOutput = usage.tokenOutput
         )
     }
 

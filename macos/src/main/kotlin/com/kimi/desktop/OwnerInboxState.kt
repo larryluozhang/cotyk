@@ -108,14 +108,19 @@ class OwnerInboxState(
         refreshUnread(namespace)
     }
 
-    suspend fun act(item: InboxItem, action: OwnerInboxAction, input: String = "", note: String = ""): Boolean {
+    suspend fun act(
+        item: InboxItem, action: OwnerInboxAction,
+        input: String = "", note: String = "", amendReason: String = ""
+    ): Boolean {
         if (busyKey != null || (action.inputRequired && input.isBlank())) return false
+        if (action.name != "cancel" && isBudgetExhaustedReason(item.reason) &&
+            amendReason.trim().length < BUDGET_AMEND_REASON_MIN_LENGTH) return false
         busyKey = item.stableKey
         error = null
         message = null
         val address = baseUrl()
         return try {
-            withContext(Dispatchers.IO) { Api.performOwnerInboxAction(address, item, action, input, note) }
+            withContext(Dispatchers.IO) { Api.performOwnerInboxAction(address, item, action, input, note, amendReason) }
             attention.markRead(address, listOf(item))
             if (address != baseUrl()) {
                 message = "${action.label}已在原账本完成；当前账本已切换"

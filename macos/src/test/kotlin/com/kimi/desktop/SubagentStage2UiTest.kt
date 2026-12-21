@@ -242,6 +242,66 @@ class SubagentStage2UiTest {
     }
 
     @Test
+    fun summaryBarHiddenWhenEmptyAndShowsRunningCountAndOpensOnClick() {
+        var runs by mutableStateOf(emptyList<SubagentRun>())
+        var clicks = 0
+        compose.setContent {
+            KimiTheme {
+                Box(Modifier.size(800.dp, 300.dp)) {
+                    SubagentSummaryBar(runs = runs, onClick = { clicks++ })
+                }
+            }
+        }
+        compose.waitForIdle()
+        assertTrue(compose.onAllNodesWithTag("subagent-summary-bar").fetchSemanticsNodes().isEmpty(), "无子代理时不渲染常驻摘要条")
+
+        runs = listOf(
+            runningRun("a1"),
+            SubagentRun("a2", "coder", status = SubagentStatus.Finished),
+            SubagentRun("a3", "Explore", status = SubagentStatus.Finished)
+        )
+        compose.waitForIdle()
+        compose.onNodeWithTag("subagent-summary-bar").assertIsDisplayed()
+        compose.onNodeWithText("子代理 · 1 运行中 / 共 3 个 ›").assertIsDisplayed()
+        compose.onNodeWithTag("subagent-summary-bar").performClick()
+        compose.waitForIdle()
+        assertEquals(1, clicks)
+
+        compose.onNodeWithTag("subagent-summary-bar").performKeyInput { pressKey(Key.Enter) }
+        compose.waitForIdle()
+        assertEquals(2, clicks, "Enter 应激活常驻摘要条")
+
+        runs = listOf(SubagentRun("a2", "coder", status = SubagentStatus.Finished))
+        compose.waitForIdle()
+        compose.onNodeWithText("子代理 · 全部完成 / 共 1 个 ›").assertIsDisplayed()
+    }
+
+    @Test
+    fun failedSubagentCardAndErrorBannerRenderFailureReason() {
+        val failed = SubagentRun(
+            agentId = "fail-1",
+            subagentType = "coder",
+            status = SubagentStatus.Failed,
+            errorMessage = "429 配额已耗尽"
+        )
+        compose.setContent {
+            KimiTheme {
+                Column(Modifier.size(800.dp, 400.dp)) {
+                    SubagentWorkingCard(run = failed, onClick = {})
+                    ErrorBanner(title = "本轮执行失败", detail = "RateLimitError: 429 配额已耗尽")
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("子代理 · coder 失败 ✕").assertIsDisplayed()
+        compose.onNodeWithText("429 配额已耗尽").assertIsDisplayed()
+        compose.onNodeWithContentDescription("查看子代理 coder 失败原因与过程").assertIsDisplayed()
+        compose.onNodeWithTag("chat-error-banner").assertIsDisplayed()
+        compose.onNodeWithText("本轮执行失败").assertIsDisplayed()
+        compose.onNodeWithText("RateLimitError: 429 配额已耗尽").assertIsDisplayed()
+    }
+
+    @Test
     fun panelStateMergesRefreshLatestAndPrependsOlderTurns() = runBlocking {
         var latestOrdinal = 2
         val loader = SubagentTranscriptLoader { _, before ->

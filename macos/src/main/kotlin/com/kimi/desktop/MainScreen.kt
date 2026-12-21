@@ -691,6 +691,73 @@ private fun HistoryMessage.toChatMessage() = ChatMessage(
     toolName = toolName, toolDone = toolDone, muted = muted
 )
 
+/** 会话子代理历史回补（Stage 3）：
+ * 1. 若桥提供会话子代理列表端点则优先使用；
+ * 2. 否则从主会话原始 turns（或 canonical /messages）中的 Agent / Task / collabAgentToolCall 工具帧提取；
+ * 3. HTTP 不可达或旧桥未透出工具字段时，回退本地 WireHistory 原始行 + 当前内存 frames；
+ * 4. 对候选 agentId 并发探测 `/agents/{aid}/turns` meta 校验 Running / Finished / 描述 / 用量。
+ * 全程在 IO 线程执行，返回前由调用方校验 activeSessionId/activeProfileId，切会话丢弃慢回调。 */
+private suspend fun backfillSessionSubagents(
+    state: AppState,
+    sessionKey: String,
+    profileId: String,
+    sessionId: String,
+    server: String,
+    token: String
+) {
+    val frameSnapshot = state.frames.toList()
+    val candidates = withContext(Dispatchers.IO) {
+        val listed = runCatching { Api.fetchSessionSubagents(server, token, sessionId) }.getOrNull()
+        if (listed != null) return@withContext listed
+        val fromRest = runCatching {
+            val raw = Api.fetchMainTurnsRaw(server, token, sessionId)
+            SubagentHistoryParser.fromTurnsJson(raw.optJSONArray("turns"))
+        }.getOrElse { err ->
+            if (err is ApiException && err.httpCode == 404) {
+                runCatching {
+                    SubagentHistoryParser.fromCanonicalJson(Api.fetchCanonicalMessagesRaw(server, token, sessionId).optJSONArray("items"))
+                }.getOrDefault(emptyList())
+            } else emptyList()
+        }
+        val fromWire = if (fromRest.isEmpty()) {
+            runCatching {
+                SubagentHistoryParser.fromWireFiles(WireHistory.locateAll(sessionId))
+            }.getOrDefault(emptyList())
+        } else emptyList()
+        val fromFrames = SubagentHistoryParser.fromStreamFrames(frameSnapshot)
+        (fromRest + fromWire + fromFrames).distinctBy { it.agentId }
+    }
+    if (candidates.isEmpty()) return
+    if (state.activeSessionId != sessionId || state.activeProfileId != profileId) return
+    state.subagents.onHistory(sessionKey, candidates)
+
+    // 对尚未确认终态的候选探测 REST meta（最多前 8 个，避免长会话突发大量请求）
+    val toProbe = candidates.filter { !state.subagents.isResolved(sessionKey, it.agentId) }.take(8)
+    if (toProbe.isEmpty()) return
+    val resolved = withContext(Dispatchers.IO) {
+        toProbe.map { c ->
+            val page = runCatching { Api.probeSubagentMeta(server, token, sessionId, c.agentId) }.getOrNull()
+            c to Api.subagentRunFromMeta(c.agentId, page)
+        }
+    }
+    if (state.activeSessionId != sessionId || state.activeProfileId != profileId) return
+    for ((candidate, probed) in resolved) {
+        state.subagents.markResolved(sessionKey, listOf(candidate.agentId))
+        if (probed != null) {
+            state.subagents.onResolved(
+                sessionKey,
+                probed.copy(
+                    subagentType = probed.subagentType.ifEmpty { candidate.subagentType },
+                    description = probed.description.ifEmpty { candidate.description }
+                )
+            )
+        } else if (candidate.finished) {
+            // 40404：同步完成的子代理转录尚未落盘时按已完成展示，点击面板仍走 40404 优雅空态
+            state.subagents.onResolved(sessionKey, SubagentRun(candidate.agentId, status = SubagentStatus.Finished))
+        }
+    }
+}
+
 /**
  * 拉一页历史：统一走桥 API（桥归一后本机会话亦由 9102 桥档案下发）。
  * WireHistory 直读保留为桥不可达（HTTP 拉取失败且本机存在 wire.jsonl）时的兜底。
@@ -759,6 +826,9 @@ private suspend fun refreshHistory(state: AppState, sessionId: String, profile: 
             prompts.queued,
             prompts.active
         )
+        if (state.lastReconcileChanged) {
+            (profile ?: state.activeProfile())?.let { p -> runCatching { backfillSessionSubagents(state, "$profileId:$sessionId", profileId, sessionId, state.server(p), state.token(p)) } }
+        }
         prompts
     } catch (e: Exception) {
         AppLog.error("MAIN", "refreshHistory 失败", e)
@@ -1330,6 +1400,18 @@ private fun Sidebar(
                     overflow = TextOverflow.Ellipsis
                 )
             }
+            QuietButton(
+                onClick = {
+                    // 直达：在当前「新建到」的主机上新建工作区（登记主机目录）
+                    targetPickerHostId = state.newTargetProfile()?.id ?: ""
+                    newWsError = null
+                    newWsPath = ""
+                    newWsDialogOpen = true
+                },
+                modifier = Modifier.heightIn(min = 36.dp)
+            ) {
+                Text("＋ 工作区")
+            }
             QuietButton(onClick = { archiveManagerOpen = true }, modifier = Modifier.heightIn(min = 36.dp)) {
                 Text("已归档")
             }
@@ -1345,7 +1427,11 @@ private fun Sidebar(
                     Text(if (targetPickerHostId.isEmpty()) "新会话目标：选择主机" else "新会话目标：选择工作区")
                 },
                 text = {
-                    Column {
+                    // FIX-PICKER-SCROLL：工作区/主机多时必须限高 + 纵向滚动（滚轮/拖动），
+                    // 否则长列表把对话框撑出屏幕，后面的工作区看不到也点不到。
+                    Column(
+                        modifier = Modifier.heightIn(max = dialogTextMaxHeight(fraction = 0.65f, cap = 460.dp)).verticalScroll(rememberScrollState())
+                    ) {
                         if (targetPickerHostId.isEmpty()) {
                             // CP-SLIM-V2-D：未配对新装 App → 主机选择器空态引导配对
                             if (state.needsPairingGuidance) {
@@ -1370,6 +1456,18 @@ private fun Sidebar(
                                 modifier = Modifier.padding(bottom = 4.dp)
                             )
                             val list = state.workspacesByProfile[targetPickerHostId].orEmpty()
+                            // 新建工作区入口放最上面、带强调色：在主机目录上登记新工作区（POST /api/v1/workspaces）
+                            QuietButton(
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
+                                onClick = {
+                                    newWsError = null
+                                    newWsPath = ""
+                                    newWsDialogOpen = true
+                                }
+                            ) {
+                                Text("＋ 新建工作区（输入主机目录）…", color = InteractionAccent, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            HorizontalDivider(color = BorderSubtle, thickness = Dp.Hairline)
                             if (list.isEmpty()) {
                                 QuietButton(
                                     modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp),
@@ -1392,17 +1490,6 @@ private fun Sidebar(
                                     Text(w.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 HorizontalDivider(color = BorderSubtle, thickness = Dp.Hairline)
-                            }
-                            HorizontalDivider(color = BorderSubtle, thickness = Dp.Hairline)
-                            QuietButton(
-                                modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp),
-                                onClick = {
-                                    newWsError = null
-                                    newWsPath = ""
-                                    newWsDialogOpen = true
-                                }
-                            ) {
-                                Text("＋ 新建工作区（输入主机目录）…", color = InteractionAccent, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -1768,7 +1855,7 @@ private fun Sidebar(
             }
         }
         if (newWsDialogOpen) {
-            val host = state.profiles.firstOrNull { it.id == targetPickerHostId }
+            val host = state.profiles.firstOrNull { it.id == targetPickerHostId } ?: state.newTargetProfile()
             AlertDialog(
                 modifier = Modifier.dialogShadow(),
                 shape = ShapeXl,
@@ -2214,6 +2301,9 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
     val selectedAgentId = selectedSubagent?.agentId
     val selectedRun = selectedSubagent?.let { sel -> state.subagents.runs.firstOrNull { it.agentId == sel.agentId } ?: sel }
     // 输入框草稿按主机 + 会话隔离（state.drafts 持久于重组，切走再切回时恢复）
+    // 顶部常驻子代理摘要条：点击展开卡片列表并滚动定位到消息流底部子代理 section
+    var subagentSectionExpanded by remember(sessionKey) { mutableStateOf(false) }
+    var subagentLocateNonce by remember(sessionKey) { mutableStateOf(0) }
     var input by remember(sessionKey) { mutableStateOf(state.drafts[sessionKey] ?: "") }
     // 待发图片与上传中标记（切会话不保留；输入框文本则按会话保留在 state.drafts）
     var pendingImage by remember { mutableStateOf<PendingImage?>(null) }
@@ -2241,6 +2331,7 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
         val server = state.server(profile)
         val token = state.token(profile)
         state.stopWs()
+        state.turnFailure = null
         state.messages.clear()
         state.frames.clear()
         state.pendingApprovals.clear()
@@ -2324,17 +2415,27 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                 }
             }
             override fun onTurnState(turnState: String, error: String?) {
+                if (state.activeSessionId != sessionId || state.activeProfileId != profileId) return
                 when (turnState) {
                     "running" -> { state.busy = true; state.setSessionBusy(sessionId, true) }
                     "completed", "failed", "cancelled" -> {
                         state.busy = false
                         state.setSessionBusy(sessionId, false)
                         state.requestSidebarRefresh()
-                        if (error != null) state.chatError = error
-                        // turn 结束：重拉历史对齐（未确认回显保留），清空流式缓冲
+                        if (turnState == "failed") {
+                            val summary = error?.takeIf { it.isNotBlank() } ?: "模型调用或轮次执行失败（服务端未返回详细原因）"
+                            state.turnFailure = summary
+                            state.chatError = summary
+                        } else if (turnState == "completed") {
+                            state.turnFailure = null
+                        }
+                        // turn 结束：重拉历史对齐（未确认回显保留），清空流式缓冲；同步回补当轮子代理终态
                         scope.launch {
-                            refreshHistory(state, sessionId)
+                            val queue = refreshHistory(state, sessionId)
                             state.frames.clear()
+                            if (queue != null && !state.lastReconcileChanged) {
+                                runCatching { backfillSessionSubagents(state, sessionKey, profileId, sessionId, server, token) }
+                            }
                         }
                     }
                 }
@@ -2383,6 +2484,11 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
             val messagesDef = async(Dispatchers.IO) { runCatching { loadHistoryPage(state, sessionId, server, token) ?: Api.MessagesPage(emptyList(), false) } }
             val promptsDef = async(Dispatchers.IO) { runCatching { Api.listQueuedPrompts(server, token, sessionId) } }
             val profileDef = async(Dispatchers.IO) { runCatching { Api.getProfile(server, token, sessionId) } }
+            // 子代理历史回补：与 WS 订阅、主历史并发拉取；切会话后内部校验丢弃慢回调
+            launch {
+                runCatching { backfillSessionSubagents(state, sessionKey, profileId, sessionId, server, token) }
+                    .onFailure { AppLog.log("SUBAGENT", "历史回补跳过: ${it.message}") }
+            }
 
             // 历史 + 队列：最先让用户看到消息列表
             try {
@@ -2807,6 +2913,26 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
             HorizontalDivider(color = BorderSubtle, thickness = Dp.Hairline)
         }
 
+        // 常驻子代理入口：当前会话有子代理时显示紧凑摘要条，无子代理不渲染、不占空间
+        if (subagentRuns.isNotEmpty()) {
+            SubagentSummaryBar(
+                runs = subagentRuns,
+                expanded = subagentSectionExpanded,
+                onClick = {
+                    subagentSectionExpanded = !subagentSectionExpanded
+                    subagentLocateNonce++
+                }
+            )
+            if (subagentSectionExpanded) {
+                SubagentCardList(
+                    runs = subagentRuns,
+                    onSelect = { run -> selectedSubagent = run },
+                    horizontalPadding = 32.dp
+                )
+            }
+            HorizontalDivider(color = BorderSubtle, thickness = Dp.Hairline)
+        }
+
         // 计划/Swarm 模式视觉提示
         val modeHints = buildList {
             if (state.sessionProfile?.planMode == true) add("计划模式：助手只规划不执行")
@@ -2828,15 +2954,12 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
             }
         }
 
-        state.chatError?.let {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                StatusDot(StatusDanger)
-                Text(it, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-            }
+        state.chatError?.let { err ->
+            ErrorBanner(
+                title = if (state.turnFailure != null) "执行失败" else "错误",
+                detail = err,
+                onDismiss = { state.chatError = null; state.turnFailure = null }
+            )
         }
 
         // 消息区
@@ -2855,6 +2978,13 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                 // LazyColumn 把按 key 缓存的旧状态套到新内容上，中段项被错渲染/丢失；且对列表用
                 // 匿名 mutableStateListOf 的 filter 快照做 items，key 派生不稳定。稳定 key（消息 id/
                 // frameId）+ contentType 区分气泡类型后，复用按内容类型对齐，丢项病灶消除。
+                LaunchedEffect(subagentLocateNonce) {
+                    if (subagentLocateNonce > 0) {
+                        autoFollowBottom = false
+                        val idx = listState.layoutInfo.totalItemsCount - 1
+                        if (idx >= 0) listState.animateScrollToItem(idx)
+                    }
+                }
                 LazyColumn(state = listState, modifier = Modifier.fillMaxSize().padding(vertical = 16.dp)) {
                     // 顶部：加载更早历史（前插；keyed items 保持滚动位置不跳动）
                     if (state.historyHasMore || state.olderLoading) {
@@ -2953,13 +3083,30 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                             }
                         }
                     }
-                    // 当轮子代理卡片独立 section：只走 WS 不落主 messages jsonl，refreshHistory / frames.clear() 不清空
-                    if (subagentRuns.isNotEmpty()) {
-                        item(key = "subagent-section", contentType = "subagent-section") {
-                            SubagentCardList(
-                                runs = subagentRuns,
-                                onSelect = { run -> selectedSubagent = run }
+                    // turn / llm 失败：在对话流末尾内联展示明确失败原因，不再无声停止
+                    if (state.turnFailure != null) {
+                        item(key = "turn-failure-banner", contentType = "error-banner") {
+                            ErrorBanner(
+                                title = "本轮执行失败",
+                                detail = state.turnFailure.orEmpty()
                             )
+                        }
+                    }
+                    // 子代理卡片 section：WS + 历史回补共同维护，refreshHistory / frames.clear() 不清空；
+                    // 顶部摘要条展开时已展示同一列表，此处不重复渲染，仅保留锚点供定位
+                    if (subagentRuns.isNotEmpty() && !subagentSectionExpanded) {
+                        item(key = "subagent-section", contentType = "subagent-section") {
+                            Column(modifier = Modifier.fillMaxWidth().testTag("subagent-section-anchor")) {
+                                SubagentCardList(
+                                    runs = subagentRuns,
+                                    onSelect = { run -> selectedSubagent = run },
+                                    showHeader = true
+                                )
+                            }
+                        }
+                    } else if (subagentRuns.isNotEmpty()) {
+                        item(key = "subagent-section", contentType = "subagent-section") {
+                            Spacer(Modifier.fillMaxWidth().height(1.dp).testTag("subagent-section-anchor"))
                         }
                     }
                     if (state.historyLoading) {

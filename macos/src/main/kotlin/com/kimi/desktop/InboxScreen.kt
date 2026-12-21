@@ -145,6 +145,8 @@ internal fun OwnerInboxPanel(
     var input by remember { mutableStateOf("") }
     // FIX-NOTE-REPLAY：重派附言，随 ActionBody.note 上报（注入工人下一轮 prompt）
     var note by remember { mutableStateOf("") }
+    // BUDGET-AMENDMENT：预算耗尽类 blocked 重派须附追加理由（≥10 字）
+    var amendReason by remember { mutableStateOf("") }
     // FIX-AUTOM-1C：auto_merge 放量卡数据源——进 Inbox 时拉 GET /auto-merge/status，卡面与按钮共用
     var autoMergeStatus by remember { mutableStateOf<Api.AutoMergeStatus?>(null) }
     var canaryConfirm by remember { mutableStateOf<InboxItem?>(null) }
@@ -179,6 +181,7 @@ internal fun OwnerInboxPanel(
         if (action.inputLabel.isNotEmpty() || action.destructive || action.noteLabel.isNotEmpty()) {
             input = ""
             note = ""
+            amendReason = ""
             dialog = InboxActionDialog(item, action)
         } else scope.launch { inbox.act(item, action) }
     }
@@ -264,13 +267,28 @@ internal fun OwnerInboxPanel(
                     if (pending.action.noteLabel.isNotEmpty()) {
                         LedgerInput(note, { note = it }, pending.action.noteLabel, Modifier.testTag("inbox-action-note"), enabled = inbox.busyKey == null)
                     }
+                    val needsBudgetAmend = pending.action.name != "cancel" && isBudgetExhaustedReason(pending.item.reason)
+                    if (needsBudgetAmend) {
+                        Text(
+                            "该任务因预算/重试次数耗尽而阻塞（${pending.item.reason}），重派将追加一轮总预算并记录审计事件。",
+                            style = CotykTypography.metadata, color = TextSecondary
+                        )
+                        LedgerInput(
+                            amendReason, { amendReason = it },
+                            "预算追加理由（必填，至少 $BUDGET_AMEND_REASON_MIN_LENGTH 字）",
+                            Modifier.testTag("inbox-action-amend-reason"), enabled = inbox.busyKey == null
+                        )
+                    }
                     LedgerFeedback(inbox.error, null)
                 }
             },
             confirmButton = {
                 PrimaryButton(
-                    onClick = { scope.launch { if (inbox.act(pending.item, pending.action, input, note)) dialog = null } },
-                    enabled = inbox.busyKey == null && (!pending.action.inputRequired || input.isNotBlank()),
+                    onClick = { scope.launch { if (inbox.act(pending.item, pending.action, input, note, amendReason)) dialog = null } },
+                    enabled = inbox.busyKey == null &&
+                        (!pending.action.inputRequired || input.isNotBlank()) &&
+                        (pending.action.name == "cancel" || !isBudgetExhaustedReason(pending.item.reason) ||
+                            amendReason.trim().length >= BUDGET_AMEND_REASON_MIN_LENGTH),
                     modifier = Modifier.testTag("inbox-action-confirm")
                 ) { Text(if (inbox.busyKey == null) "确认${pending.action.label}" else "处理中…", style = CotykTypography.label) }
             },

@@ -64,6 +64,8 @@ class WsClient(
         fun onInteraction(json: JSONObject) {}
         /** 子代理生命周期/用量流（cotyk-bridge v1.7.11+ subagent.* op）。默认空实现 */
         fun onSubagentEvent(event: SubagentStreamEvent) {}
+        /** 桥/SDK 广播的 op 级错误（如 llm.failed），默认转发到 onTurnState("failed", ...) */
+        fun onStreamError(reason: String, error: String) { onTurnState("failed", error) }
     }
 
     private enum class Proto { OLD, NEW }
@@ -483,7 +485,7 @@ class WsClient(
             "transcript.op" -> {
                 // 桥 subscribe_v3 / 2.7.0 新协议单 op 信封：{"type":"transcript.op","op":{...},"seq":N}
                 val op = msg.optJSONObject("op") ?: return
-                if (isSubagentOp(op)) dispatchSubagentOp(op) else dispatchOps(JSONArray().put(op))
+                dispatchOps(JSONArray().put(op), msg.optString("session_id"))
             }
             "transcript.ops" -> {
                 // 防御：新协议通道收到批帧时同样提取子代理 op，不触碰普通帧过滤
@@ -528,13 +530,22 @@ class WsClient(
                     return
                 }
                 // ended 映射到旧状态字，让 MainScreen 的结束清理（历史对齐+清帧）生效
-                val state = when (turn.optString("outcome")) {
+                val outcome = turn.optString("outcome")
+                val state = when (outcome) {
                     "failed" -> "failed"
                     "interrupted" -> "cancelled"
                     else -> "completed"
                 }
-                val error = if (state == "failed") turn.optString("end_reason").ifEmpty { null } else null
+                val error = if (state == "failed") extractErrorMessage(turn) else null
                 listener.onTurnState(state, error)
+            }
+            "llm.failed" -> {
+                if (!isMainAgent(msg)) return
+                listener.onStreamError(msg.optString("reason", ""), extractErrorMessage(msg) ?: "LLM 调用失败")
+            }
+            "turns.failed" -> {
+                if (!isMainAgent(msg)) return
+                listener.onStreamError("turns.failed", extractErrorMessage(msg) ?: "轮次执行失败")
             }
             "item.started", "item.ended" -> {
                 if (!isMainAgent(msg)) return
@@ -577,7 +588,9 @@ class WsClient(
         }
     }
 
-    private fun isMainAgent(msg: JSONObject) = msg.optString("agent_id", "main") == "main"
+    private fun isMainAgent(msg: JSONObject) =
+        msg.optString("agent_id", "main") == "main" &&
+            (msg.optString("session_id").isEmpty() || msg.optString("session_id") == sessionId)
 
     /** 新协议 item_id → type 缓存：item.delta 只有 item_id，靠它判定流式阶段（thinking/streaming） */
     private val itemKinds = HashMap<String, String>()
@@ -722,9 +735,11 @@ class WsClient(
         }
     }
 
-    private fun dispatchOps(ops: JSONArray) {
+    private fun dispatchOps(ops: JSONArray, envelopeSessionId: String = "") {
         for (i in 0 until ops.length()) {
             val op = ops.optJSONObject(i) ?: continue
+            val opSessionId = envelopeSessionId.ifEmpty { op.optString("session_id") }
+            if (opSessionId.isNotEmpty() && opSessionId != sessionId) continue
             when (op.optString("op")) {
                 "frame.upsert" -> {
                     val frame = op.optJSONObject("frame") ?: continue
@@ -782,17 +797,22 @@ class WsClient(
                 "turn.upsert" -> {
                     val turn = op.optJSONObject("turn") ?: continue
                     val state = turn.optString("state", "")
-                    val err = if (turn.isNull("error")) null else turn.getString("error")
+                    val err = if (state == "failed") extractErrorMessage(turn)
+                    else if (turn.isNull("error")) null else extractErrorMessage(turn)
                     listener.onTurnState(state, err)
                 }
-                "subagent.started", "subagent.event", "subagent.finished" -> dispatchSubagentOp(op)
+                "llm.failed" -> {
+                    if (op.optString("agent_id", "main") != "main") continue
+                    listener.onStreamError(op.optString("reason", ""), extractErrorMessage(op) ?: "LLM 调用失败")
+                }
+                "subagent.started", "subagent.event", "subagent.finished", "subagent.failed" -> dispatchSubagentOp(op)
                 // 旧版兼容 op {"op":"subagent","event":{...}}：与结构化 subagent.* 同批下发，忽略避免重复计数
             }
         }
     }
 
     private fun isSubagentOp(op: JSONObject): Boolean =
-        op.optString("op") in setOf("subagent.started", "subagent.event", "subagent.finished")
+        op.optString("op") in setOf("subagent.started", "subagent.event", "subagent.finished", "subagent.failed")
 
     /** 解析桥端 subagent.started / subagent.event / subagent.finished 裸 op（旧 transcript.ops 与新 transcript.op 共用） */
     private fun dispatchSubagentOp(op: JSONObject) {
@@ -814,9 +834,33 @@ class WsClient(
                 usage = usage
             )
             "subagent.finished" -> SubagentStreamEvent.Finished(agentId, type, parentToolCallId, usage)
+            "subagent.failed" -> SubagentStreamEvent.Failed(
+                agentId, type, parentToolCallId, extractErrorMessage(op) ?: "子代理执行失败", usage
+            )
             else -> return
         }
         listener.onSubagentEvent(event)
+    }
+
+    companion object {
+        /** 从 turn / llm.failed / subagent.failed 载荷提取人类可读错误摘要：
+         * 兼容 error 为字符串或 {"message": ..., "type"/"code": ...} 对象、end_reason、reason。 */
+        internal fun extractErrorMessage(obj: JSONObject): String? {
+            when (val err = obj.opt("error")) {
+                is JSONObject -> {
+                    val msg = err.optString("message").ifEmpty { err.optString("msg") }
+                    if (msg.isNotEmpty()) return msg
+                    val code = err.optString("code").ifEmpty { err.optString("type") }
+                    if (code.isNotEmpty()) return code
+                }
+                is String -> if (err.isNotBlank() && err != "null") return err
+            }
+            for (key in listOf("error_message", "message", "end_reason", "reason")) {
+                val v = obj.optString(key, "")
+                if (v.isNotEmpty() && v != "null") return v
+            }
+            return null
+        }
     }
 
     private fun parseSubagentUsage(obj: JSONObject?): SubagentUsage {

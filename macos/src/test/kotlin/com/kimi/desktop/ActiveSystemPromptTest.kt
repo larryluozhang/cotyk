@@ -103,4 +103,26 @@ class ActiveSystemPromptTest {
         // 但也绝不标「未送达」：会话仍忙（不属于 executable idle）
         assertTrue(state.pendingEchoes.single().undelivered.not(), "system active ≠ 空闲，不能标未送达")
     }
+
+    @Test
+    fun `hook_result 前缀剥离后历史能确认回显且顺序正常`() {
+        val hook = "<hook_result hook_event=\"UserPromptSubmit\">\n<<<HANDOFF\n# 交接\nHANDOFF>>>\n</hook_result>\n"
+        val parsed = Api.parseCanonicalItem(JSONObject()
+            .put("id", "u1").put("role", "user")
+            .put("content", org.json.JSONArray().put(JSONObject().put("type", "text").put("text", hook + "我的回显")))
+            .put("created_at", "2026-12-21T10:00:00Z"))
+        assertEquals("我的回显", parsed?.text)
+
+        val state = AppState()
+        state.pendingEchoes.add(PendingEcho("e1", "s1", "我的回显", queued = false, createdAt = 1_000L))
+        state.reconcileHistory(
+            listOf(
+                ChatMessage("u1", "user", parsed!!.text, timeMillis = 1_000L),
+                ChatMessage("a1", "assistant", "收到", timeMillis = 2_000L)
+            ),
+            "s1", emptyList()
+        )
+        assertTrue(state.pendingEchoes.isEmpty(), "历史确认后回显必须移除，不得堆在列表尾部")
+        assertEquals(listOf("u1", "a1"), state.messages.map { it.id })
+    }
 }

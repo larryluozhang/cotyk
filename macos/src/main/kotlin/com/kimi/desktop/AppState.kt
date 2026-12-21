@@ -223,6 +223,8 @@ class AppState {
     var phase by mutableStateOf("")
     var wsConnected by mutableStateOf(false)
     var chatError by mutableStateOf<String?>(null)
+    /** 本轮 turn / llm 失败摘要（对话流内联错误条与顶部横幅共用；切会话/新成功轮次清空） */
+    var turnFailure by mutableStateOf<String?>(null)
 
     /** 当前会话上下文使用量（token）；<0 表示未知。来源优先级：WS reset 快照/meta.merge > GET session usage 兜底 */
     var contextTokens by mutableStateOf(-1L)
@@ -247,7 +249,7 @@ class AppState {
     var wsClient: WsClient? = null
 
     /** Stage 2：会话级子代理状态（按 "$profileId:$sessionId" 隔离；turn 结束 refreshHistory 不清空） */
-    val subagents = SubagentSessionStore()
+    val subagents = SubagentSessionStore(cache = SubagentDiskCache())
 
     /** 当前会话的模式档（agent_config）；null=未加载 */
     var sessionProfile by mutableStateOf<Api.SessionProfile?>(null)

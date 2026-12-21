@@ -147,6 +147,26 @@ class LedgerApiTest {
     }
 
     @Test
+    fun redispatchBudgetExhaustedSendsExplicitAmendment() {
+        LedgerTestServer { LedgerTestResponse("""{"ok":true}""") }.use { server ->
+            val item = InboxItem("blocked_task", "medium", taskId = "task-budget", reason = "attempts_exhausted")
+            val action = ownerInboxActions(item).first()
+            Api.performOwnerInboxAction(server.url, item, action, note = "先对齐 main", amendReason = "需要追加预算完成模型池修复")
+            val body = server.requests.last().json()
+            assertEquals("/api/v1/tasks/task-budget/action", server.requests.last().path)
+            assertEquals("redispatch", body.getString("action"))
+            assertEquals("先对齐 main", body.getString("note"))
+            assertEquals(true, body.getBoolean("budget_amendment"))
+            assertEquals("需要追加预算完成模型池修复", body.getString("amend_reason"))
+
+            val normal = InboxItem("blocked_task", "medium", taskId = "task-normal", reason = "merge_conflict")
+            Api.performOwnerInboxAction(server.url, normal, ownerInboxActions(normal).first(), amendReason = "不应发送")
+            assertFalse(server.requests.last().json().has("budget_amendment"))
+            assertFalse(server.requests.last().json().has("amend_reason"))
+        }
+    }
+
+    @Test
     fun g15ApprovalParsesRiskCardAndApprovesWithKindToken() {
         LedgerTestServer { LedgerTestResponse("""{"ok":true}""") }.use { server ->
             val item = parseInboxItem(JSONObject("""{"kind":"g15_approval","severity":"high","mr_prefix":"mr-g15","task_id":"task-g15","task_title":"G1.5 批2 入账","risk_tier":"high","risk":{"summary":"命中高危规则","hits":[{"rule":"危险删除","severity":"high","detail":"rm -rf 目标目录"},{"rule":"外发数据","severity":"medium","detail":"外网上传凭据"},{"rule":"第三条","detail":"不进列表"},{"rule":"第四条","detail":"不进列表"}]},"g15_token":"g15-token","g15_expires_at":"2026-11-19T20:00:00+08:00"}"""))

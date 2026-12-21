@@ -123,6 +123,33 @@ class LedgerUiTest {
         }
     }
 
+    @Test
+    fun budgetExhaustedRedispatchRequiresAmendReason() {
+        val posted = AtomicBoolean(false)
+        LedgerTestServer { request ->
+            if (request.method == "POST") {
+                posted.set(true)
+                LedgerTestResponse("""{"ok":true,"status":"pending"}""")
+            } else LedgerTestResponse("""{"items":[
+                {"kind":"blocked_task","severity":"medium","task_id":"task-budget","task_title":"模型池过滤","blocked_reason":"attempts_exhausted"}
+            ]}""")
+        }.use { server ->
+            val inbox = OwnerInboxState({ server.url }, notify = {})
+            inbox.selectedGroup = OwnerInboxGroup.Decisions
+            compose.setContent { KimiTheme { Column(Modifier.size(780.dp, 760.dp)) { OwnerInboxPanel(inbox, onBack = {}) } } }
+            compose.waitUntil(10_000) { inbox.items.isNotEmpty() && !inbox.loading }
+            compose.onNodeWithText("重派").performClick()
+            compose.onNodeWithText("预算追加理由（必填，至少 10 字）").assertIsDisplayed()
+            compose.onNodeWithTag("inbox-action-confirm").assertIsNotEnabled()
+            compose.onNodeWithTag("inbox-action-amend-reason").performTextInput("追加预算以完成 runner_id 模型池过滤")
+            compose.onNodeWithTag("inbox-action-confirm").performClick()
+            compose.waitUntil(10_000) { posted.get() && inbox.busyKey == null }
+            val body = server.requests.first { it.method == "POST" }.json()
+            assertEquals(true, body.getBoolean("budget_amendment"))
+            assertEquals("追加预算以完成 runner_id 模型池过滤", body.getString("amend_reason"))
+        }
+    }
+
     private fun save(name: String, tag: String? = null) {
         val output = File("build/reports/ledger-ui/$name.png")
         output.parentFile.mkdirs()

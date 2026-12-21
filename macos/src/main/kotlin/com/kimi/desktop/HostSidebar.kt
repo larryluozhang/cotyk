@@ -45,7 +45,7 @@ enum class HostFailureKind {
     }
 }
 
-/** 单主机侧栏拉取退避参数（详见 2026-12-17 评审 /tmp/t3-vs-cotyk-review.md §四） */
+/** 单主机侧栏拉取退避参数（详见 2026-12-17 评审 cotyk/docs/20261217-t3-vs-cotyk-review.md §四） */
 object SidebarBackoff {
     const val BASE_DELAY_MS = 2_000L
     const val MAX_DELAY_MS = 60_000L

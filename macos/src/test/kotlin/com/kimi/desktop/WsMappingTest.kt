@@ -143,4 +143,67 @@ class WsMappingTest {
         assertEquals("approval", rec.interaction?.optString("kind"))
         assertEquals(100L to 200L, rec.usage)
     }
+
+    @Test
+    fun `llm failed frame maps reason and error to failed turn state`() {
+        val rec = Recorder()
+        val ws = client(rec)
+        ws.handleNew(JSONObject().put("type", "llm.failed").put("agent_id", "main")
+            .put("reason", "RateLimitError").put("error", "429 too many requests"))
+        // 子代理 agent_id 的 llm.failed 不污染主对话状态
+        ws.handleNew(JSONObject().put("type", "llm.failed").put("agent_id", "sub-1")
+            .put("reason", "Timeout").put("error", "sub timeout"))
+        // 其他会话的 llm.failed 不串台
+        ws.handleNew(JSONObject().put("type", "llm.failed").put("session_id", "other")
+            .put("reason", "Timeout").put("error", "other session"))
+        assertEquals(listOf<Pair<String, String?>>("failed" to "429 too many requests"), rec.turns)
+    }
+
+    @Test
+    fun `transcript op llm failed in new protocol maps error summary`() {
+        val rec = Recorder()
+        val ws = client(rec)
+        ws.handleNew(JSONObject().put("type", "transcript.op").put("session_id", "s1")
+            .put("op", JSONObject().put("op", "llm.failed").put("reason", "APIError").put("error", "provider unavailable")))
+        assertEquals(listOf<Pair<String, String?>>("failed" to "provider unavailable"), rec.turns)
+    }
+
+    @Test
+    fun `turn ended with structured error object extracts message`() {
+        val rec = Recorder()
+        val ws = client(rec)
+        ws.handleNew(JSONObject().put("type", "turn.ended").put("agent_id", "main")
+            .put("turn", JSONObject().put("turn_id", "t9").put("outcome", "failed")
+                .put("error", JSONObject().put("message", "context window exceeded").put("code", "CTX_FULL"))))
+        ws.handleNew(JSONObject().put("type", "turn.ended").put("agent_id", "main")
+            .put("turn", JSONObject().put("turn_id", "t10").put("outcome", "failed")))
+        assertEquals(
+            listOf<Pair<String, String?>>("failed" to "context window exceeded", "failed" to null),
+            rec.turns
+        )
+    }
+
+    @Test
+    fun `old protocol turn upsert failed with object or string error maps reason`() {
+        val rec = Recorder()
+        val ws = WsClient("http://127.0.0.1:1", "t", "s1", rec)
+        val m = WsClient::class.java.getDeclaredMethod("handleOld", JSONObject::class.java, String::class.java)
+        m.isAccessible = true
+        fun deliver(vararg ops: JSONObject) {
+            val frame = JSONObject().put("type", "transcript.ops")
+                .put("payload", JSONObject().put("ops", org.json.JSONArray().apply { ops.forEach { put(it) } }))
+            m.invoke(ws, frame, frame.toString())
+        }
+        deliver(
+            JSONObject().put("op", "turn.upsert").put("turn", JSONObject().put("state", "failed")
+                .put("error", JSONObject().put("message", "LLM 认证失败"))),
+            JSONObject().put("op", "turn.upsert").put("turn", JSONObject().put("state", "failed")
+                .put("error", "网络连接超时")),
+            JSONObject().put("op", "llm.failed").put("reason", "LLMNotSet").put("error", "未配置模型")
+        )
+        assertEquals(
+            listOf<Pair<String, String?>>("failed" to "LLM 认证失败", "failed" to "网络连接超时", "failed" to "未配置模型"),
+            rec.turns
+        )
+    }
 }

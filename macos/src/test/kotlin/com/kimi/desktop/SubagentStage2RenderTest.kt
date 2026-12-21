@@ -114,4 +114,28 @@ class SubagentStage2RenderTest {
         ImageIO.write(compose.onNodeWithTag("subagent-cards-only").captureToImage().toAwtImage(), "png", cardsFile)
         println("saved ${cardsFile.absolutePath}")
     }
+
+    @Test
+    fun renderSummaryBarAndFailureBanner() {
+        val runs = listOf(
+            SubagentRun("ab6a79f00", "explore", status = SubagentStatus.Running),
+            SubagentRun("cd91e02b4", "coder", status = SubagentStatus.Finished),
+            SubagentRun("ef83a12c0", "Explore", status = SubagentStatus.Failed, errorMessage = "provider timeout")
+        )
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {
+                KimiTheme {
+                    Column(modifier = Modifier.size(720.dp, 260.dp).background(CanvasBg).padding(vertical = 16.dp)) {
+                        SubagentSummaryBar(runs = runs, onClick = {}, expanded = false)
+                        SubagentWorkingCard(run = runs[2], onClick = {})
+                        ErrorBanner(title = "本轮执行失败", detail = "RateLimitError: 429 too many requests")
+                    }
+                }
+            }
+        }
+        compose.waitForIdle()
+        val file = File(outDir, "subagent-summary-and-error.png")
+        ImageIO.write(compose.onNodeWithTag("subagent-summary-bar").captureToImage().toAwtImage(), "png", file)
+        println("saved ${file.absolutePath}")
+    }
 }

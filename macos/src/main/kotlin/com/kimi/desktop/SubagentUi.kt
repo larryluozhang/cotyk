@@ -77,6 +77,7 @@ internal fun SubagentWorkingCard(
     modifier: Modifier = Modifier
 ) {
     val running = run.status == SubagentStatus.Running
+    val failed = run.status == SubagentStatus.Failed
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val focused by interaction.collectIsFocusedAsState()
@@ -114,16 +115,34 @@ internal fun SubagentWorkingCard(
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            StatusDot(if (running) StatusInfo else StatusSuccess, breathing = running)
+            StatusDot(
+                when {
+                    running -> StatusInfo
+                    failed -> StatusDanger
+                    else -> StatusSuccess
+                },
+                breathing = running
+            )
             Spacer(Modifier.width(8.dp))
             Text(
                 subagentStatusLabel(run),
                 style = CotykTypography.label,
-                color = TextPrimary,
+                color = if (failed) StatusDanger else TextPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false).testTag("subagent-card-label")
             )
+            if (failed && run.errorMessage.isNotEmpty()) {
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    run.errorMessage,
+                    style = CotykTypography.metadata,
+                    color = StatusDanger,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false).testTag("subagent-card-error")
+                )
+            }
             if (usage != null) {
                 Spacer(Modifier.width(12.dp))
                 Text(
@@ -135,8 +154,8 @@ internal fun SubagentWorkingCard(
                 )
             }
             Spacer(Modifier.width(8.dp))
-            // 固定右侧操作槽宽度：运行中箭头 / 已完成「查看过程 ›」切换时左侧文字与用量零位移
-            Box(modifier = Modifier.width(64.dp), contentAlignment = Alignment.CenterEnd) {
+            // 固定右侧操作槽宽度：运行中箭头 / 终态「查看过程 ›」切换时左侧文字与用量零位移
+            Box(modifier = Modifier.width(72.dp), contentAlignment = Alignment.CenterEnd) {
                 if (running) {
                     CollapseChevron(expanded = false)
                 } else {
@@ -152,18 +171,140 @@ internal fun SubagentWorkingCard(
     }
 }
 
-/** 当轮子代理卡片独立 section：放在 frames 之后，turn.upsert 清空 frames 时保留 */
+/** 对话页顶部常驻子代理摘要条：无子代理时不渲染、不占空间；点击展开/定位到消息流底部子代理卡片列表。 */
+@Composable
+internal fun SubagentSummaryBar(
+    runs: List<SubagentRun>,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    expanded: Boolean = false
+) {
+    if (runs.isEmpty()) return
+    val running = runs.count { it.status == SubagentStatus.Running }
+    val failed = runs.count { it.status == SubagentStatus.Failed }
+    val dotColor = when {
+        running > 0 -> StatusInfo
+        failed > 0 -> StatusDanger
+        else -> StatusSuccess
+    }
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val focused by interaction.collectIsFocusedAsState()
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 32.dp, vertical = 4.dp)
+            .background(if (hovered) SurfaceHover else SurfaceRaised, ShapeSm)
+            .clip(ShapeSm)
+            .focusRing(focused, ShapeSm)
+            .hoverable(interaction)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick
+            )
+            .onPreviewKeyEvent { event ->
+                if (event.type == KeyEventType.KeyDown && (event.key == Key.Enter || event.key == Key.NumPadEnter || event.key == Key.Spacebar)) {
+                    onClick()
+                    true
+                } else false
+            }
+            .focusable(interactionSource = interaction)
+            .testTag("subagent-summary-bar")
+            .semantics(mergeDescendants = true) {
+                contentDescription = subagentSummaryLabel(runs)
+            }
+            .heightIn(min = 32.dp)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        StatusDot(dotColor, breathing = running > 0)
+        Text(
+            subagentSummaryLabel(runs),
+            style = CotykTypography.metadata,
+            color = TextSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).testTag("subagent-summary-label")
+        )
+        CollapseChevron(expanded = expanded)
+    }
+}
+
+/** 子代理卡片列表：可内嵌在常驻摘要条下方，或作为消息流末尾独立 section */
 @Composable
 internal fun SubagentCardList(
     runs: List<SubagentRun>,
     onSelect: (SubagentRun) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    showHeader: Boolean = false,
+    horizontalPadding: androidx.compose.ui.unit.Dp = 0.dp
 ) {
     if (runs.isEmpty()) return
-    Column(modifier = modifier.fillMaxWidth().testTag("subagent-section"), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    Column(
+        modifier = modifier.fillMaxWidth().padding(horizontal = horizontalPadding).testTag("subagent-section"),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        if (showHeader) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("子代理过程（${runs.size}）", style = MetadataTextStyle)
+            }
+        }
         runs.forEach { run ->
             key(run.agentId) {
                 SubagentWorkingCard(run = run, onClick = { onSelect(run) })
+            }
+        }
+    }
+}
+
+/** 对话流内联错误提示条：turn / llm 失败时明确展示原因（StatusDanger 状态点 + 标题 + 错误摘要） */
+@Composable
+internal fun ErrorBanner(
+    title: String,
+    detail: String,
+    modifier: Modifier = Modifier,
+    onDismiss: (() -> Unit)? = null
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 32.dp, vertical = 4.dp)
+            .testTag("chat-error-banner"),
+        verticalAlignment = Alignment.Top
+    ) {
+        Row(
+            modifier = Modifier
+                .widthIn(max = 680.dp)
+                .background(SurfaceRaised, ShapeSm)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(modifier = Modifier.padding(top = 6.dp)) { StatusDot(StatusDanger) }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, style = CotykTypography.label, color = StatusDanger, modifier = Modifier.testTag("chat-error-title"))
+                if (detail.isNotBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        detail,
+                        style = CotykTypography.body,
+                        color = TextSecondary,
+                        modifier = Modifier.testTag("chat-error-detail")
+                    )
+                }
+            }
+            if (onDismiss != null) {
+                QuietButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.semantics { contentDescription = "关闭错误提示" }.testTag("chat-error-dismiss"),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                ) { Text("✕", style = CotykTypography.metadata) }
             }
         }
     }
@@ -284,10 +425,28 @@ internal fun SubagentReadonlyPanel(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.fillMaxWidth().padding(top = 2.dp)
                     )
-                    if (holder.description.isNotEmpty()) {
+                    if (run.status == SubagentStatus.Failed && run.errorMessage.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth().testTag("subagent-panel-error-banner")
+                        ) {
+                            StatusDot(StatusDanger)
+                            Text(
+                                "失败原因：${run.errorMessage}",
+                                style = CotykTypography.body,
+                                color = StatusDanger,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    val effectiveDescription = holder.description.ifEmpty { run.description }
+                    if (effectiveDescription.isNotEmpty()) {
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            holder.description,
+                            effectiveDescription,
                             style = CotykTypography.body,
                             color = TextSecondary,
                             maxLines = 3,

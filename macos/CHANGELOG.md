@@ -1,6 +1,19 @@
 # 版本记录
 
-## 1.1.27 (2026-12-19)
+## 1.1.31 (2026-12-21)
+- **预算耗尽阻塞任务支持在界面手动重派（BUDGET-AMENDMENT）**：账本 v0.12.14 起对 `attempts_exhausted` / `dispatch_budget_exhausted` / `reworks_exhausted` 类阻塞强制要求 `budget_amendment=true` 且追加理由 ≥10 字，旧客户端重派弹窗只传 `action`/`note` 导致 409 无法重派。现重派弹窗识别预算耗尽原因，展示说明并提供必填「预算追加理由」（<10 字禁用确认钮），随请求发送 `budget_amendment` / `amend_reason`；普通阻塞/接管行为不变。
+- **对话消息顺序兜底（FIX-HOOK-RESULT-USER-ECHO）**：`Api.stripHookResultPrefix` 在 turns 与 canonical `/messages` 两条读径剥离开头的 `<hook_result>…</hook_result>`（配合桥 ≥1.7.16），避免旧桥/原生透传时 hook 注入包裹用户 prompt 导致本地回显无法确认、滞留列表尾部。
+- **测试**：`LedgerApiTest` +1（预算追加字段透传与普通阻塞隔离）、`LedgerUiTest` +1（预算理由必填与提交）、`ActiveSystemPromptTest` +1（hook 前缀剥离与回显确认排序）；定向测试通过。
+
+## 1.1.30 (2026-12-20)
+- **新建会话选择器弹窗可滚动**：选主机 → 选工作区（或主机列表）过长时，`AlertDialog` 内容区限高 `dialogTextMaxHeight(0.65f, 460.dp)` 并启用 `verticalScroll(rememberScrollState())`——长列表可滚轮/拖动滚动，后面的工作区不再被截断看不到。
+- **子代理历史回补（FEAT-DESKTOP-SUBAGENT-HISTORY）**：切换/打开会话时在订阅 WS 的同时并发回补历史子代理——优先使用桥会话子代理列表端点（若提供），否则从主会话原始 `turns`（旧桥回退 canonical `/messages`）与本地 `WireHistory` 中识别 `Agent` / `Task` / `collabAgentToolCall` / `subAgentActivity` 工具调用，提取 `agentId` / `receiver_thread_id(s)` / `agent_thread_id` / `agentsStates` 与 `description` / `subagent_type`，并通过 `GET /agents/{aid}/turns` 的 `meta` 校验 Running / Finished / 用量（40404 保持既有优雅空态）。解析器内聚于 `SubagentModels.kt`，新增 `SubagentDiskCache`（`~/.cotyk/subagents/`，仅元数据），App 重启后重进会话立即恢复卡片；回补与实时 WS 按 `agentId` 幂等合并（实时状态优先，`Finished`/`Failed` 不回退 `Running`），切会话按 `profileId:sessionId` 丢弃慢回调防串台。
+- **可发现的常驻子代理入口**：当前会话存在子代理时，在对话页模式栏下方显示紧凑摘要条 `子代理 · N 运行中 / 共 M 个 ›`（无子代理不渲染、不占空间）；点击或 Enter/Space 展开/收起卡片列表并滚动定位到消息流子代理锚点，展开态与流内列表互斥防重复；卡片与摘要条复用既有 `StatusDot` / `CotykTypography` / `focusRing` 令牌，状态切换零位移。
+- **失败原因可见**：`WsClient` 解析旧协议 `turn.upsert`（`state=failed`）、`llm.failed` 与新协议 `turn.ended`（`outcome=failed`）、`llm.failed`、`turns.failed` 及 `subagent.failed` 的 `error`（兼容字符串与 `{message, code}` 对象）；`ErrorBanner` 在对话流内联与顶部错误区展示明确失败摘要，`SubagentRun` 新增 `Failed` 态展示红色状态点 + 失败原因，不再无声停止。
+- **测试与视觉核验**：新增 `SubagentHistoryTest` 9 用例（Claude 同步/异步 Agent、Codex collabAgentToolCall、canonical 无 tool_name 兜底、wire.jsonl 配对、幂等合并防回退、模拟重启磁盘恢复 + 40404 空态、跨会话慢回调丢弃、meta 探测）；扩展 `WsMappingTest`（+4 用例）、`SubagentStage2UiTest`（+2 用例）、`SubagentStage2RenderTest`（摘要条/失败卡片/错误条截图与令牌像素校验）；`./gradlew check` 全绿（含 `verifyBrandAssets`）。
+
+## 1.1.28 (2026-12-19)
+- **新建工作区入口更醒目**：①「新建到 → 选主机 → 工作区」对话框里「＋ 新建工作区（输入主机目录）…」从列表末尾挪到最上面（强调色，min 40.dp）；② 侧栏「新建到」指示器旁新增直达按钮「＋ 工作区」：对当前「新建到」主机弹「新建工作区」对话框，输入主机目录绝对路径 → `POST /api/v1/workspaces` 登记 → 设为新建目标。依赖桥 ≥1.7.10（`POST /api/v1/workspaces`）。
 - **对话内子代理工作状态卡片**：消费 Stage 1 `WsClient.onSubagentEvent`，在主对话流 `frames` 之后新增独立「子代理」section（只走 WS 不落主 messages jsonl，`turn.upsert` 结束 `refreshHistory` / `frames.clear()` 不清空当轮卡片）。卡片对齐 `ToolActivityRow` 几何（宽上限 560.dp、水平 padding 32.dp、`SurfaceRaised` + `ShapeSm`）：运行中 `StatusInfo` 呼吸圆点 + 「子代理 · {subagentType} 工作中」，已完成 `StatusSuccess` 圆点 + 「子代理 · {subagentType} 已完成 ✓」+ `InteractionAccent`「查看过程 ›」；右侧 `numeric` 字阶实时显示 `↑{input} ↓{output} tokens`（无 token 维度时回落上下文占用）；固定右侧操作槽宽度保证状态切换零位移；整行支持点击与 Enter/Space 键盘激活，带 `contentDescription` 与 `focusRing`。
 - **只读子代理过程面板**：点击卡片弹出同窗口居中 `Popup`（`focusable=true, dismissOnBackPress=true, dismissOnClickOutside=true` + 半透明遮罩 + `SurfaceOverlay` + `ShapeLg` + `dialogShadow()`，宽 `min(720.dp, 窗口宽*0.85)`、高 `min(560.dp, 窗口高*0.8)`），标题栏 `panelTitle`「子代理过程 · {subagentType}」+ `TextTertiary` `agentId` + 「只读」徽标 + 关闭按钮；有 `meta.description` 时展示任务描述。内容区复用 `MessageBubble`（user/assistant/thinking）与 `ToolActivityRow`（tool_call 名称/摘要/完成态），纯只读无输入/重试/steer/cancel；支持顶部「加载更早」（`hasMore` + `beforeOrdinal=oldestOrdinal` 前插并保持滚动位置不跳）、加载中 / 40404 空态（「子代理尚未产出可读取的转录」）/ 失败重试；Running 期间每 2.5s 静默刷新最新页（仅底部附近跟随滚动），Finished 或关闭即停；Esc / 点击遮罩 / 关闭按钮退出。
 - **会话级状态隔离**：`AppState.subagents`（`SubagentSessionStore`）按 `sessionKey = "$profileId:$sessionId"` 维护子代理状态；切会话自动激活目标 key 并关闭旧面板，WS `onSubagentEvent` 双重校验 `activeSessionId/activeProfileId` 与 `sessionKey`，迟到回调直接丢弃防串台。
