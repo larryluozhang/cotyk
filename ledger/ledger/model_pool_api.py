@@ -150,6 +150,7 @@ def _grant_row_dict(row) -> dict:
 @router.get("/model-pool")
 def get_model_pool(realm_id: Optional[str] = None,
                    backend: Optional[str] = None,
+                   runner_id: Optional[str] = None,
                    principal: dict = Depends(_pool_read_auth)) -> dict:
     """可用模型池：双格式信封——models（旧字段 model_id/display_name/
     cost_tier）+ model_keys/grants/policy_mode/policy_version（新字段）。
@@ -162,12 +163,20 @@ def get_model_pool(realm_id: Optional[str] = None,
                                    f" 绑定 {bound_realm}，请求 {realm_id}")
     conn = _connect_rw(_db_path())
     try:
-        models = available_models(conn)
+        models = available_models(conn, runner_id=runner_id)
+        capability_known = False
+        if runner_id:
+            capability_known = conn.execute(
+                "SELECT 1 FROM runner_model_capabilities"
+                " WHERE runner_id=? LIMIT 1", (runner_id,)
+            ).fetchone() is not None
         policy = get_policy(conn)
         payload = {"revision": pool_revision(conn),
                 "realm_id": realm_id_of(conn),
                 "default_model": resolve_default_model(conn) or "",
                 "backend": backend,
+                "runner_id": runner_id,
+                "runner_capability_known": capability_known,
                 # 旧格式（保留）：客户端旧版只读这段。backend 为增量字段
                 # （2026-12-02 模型选择器按后端过滤实证修复）——取
                 # model_key 第一个 ":" 前段，与 model_keys[] 的 backend
@@ -183,7 +192,10 @@ def get_model_pool(realm_id: Optional[str] = None,
                             "backend": (m.get("backend") or "").strip()
                                        or "unknown",
                             "routable_scope": m.get("routable_scope")
-                                              or "both"} for m in models],
+                                              or "both",
+                            "template_available": bool(
+                                m.get("template_available"))}
+                           for m in models],
                 # 新格式：model_key 服务端身份 + 策略视图
                 "model_keys": [{"model_key": m["model_key"],
                                 "model_id": m["model_id"],
@@ -192,7 +204,11 @@ def get_model_pool(realm_id: Optional[str] = None,
                                 "cost_tier": m["cost_tier"],
                                 "source": m["source"],
                                 "routable_scope": m.get("routable_scope")
-                                                  or "both"}
+                                                  or "both",
+                                "has_active_capability":
+                                    m.get("has_active_capability"),
+                                "template_available": bool(
+                                    m.get("template_available"))}
                                for m in models],
                 "policy_mode": policy["mode"],
                 "policy_version": policy["version"],

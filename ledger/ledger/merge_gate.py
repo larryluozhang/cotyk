@@ -1420,8 +1420,12 @@ class MergeGate:
             return
         # 推送到远端才算真合并（2026-11-14 事故：本地合并不 push，
         # 账本误标 merged 但中心仓无提交——merge gate 祖传坑封口）
-        rc3, out3 = self.ssh(host, f"cd {repo} && git push origin"
-                                   f" {mr['target_branch']}")
+        # push option `cotyk-merge-gate` 是中央仓 pre-receive 的唯一放行标记：
+        # 服务端钩子不继承客户端环境变量，只能用 push option 证明这次 main
+        # 推送出自 merge gate（已过 candidate/S0/G1/G15），而非工人直推
+        # （2026-12-21 事故：273a800c / 2a1253ac 绕过全部门禁入 main）。
+        rc3, out3 = self.ssh(host, f"cd {repo} && git push -o cotyk-merge-gate"
+                                   f" origin {mr['target_branch']}")
         if rc3 != 0:
             # FIX-23c：push 失败绝不可静默——按失败原因显式区分上报。
             # 非快进 = 本地 target 落后 origin（基线在 fetch/merge 后又前进，

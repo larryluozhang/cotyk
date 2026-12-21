@@ -55,6 +55,7 @@ SYSTEM_PROMPT = """你是派单合同生成器。把用户的一句话任务扩�
 6. 可回滚：所有改动走 git 分支，不留不可逆变更。
 7. 交付协议：prompt 末尾必须包含 COTYK_DELIVERY_REPORT_V1 交付报告要求（每 turn 结束都输出报告）
 8. 敏感文件铁律：提交前必须 git status 自查：data/*.key、data/*.db、*.token、.env 及任何含密钥/凭证/本地数据库的文件不得入库；发现误加必须 git rm --cached 后重提；MR 描述必须含 git status --porcelain 输出尾段（证明工作区干净）
+9. 禁推 main 铁律（2026-12-21 事故）：prompt 中**绝不可**要求执行者 `git push origin main` / `git push github main` / 合并到 main / `git checkout main && git merge`。交付一律留在 worktree 分支（`bridge/<wsid>`），由账本 merge gate 经 candidate → S0 → G1/G1.5 → 合并入 main。直推 main 会绕过 G0/G1/S0/二审全部门禁，且账本永远收不到交付信号（273a800c / 2a1253ac 实证：代码已进 main、任务却停在 blocked）。升级版本号、更新 CHANGELOG 照做，但**只提交不推送 main**
 
 backend 不确定用 codex；repo 无法从话中判断（bridge/移动端/ledger/账本/desktop/桌面）就留空，由派单器兜底推断。"""
 
@@ -66,6 +67,56 @@ G0_FALLBACK = ("cd {repo} && python3 -m pytest tests -q --co -k dummy "
 G0_CJK_RE = re.compile(r"[一-鿿]")
 # 代码仓清单（REPO_KEYWORDS 目标路径）：不在清单内的任务按外部交付处理
 CODE_REPOS = {paths[0] for paths, _ in REPO_KEYWORDS}
+
+
+# 2026-12-21 事故闸：合同若要求直推 main，交付会绕过 merge gate 全部审核。
+# 只认「推/合并到 main」这类明确动作，避免误伤「target_branch: main」这种正常配置。
+_PUSH_MAIN_PATTERNS = (
+    re.compile(r"git\s+push\s+(?:-{1,2}[\w-]+\s+)*(?:\S+\s+)*?main\b"),
+    re.compile(r"git\s+push\s+\S+\s+HEAD:main\b"),
+    re.compile(r"push\s+(?:origin|github)\s+main\b"),
+    re.compile(r"git\s+checkout\s+main\s*&&\s*git\s+merge\b"),
+    re.compile(r"git\s+merge\s+\S+\s*&&\s*git\s+push\b"),
+    re.compile(r"直接(?:合并|推送|推)到\s*main\b"),
+    re.compile(r"(?:合并|推送)进\s*main\b"),
+)
+
+_NEGATION_RE = re.compile(r"(严禁|禁止|不要|不得|绝不可|绝不|勿|不可|不允许)\s*$")
+
+def lint_push_main(prompt: str) -> list[str]:
+    """2026-12-21 事故闸：合同不得要求执行者直推 main。
+
+    273a800c / 2a1253ac 实证：合同写「push origin main」后工人直接 ff 推上去，
+    账本 merge_requests 零行、validations 零条，G0/G1/S0/二审全部门禁被绕过，
+    而任务状态停在 blocked（账本永远收不到交付信号）。交付必须留在 worktree
+    分支，由 merge gate 经 candidate → S0 → G1 → 合并入 main。
+
+    否定语境（「严禁 push origin main」这类正面警示）不算违规。
+    返回命中的危险片段（空列表=通过）。
+    """
+    text = prompt or ""
+    spans = []
+    for pat in _PUSH_MAIN_PATTERNS:
+        for m in pat.finditer(text):
+            spans.append((m.start(), m.end()))
+    if not spans:
+        return []
+    # 多个模式会重叠命中同一短语（`git push origin main` ⊃ `push origin main`）。
+    # 先合并成互不包含的区间，再对每个区间判否定——否则外层被「严禁」排除后，
+    # 内层因起点不同仍会误报。
+    spans.sort()
+    merged = [list(spans[0])]
+    for s, e in spans[1:]:
+        if s <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    hits = []
+    for s, e in merged:
+        if _NEGATION_RE.search(text[max(0, s - 12):s]):
+            continue
+        hits.append(text[s:e].strip())
+    return hits
 
 
 def lint_g0_command(cmd: str) -> bool:
@@ -149,6 +200,14 @@ def build_contract(d: dict, sentence: str) -> tuple[str, dict]:
         contract["delivery_kind"] = "external"
     contract["prompt"] = inject_delivery_protocol(contract["prompt"], cli=backend)
     contract["prompt"] = inject_sensitive_files_guard(contract["prompt"])
+    # 2026-12-21 事故闸：直推 main 的合同一律拒收，交付必须走 merge gate
+    hits = lint_push_main(contract["prompt"])
+    if hits:
+        raise ValueError(
+            "合同要求执行者直推 main（会绕过 G0/G1/S0/二审全部门禁，"
+            "且账本收不到交付信号）："
+            + "; ".join(repr(h) for h in hits)
+            + " —— 请删除该指令，交付留在 worktree 分支由 merge gate 合并。")
     return title, contract
 
 

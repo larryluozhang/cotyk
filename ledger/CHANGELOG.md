@@ -2,6 +2,56 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.12.20] - 2026-12-21
+
+**PUSH-MAIN-GUARD：堵住「合同要求直推 main」绕过全部门禁的通道。**
+
+背景（273a800c / 2a1253ac 实证）：两单合同原文要求执行者
+`push origin main`，工人直接 ff 推入中央仓 main。结果账本
+`merge_requests` 零行、`validations` 零条——G0/G1/S0/G1.5/G15 二审
+全部被跳过，而任务状态停在 `blocked`（`empty_delivery`×3），账本
+永远收不到交付信号。中央仓 `hooks/` 目录为空，无任何拦截。
+
+- `scripts/dispatch_nl.py`：
+  - `SYSTEM_PROMPT` 增第 9 条纪律「禁推 main」：prompt 不可要求
+    `git push origin main` / 合并到 main，交付留在 worktree 分支由
+    merge gate 合并；升级版本号与 CHANGELOG 照做但只提交不推 main。
+  - 新增 `lint_push_main()`：合同落库前强制 lint，命中直推 main 指令
+    即 `raise ValueError` 拒绝入账。覆盖 `git push [opts] origin main`、
+    `HEAD:main`、`checkout main && git merge`、中文「合并到 main」等变体；
+    重叠区间先合并再判否定词，避免把「严禁 push origin main」这类正确
+    警示误判为违规，也不误伤 `{"target_branch": "main"}` 正常配置。
+- `ledger/merge_gate.py`：终态推送改为 `git push -o cotyk-merge-gate
+  origin <target>`，作为中央仓钩子的唯一放行标记（服务端钩子不继承
+  客户端环境变量，只能用 push option 证明来源）。
+- 中央仓 `task-ledger-scrubbed.git` / `cotyk-bridge.git` 新增
+  `pre-receive`：推保护分支（main/master）仅放行带 `cotyk-merge-gate`
+  或人工 `cotyk-allow-main=<reason>` push option 的推送，其余拒绝并
+  提示走 worktree → MR → candidate → 门禁 → 合并。已开
+  `receive.advertisePushOptions`。
+
+验证：钩子在临时裸仓与真实 `cotyk-bridge.git` 上端到端实测——普通分支
+可推、直推 main 被拒（rc=1）、`-o cotyk-merge-gate` 与人工放行 option
+均成功；SSH 传输下 push option 同样生效。`lint_push_main` 13 个用例
+（含事故原文 2 条、罕见变体 5 条、正常口径 5 条、混合 1 条）全过。
+
+## [v0.12.19] - 2026-12-21
+
+**RUNNER-SCOPED-POOL：模型池按目标桥 runner_id 过滤 + 凭证模板能力标记。**
+
+- `ledger/model_pool.py`：`available_models` 新增可选 `runner_id`；
+  该桥无能力行时宽松回落 realm 全量视图（旧桥兼容），有行但全部
+  stale/不可用则返回空列表。每条模型附 `template_available`，仅统计
+  enabled 且显式 allow 该桥的 `llm_credentials.models` 覆盖；不返回
+  凭证内容或 token 元数据。
+- `ledger/model_pool_api.py`：`GET /model-pool` 新增可选 `runner_id`
+  查询参数；响应 data 与顶层信封回显 `runner_id` /
+  `runner_capability_known`，models/model_keys 同步附
+  `template_available`（`has_active_capability` 仅在新格式中输出）。
+  不传 `runner_id` 保持旧响应结构与旧过滤行为完全不变。
+- 测试：新增 `RunnerScopedPoolTest`，覆盖目标桥命中、无能力行回落、
+  stale/不可用空列表、不传参兼容、模板 fail-closed 与 API 元数据。
+
 ## [v0.12.18] - 2026-12-19
 
 **FIX-REASSIGN-REPO-TOLERANCE：跨机改派路由容错——同仓匹配 / 无同仓明确拒绝，

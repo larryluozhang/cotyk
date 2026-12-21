@@ -443,28 +443,46 @@ async def bridge_proxy(route: str, path: str, request: Request,
         # 对 POST 的 Host 白名单（_DEFAULT_HOSTS 必含 localhost）恒过，避免桥
         # extra_hosts 未配自身 tailscale/LAN IP 时 POST 被 403（2026-12-06
         # x1:kimi extra_hosts 缺 100.107.27.96 致 bridge-proxy POST 403 实证）。
-        try:
-            # httpx.AsyncClient 异步转发（keep-alive 连接池复用，30s 超时）
-            resp = await _get_http_client().request(
-                method, url,
-                content=json.dumps(body).encode() if body is not None else None,
-                headers={"Authorization": f"Bearer {token}",
-                         "Content-Type": "application/json",
-                         "Host": "localhost"})
-            status = resp.status_code
-            if status >= 400:
-                # 与旧 urllib 语义一致：上游 4xx/5xx → 代理 502
-                # "桥 {route} 返回 {code}: {detail}"（detail=上游响应体）
-                raise HTTPException(
-                    status_code=502,
-                    detail=f"桥 {route} 返回 {status}: {resp.text[:500]}")
-            payload = resp.json()
-        except Exception as exc:
-            if isinstance(exc, HTTPException):
+        # FIX-PROXY-502-OBS：上游错误与连接异常必须打日志（含 route/method/status），
+        # 且连接级瞬时错误（keep-alive 死连接/对端提前关闭）重试一次——手机端
+        # 新建会话/轮询曾遇间歇 502，旧代码不打任何 detail 无法定位。
+        # ReadTimeout 对非幂等 POST 不重试（防双建会话），只记日志。
+        for attempt in (1, 2):
+            try:
+                resp = await _get_http_client().request(
+                    method, url,
+                    content=json.dumps(body).encode() if body is not None else None,
+                    headers={"Authorization": f"Bearer {token}",
+                             "Content-Type": "application/json",
+                             "Host": "localhost"})
+                status = resp.status_code
+                if status >= 400:
+                    log.warning(
+                        "bridge-proxy upstream %s %s %s -> %s (attempt %d): %s",
+                        method, route, full_path, status, attempt,
+                        resp.text[:400])
+                    # 与旧 urllib 语义一致：上游 4xx/5xx → 代理 502
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"桥 {route} 返回 {status}: {resp.text[:500]}")
+                payload = resp.json()
+                break
+            except HTTPException:
                 raise
-            raise HTTPException(status_code=502,
-                                detail=f"桥 {route} 不可达: "
-                                       f"{type(exc).__name__}: {exc}")
+            except Exception as exc:
+                import httpx as _hx
+                transient = isinstance(exc, (
+                    _hx.ConnectError, _hx.ReadError,
+                    _hx.RemoteProtocolError, _hx.ConnectTimeout))
+                log.warning(
+                    "bridge-proxy upstream %s %s %s error (attempt %d, retry=%s): %s: %s",
+                    method, route, full_path, attempt, transient,
+                    type(exc).__name__, exc)
+                if transient and attempt == 1:
+                    continue
+                raise HTTPException(status_code=502,
+                                    detail=f"桥 {route} 不可达: "
+                                           f"{type(exc).__name__}: {exc}")
         return {"ok": True, "bridge": route, "status": status,
                 "data": _strip_credentials(payload)}
     finally:

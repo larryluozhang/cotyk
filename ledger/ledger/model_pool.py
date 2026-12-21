@@ -855,8 +855,34 @@ def enforce_model_allowed(conn: sqlite3.Connection, model: str) -> str:
     return validate_model_request(conn, requested_model=model)
 
 
+def _template_model_ids(conn: sqlite3.Connection, runner_id: str) -> set[str]:
+    """目标桥已获授权的凭证模板覆盖的 CLI 原生模型 id 集。
+
+    只读元数据投影：不触碰 auth_token_enc，不返回任何凭证字段；
+    deny 与未授权均视为不可自动补齐（与 credentials_for_bridge 的
+    fail-closed 语义一致）。
+    """
+    rows = conn.execute(
+        "SELECT c.models FROM llm_credentials c"
+        " JOIN llm_cred_grants g ON g.cred_id=c.cred_id"
+        " WHERE c.enabled=1 AND g.bridge_id=? AND g.decision='allow'",
+        (runner_id,)).fetchall()
+    model_ids: set[str] = set()
+    for row in rows:
+        try:
+            values = json.loads(row["models"] or "[]")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(values, list):
+            continue
+        model_ids.update(str(value) for value in values
+                         if str(value or "").strip())
+    return model_ids
+
+
 def available_models(conn: sqlite3.Connection, *,
-                     include_stale: bool = False) -> list[dict]:
+                     include_stale: bool = False,
+                     runner_id: str | None = None) -> list[dict]:
     """本 realm 可执行模型视图：ALLOWLIST=白名单行；OPEN=目录全量
     （显式 Deny 除外）——客户端选择器数据源。
 
@@ -864,6 +890,11 @@ def available_models(conn: sqlite3.Connection, *,
     每行附 has_active_capability 标注；include_stale=False 时把"有
     能力行但全部 stale/不可用"的模型从选择器滤掉（桥下线不显示可用），
     完全无能力行的模型保留（能力未知 ≠ 不可用，宽松期语义）。
+
+    runner_id（host:backend）：按目标桥本机能力过滤。该桥完全没有能力
+    行时回落 realm 全量视图（旧桥/未上报兼容）；有行但全部 stale 则
+    返回空列表。返回 dict 附 template_available，供桥判断凭证模板
+    是否已授权到该桥（元数据不含 token 明文）。
     """
     reconcile_capability_statuses(conn)
     policy = get_policy(conn)
@@ -889,17 +920,29 @@ def available_models(conn: sqlite3.Connection, *,
     cap_rows = conn.execute(
         "SELECT runner_id, model_id, available, status"
         " FROM runner_model_capabilities").fetchall()
+    if runner_id:
+        runner_caps = [cap for cap in cap_rows
+                       if cap["runner_id"] == runner_id]
+    else:
+        runner_caps = cap_rows
+    template_ids = _template_model_ids(conn, runner_id) if runner_id \
+        else set()
     by_model: dict[str, list] = {}
     for cap in cap_rows:
         by_model.setdefault(cap["model_id"], []).append(cap)
+    runner_known = bool(runner_caps)
     visible = []
     for model in models:
-        caps = [c for c in by_model.get(model["model_id"], [])
-                if c["runner_id"].endswith(f":{model['backend']}")]
-        active = any(c["status"] == "active" and c["available"] for c in caps)
+        caps = [cap for cap in runner_caps
+                if cap["model_id"] == model["model_id"]]
+        active = any(cap["status"] == "active"
+                     and cap["available"] for cap in caps)
+        model["template_available"] = model["model_id"] in template_ids
         model["has_active_capability"] = active if caps else None
         # 桥下线不显示可用：有能力行但全部 stale/不可用 → 选择器滤掉；
         # 无能力行（未知）保留——宽松期未知 ≠ 不可用
+        if not include_stale and runner_known and not active:
+            continue
         if not include_stale and caps and not active:
             continue
         visible.append(model)

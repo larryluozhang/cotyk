@@ -330,7 +330,8 @@ class ModelPoolV2Test(unittest.TestCase):
         self.assertEqual(data["models"],
                          [{"model_id": "sonnet", "display_name": "Sonnet",
                            "cost_tier": "high", "backend": "claude",
-                           "routable_scope": "both"}])
+                           "routable_scope": "both",
+                           "template_available": False}])
         # models[] 每条 backend 与 model_keys[]（model_key 前缀）同源一致
         self.assertEqual(
             [m["backend"] for m in data["models"]],
@@ -997,3 +998,123 @@ class CapabilityLifecycleTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class RunnerScopedPoolTest(unittest.TestCase):
+    """GET /model-pool 按目标桥过滤 + 凭证模板能力元数据。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        os.environ["LEDGER_DATA_ROOT"] = self.tmp
+        self.db_path = os.path.join(self.tmp, "test.db")
+        os.environ["LEDGER_DB"] = self.db_path
+        from ledger import model_pool as mp
+        self.mp = mp
+        from ledger.core import Ledger
+        self.L = Ledger(self.db_path)
+        self.conn = self.L.conn
+        _auth_off(self)
+        self.mp.upsert_catalog(self.conn, "kimi:native-a")
+        self.mp.upsert_catalog(self.conn, "kimi:native-b")
+
+    def tearDown(self):
+        try:
+            self.L.close()
+        except Exception:
+            pass
+        os.environ.pop("LEDGER_DATA_ROOT", None)
+        os.environ.pop("LEDGER_DB", None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _report(self, runner, model_id, *, available=True,
+                status="active"):
+        now = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            "INSERT OR REPLACE INTO runner_model_capabilities"
+            " (runner_id, model_id, available, source, status, reported_at,"
+            "  last_seen_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+            (runner, model_id, 1 if available else 0, "declared", status,
+             now, now, now))
+
+    def _template(self, model_ids, *, bridge_id="mac:kimi", enabled=1,
+                  decision="allow"):
+        from ledger.llm_credentials import encrypt_token
+        now = datetime.now(timezone.utc).isoformat()
+        cred_id = f"cred-{len(model_ids)}-{bridge_id}-{decision}"
+        self.conn.execute(
+            "INSERT OR IGNORE INTO llm_credentials"
+            " (cred_id,name,backend,base_url,auth_token_enc,models,"
+            "  provider_key,extra,realm_id,enabled,created_at,updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (cred_id, "template", "kimi", "https://example.invalid/api",
+             encrypt_token("test-token-secret"),
+             json.dumps(model_ids), "template", None, "default", enabled,
+             now, now))
+        self.conn.execute(
+            "INSERT OR IGNORE INTO llm_cred_grants"
+            " (cred_id,bridge_id,decision,granted_by,created_at,updated_at)"
+            " VALUES (?,?,?,?,?,?)",
+            (cred_id, bridge_id, decision, "test", now, now))
+
+    def test_runner_filter_hit_no_capability_rows_fallback_and_stale(self):
+        self._report("beelink:kimi", "native-a")
+        self._report("mac:kimi", "native-a", status="stale")
+        self._report("mac:kimi", "native-b", available=False)
+
+        hit = self.mp.available_models(self.conn, runner_id="beelink:kimi")
+        self.assertEqual([m["model_id"] for m in hit], ["native-a"])
+        self.assertIs(hit[0]["has_active_capability"], True)
+
+        # 完全无能力行 → 旧桥宽松回落 realm 全量视图
+        fallback = self.mp.available_models(self.conn, runner_id="old:kimi")
+        self.assertEqual(
+            [m["model_id"] for m in fallback], ["native-a", "native-b"])
+
+        # 有行但全部 stale/不可用 → 目标桥返回空，不跨机误选
+        empty = self.mp.available_models(self.conn, runner_id="mac:kimi")
+        self.assertEqual(empty, [])
+
+        # 不传 runner_id → 现有行为不变（仍按全部能力行的既有规则过滤）
+        unchanged = self.mp.available_models(self.conn)
+        self.assertEqual([m["model_id"] for m in unchanged], ["native-a"])
+
+    def test_template_available_metadata_is_fail_closed(self):
+        self._report("mac:kimi", "native-a")
+        self._report("mac:kimi", "native-b")
+        self._template(["native-a"], enabled=1, decision="allow")
+        self._template(["native-b"], enabled=0)
+        self._template(["native-b"], enabled=1, decision="deny")
+
+        models = {
+            m["model_id"]: m
+            for m in self.mp.available_models(self.conn,
+                                               runner_id="mac:kimi")}
+        self.assertIs(models["native-a"]["template_available"], True)
+        self.assertIs(models["native-b"]["template_available"], False)
+
+    def test_runner_scoped_pool_api_metadata(self):
+        self._report("mac:kimi", "native-a")
+        self._template(["native-a"])
+        self.conn.commit()
+        from fastapi.testclient import TestClient
+        from ledger.api import create_app
+        data = TestClient(create_app()).get(
+            "/api/v1/model-pool", params={"runner_id": "mac:kimi"}).json()
+        self.assertEqual(data["runner_id"], "mac:kimi")
+        self.assertIs(data["runner_capability_known"], True)
+        self.assertEqual([m["model_id"] for m in data["models"]],
+                         ["native-a"])
+        self.assertIs(data["models"][0]["template_available"], True)
+        self.assertIs(data["model_keys"][0]["template_available"], True)
+        self.assertIs(data["model_keys"][0]["has_active_capability"], True)
+
+    def test_runner_scoped_pool_api_unknown_runner_falls_back(self):
+        from fastapi.testclient import TestClient
+        from ledger.api import create_app
+        data = TestClient(create_app()).get(
+            "/api/v1/model-pool",
+            params={"runner_id": "old:kimi"}).json()
+        self.assertEqual(data["runner_id"], "old:kimi")
+        self.assertIs(data["runner_capability_known"], False)
+        self.assertEqual(
+            {m["model_id"] for m in data["models"]},
+            {"native-a", "native-b"})
