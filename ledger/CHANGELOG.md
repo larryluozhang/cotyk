@@ -2,6 +2,33 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.12.21] - 2026-12-22
+
+**REL-RELEASE-SCOPE：发布类门禁误判导致普通任务必然 blocked。**
+
+背景（dc9c5108 / fdd09e7e 实证）：两单普通开发任务被判为「发布类合同」，
+附加了 `REL-release-assets` 门禁，而它们的仓（unwalled-api、kimi-mobile-app）
+并不产 `dist/latest.json` 双件套，每次 attempt 必然失败 → 同指纹熔断 /
+attempt 耗尽 → `blocked`。工人交付其实是好的。
+
+两个独立缺陷，分别根修：
+
+- `is_release_contract()`（`ledger/contract_preflight.py`）：旧实现对
+  title+objective+**prompt 正文**做全文子串匹配，于是「随 1.4.1 上线」
+  「发版由主对话统一核验，子任务只做代码+构建」这类背景/免责句也命中。
+  改为只看结构化发布信号：标题/objective 含 REL 词边界或发布词，或合同
+  显式声明 `release_assets`。prompt 语境不再是判据。
+- `probe_release_assets()` / `verify_release_assets()`：旧判据只认扁平
+  `{version, sha256, file}`，各仓自有发布指针格式（Android 按平台分段
+  `{android:{version_name,version_code,url,sha256}}`、unwalled-api
+  `{channel,version,manifest}`）全被误判缺件。改为格式无关：顶层 + 一层
+  嵌套平台段都认；只有在指针**声明了本地产物**时才校验产物在场与 sha256
+  复算一致（rel-1.1.16 防线保留）。
+
+测试：`ledger/tests/test_rel_release_preflight.py` 22 项全过，新增 6 项
+覆盖事故原文（prompt 发布语境不构成发布类、Android/manifest 型指针放行、
+声明 sha256 但无本地产物仍打回）。
+
 ## [v0.12.20] - 2026-12-21
 
 **PUSH-MAIN-GUARD：堵住「合同要求直推 main」绕过全部门禁的通道。**

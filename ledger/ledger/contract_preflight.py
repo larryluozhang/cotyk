@@ -41,20 +41,31 @@ REL_RELEASE_GATES = ("REL-release-assets", "REL-endpoint-wiring")
 _REL_WORD = re.compile(r"(?:^|[^a-z0-9])rel(?:[^a-z0-9]|$)", re.I)
 _RELEASE_WORDS = ("release", "发版", "发布", "上线")
 
+# REL-RELEASE-SCOPE（2026-12-22）：发布类判定只看"任务是什么"，不看 prompt 里
+# 顺带提到的发布纪律。dc9c5108（压缩 P1，正文写"随 1.4.1 上线"）/ fdd09e7e
+# （Android 模型选择器，正文写"发版由主对话统一核验，子任务只做代码+构建"）
+# 都被全文子串命中 → 附加双 REL 门禁 → 每次都查不出 dist/latest.json → 三次
+# attempt 全红 → blocked（fdd09e7e 还撞同指纹熔断）。真实发版单的 id/标题都以
+# REL- 开头，且这类"顺带提及"恰恰是"本单不发版"的免责句。
+_RELEASE_SIGNAL_FIELDS = ("title", "objective", "release_assets")
+
 
 def is_release_contract(contract: dict, title: str = "") -> bool:
-    """发布类合同识别：objective/标题/prompt 含 REL（词边界）/发版/release 等。
+    """发布类合同识别：只看结构化发布信号，不扫 prompt 正文。
 
-    REL 匹配带词边界，避免 related/relay 之类误伤；中文"发布/发版"按子串。
+    命中任一即视为发布类：① 标题/objective 含 REL 词边界或发布词；
+    ② 合同声明了 release_assets（显式发布指令）。prompt 正文里的"上线/
+    发版纪律"只说明上下文或免责边界，不作为判据——否则任何提到发布纪律
+    的普通任务都会被附加发布门禁而必然失败。
     """
-    text = " ".join(str(x or "") for x in (
-        title, contract.get("title"), contract.get("objective"),
-        contract.get("prompt"))).lower()
-    if not text.strip():
-        return False
-    if any(w in text for w in _RELEASE_WORDS):
-        return True
-    return bool(_REL_WORD.search(text))
+    labels = " ".join(str(x or "") for x in (
+        title, contract.get("title"), contract.get("objective"))).lower()
+    if labels.strip():
+        if any(w in labels for w in _RELEASE_WORDS):
+            return True
+        if _REL_WORD.search(labels):
+            return True
+    return bool(contract.get("release_assets"))
 
 
 def release_gates_for(contract: dict, title: str = "") -> list[str]:
@@ -599,18 +610,61 @@ def normalize_release_assets_l0(contract: dict) -> tuple[dict, list[str]]:
     return contract, []
 
 
+def _release_entries(doc: dict) -> list[dict]:
+    """latest.json 里的发布条目：顶层自身 + 一层嵌套的平台段。
+
+    实证（2026-12-22）：各仓发布指针格式本就不同——Android 是
+    {android:{version_name,version_code,url,sha256}}，unwalled-api 是
+    {channel,version,manifest,workspaces}，kimi-desktop 是扁平
+    {version,sha256,file}。门禁只认扁平一种就把前两者全判缺件。
+    """
+    entries = [doc]
+    for v in doc.values():
+        if isinstance(v, dict):
+            entries.append(v)
+    return entries
+
+
+def _entry_version(e: dict) -> str:
+    for k in ("version", "version_name", "versionName", "tag", "tag_name",
+              "release"):
+        v = e.get(k)
+        if isinstance(v, (str, int, float)) and str(v).strip():
+            return str(v).strip()
+    code = e.get("version_code", e.get("versionCode"))
+    return str(code).strip() if isinstance(code, (int, str)) and str(code).strip() else ""
+
+
+def _entry_sha(e: dict) -> str:
+    for k in ("sha256", "sha", "digest", "checksum"):
+        v = e.get(k)
+        s = str(v or "").strip().lower()
+        if re.fullmatch(r"[0-9a-f]{64}", s):
+            return s
+    return ""
+
+
+def _entry_file(e: dict) -> str:
+    for k in ("file", "artifact", "filename", "asset"):
+        v = e.get(k)
+        if isinstance(v, str) and v.strip() and "://" not in v:
+            return v.strip().lstrip("./")
+    return ""
+
+
 def probe_release_assets(ssh, host: str, repo_root: str,
                          dist_dir: str) -> dict:
-    """探测分发目录：latest.json 原文、版本号、指针 sha256、产物是否在场。
+    """探测分发目录：latest.json 原文、发布条目、产物是否在场。
 
     返回 {"dir_exists", "latest_exists", "latest_raw", "version",
-    "sha256", "artifact_present", "dir_listing"}；sha 一致性在本地复算
-    （verify_release_assets），探测只负责取事实。
+    "sha256", "artifact_present", "dir_listing", "entries"}；一致性在本地
+    复算（verify_release_assets），探测只负责取事实。
     """
     dist = dist_dir.strip("/") or "."
     facts = {"dist_dir": dist, "dir_exists": False, "latest_exists": False,
              "latest_raw": "", "version": "", "sha256": "",
-             "artifact_present": False, "dir_listing": []}
+             "artifact_present": False, "artifact_declared": False,
+             "dir_listing": [], "entries": []}
     rc, out = _ssh_probe(
         ssh, host,
         f"cd '{repo_root}' 2>/dev/null && test -d '{dist}' && "
@@ -633,9 +687,19 @@ def probe_release_assets(ssh, host: str, repo_root: str,
         return facts
     if not isinstance(doc, dict):
         return facts
-    facts["version"] = str(doc.get("version") or "")
-    facts["sha256"] = str(doc.get("sha256") or "").lower()
-    fname = str(doc.get("file") or doc.get("artifact") or "")
+    entries = [e for e in _release_entries(doc) if _entry_version(e)]
+    facts["entries"] = [{k: e.get(k) for k in
+                         ("version", "version_name", "version_code",
+                          "versionCode", "sha256", "url", "file")}
+                        for e in entries]
+    if not entries:
+        return facts
+    # 代表条目：优先带 sha256 的（可复算产物），否则第一个有版本的
+    primary = next((e for e in entries if _entry_sha(e)), entries[0])
+    facts["version"] = _entry_version(primary)
+    facts["sha256"] = _entry_sha(primary)
+    fname = _entry_file(primary)
+    facts["artifact_declared"] = bool(fname)
     if fname:
         rc, out = _ssh_probe(
             ssh, host,
@@ -648,7 +712,14 @@ def probe_release_assets(ssh, host: str, repo_root: str,
 
 
 def verify_release_assets(facts: dict) -> list[str]:
-    """双件套一致性复算：缺哪件列哪件（缺失项清单供打回/证据链标缺）。"""
+    """双件套一致性复算：缺哪件列哪件（缺失项清单供打回/证据链标缺）。
+
+    REL-RELEASE-SCOPE（2026-12-22）：判据与 latest.json 的具体形状无关——
+    只要求 ①分发目录存在 ②有可解析的 latest.json ③至少一个条目声明了版本，
+    且 ④声明了 (sha256, 本地产物) 的条目必须产物在场且 digest 复算一致。
+    这样各仓自有发布指针格式（扁平 / 按平台分段）都能过，而"改了打包脚本
+    却没产出产物、没更新指针"（rel-1.1.16）仍被拦下。
+    """
     missing: list[str] = []
     if not facts.get("dir_exists"):
         missing.append(f"分发目录 {facts.get('dist_dir')!r} 不存在")
@@ -657,15 +728,18 @@ def verify_release_assets(facts: dict) -> list[str]:
         missing.append(f"{facts.get('dist_dir')}/latest.json 指针文件缺失")
         return missing
     if not facts.get("version"):
-        missing.append("latest.json 缺 version 字段或不是合法 JSON")
-    if not facts.get("sha256"):
-        missing.append("latest.json 缺 sha256 字段")
+        missing.append("latest.json 无可识别的发布条目（缺 version/"
+                       "version_name 等版本字段，或不是合法 JSON）")
     if facts.get("sha256") and not re.fullmatch(r"[0-9a-f]{64}",
                                                 facts["sha256"]):
         missing.append(f"latest.json sha256 格式非法: {facts['sha256'][:24]!r}")
-    if facts.get("version") and facts.get("sha256"):
+    if facts.get("sha256"):
+        if not facts.get("artifact_declared"):
+            # 指针只给远端下载地址（如 Android 的 url 指向 GitHub Release），
+            # 本地产物不在仓内是常态：digest 由发布侧校验，门禁只认版本字段。
+            return missing
         if not facts.get("artifact_present"):
-            missing.append("latest.json 指向的产物文件不在分发目录"
+            missing.append("latest.json 声明的本地产物不在分发目录"
                            "（或不可读，无法复算 sha256）")
         elif facts.get("artifact_sha256") and \
                 facts["artifact_sha256"] != facts["sha256"]:

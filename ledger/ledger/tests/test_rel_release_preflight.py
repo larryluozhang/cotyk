@@ -85,12 +85,34 @@ class TestRelDetection(unittest.TestCase):
     def test_rel_word_boundary(self):
         self.assertTrue(is_release_contract({}, "REL-1.2.3 mac 发版"))
         self.assertTrue(is_release_contract({}, "release 1.2.3"))
-        self.assertTrue(is_release_contract({"prompt": "本次发版 mac"}))
         self.assertTrue(is_release_contract({"objective": "发布通道修复"}))
         self.assertFalse(is_release_contract({}, "related fix"))
         self.assertFalse(is_release_contract({}, "relay message bridge"))
         self.assertFalse(is_release_contract({"prompt": "修复 X"}))
         ok("REL 识别：REL/release/发版/发布 命中，related/relay 不误伤")
+
+    def test_prompt_release_mention_is_not_a_release_contract(self):
+        """REL-RELEASE-SCOPE 回归（2026-12-22 blocked 事故）。
+
+        dc9c5108 prompt 写「随 1.4.1 上线」、fdd09e7e 写「发版上传由主对话
+        统一核验，子任务只做代码+构建」——两者都被全文子串误判成发布类，
+        被附加 REL-release-assets 门禁，每次 attempt 必然失败 → blocked。
+        prompt 里的发布语境不是「本单要发版」的信号。
+        """
+        self.assertFalse(is_release_contract(
+            {"prompt": "本次发版 mac", "repo": "/r"}))
+        self.assertFalse(is_release_contract(
+            {"prompt": "P0 已于 2026-12-16 落地并随 1.4.1 上线。本任务是 P1"}))
+        self.assertFalse(is_release_contract(
+            {"prompt": "## 发版纪律\n- 三处版本号齐跳。\n"
+                       "- 发版上传（scripts/release-upload.sh）由主对话统一执行，"
+                       "子任务完成代码+构建验证并提交即可。"}))
+        ok("REL 识别：prompt 正文里的发布语境/发版纪律不构成发布类合同")
+
+    def test_declared_release_assets_is_a_release_contract(self):
+        self.assertTrue(is_release_contract(
+            {"release_assets": {"dist_dir": "dist"}}, "普通修复"))
+        ok("REL 识别：合同显式声明 release_assets → 发布类")
 
     def test_release_gates_for(self):
         self.assertEqual(release_gates_for({}, "REL-1.2.3"),
@@ -142,6 +164,40 @@ class TestWrapAttachGates(unittest.TestCase):
 class TestPreflightReleaseAssets(unittest.TestCase):
     """用例 1/3/5：preflight 双件套探测。"""
 
+    def test_android_shaped_latest_json_passes(self):
+        """REL-RELEASE-SCOPE（2026-12-22）：按平台分段的发布指针也要认。
+
+        实证：kimi-mobile-app 的 dist/latest.json 是
+        {"android": {version_name, version_code, url, sha256}}，旧判据只读
+        顶层 version/sha256 → 判「缺 version/sha256」→ fdd09e7e 三次红。
+        """
+        latest = {"android": {
+            "version_name": "1.1.37", "version_code": 80,
+            "url": "https://example.invalid/kimi-mobile.apk",
+            "sha256": "a" * 64, "notes": "x"}}
+        ssh = make_ssh(exists={"latest.json", "kimi-mobile.apk"},
+                       latest_json=latest, artifact_sha="a" * 64)
+        r = run_preflight(dict(BASE), ssh=ssh, bridges=BRIDGES,
+                          repo_root="/r", task_id="REL-1.2.3")
+        self.assertTrue(r.ok, r.summary())
+        f = r.checks["rel_release_assets"]
+        self.assertEqual(f["status"], "pass")
+        self.assertEqual(f["version"], "1.1.37")
+        ok("按平台分段的 latest.json（android 段）→ preflight 过闸")
+
+    def test_manifest_only_latest_json_passes(self):
+        """只有 channel/version/manifest 的发布指针（unwalled-api 形状）也认。"""
+        latest = {"channel": "latest", "version": "1.4.2",
+                  "manifest": "manifest.json",
+                  "workspaces": ["server", "cli", "client"]}
+        ssh = make_ssh(exists={"latest.json", "manifest.json"},
+                       latest_json=latest)
+        r = run_preflight(dict(BASE), ssh=ssh, bridges=BRIDGES,
+                          repo_root="/r", task_id="REL-1.2.3")
+        self.assertTrue(r.ok, r.summary())
+        self.assertEqual(r.checks["rel_release_assets"]["status"], "pass")
+        ok("manifest 型 latest.json（无 sha256，靠远端产物）→ preflight 过闸")
+
     def test_rel_contract_full_assets_pass(self):
         ssh = make_ssh(exists={"app-1.2.3.zip", "latest.json"},
                        latest_json=good_latest(), artifact_sha="a" * 64)
@@ -154,6 +210,16 @@ class TestPreflightReleaseAssets(unittest.TestCase):
         self.assertIn("REL-release-assets",
                       [g for g in REL_RELEASE_GATES])
         ok("REL 合同 preflight：双件套齐全（版本+sha256 一致）→ 过闸")
+
+    def test_declared_sha_without_local_artifact_rejected(self):
+        """声明了 sha256 却查不到本地产物 → 仍判失败（保留 rel-1.1.16 防线）。"""
+        ssh = make_ssh(exists={"latest.json"}, latest_json=good_latest())
+        r = run_preflight(dict(BASE), ssh=ssh, bridges=BRIDGES,
+                          repo_root="/r", task_id="REL-1.2.3")
+        self.assertFalse(r.ok, r.summary())
+        f = r.checks["rel_release_assets"]
+        self.assertTrue(any("本地产物" in m or "产物" in m for m in f["missing"]))
+        ok("latest.json 声明 sha256 但本地产物缺失 → 打回（产物双件套防线不变）")
 
     def test_missing_latest_json_rejected(self):
         """验收核心：缺 latest.json 的 REL 合同被预检打回，带缺失项清单。"""
