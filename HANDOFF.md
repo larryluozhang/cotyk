@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-24 07:40 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-24 14:05 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -23,10 +23,10 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 组件 | 独立开发仓 | 本机位置 | 部署机 | 当前版本 |
 |---|---|---|---|---|
 | 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.22**（`135c75c`，已部署 146 并重启 inbox；model-pool 未指定 runner 时零能力行模型不再被误滤） |
-| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（uvicorn :9102） | 本机 launchd `com.cherrot.kimi-bridge`（**v1.7.17** 已重启生效）；146 `/mnt/存储/cotyk-bridge` 三服务（**v1.7.17** 已重启，旧本地 auto:codex 改名 stash 在 146）；零刻 `C:\Users\15689\cotyk-bridge`（v1.7.7，计划任务 `cotyk-bridge-kimi` + 5min 看门狗 `CotykBridgeWatchdog`） | 本机/146 **v1.7.17**（`45dd5a4`）；`/api/v1/version` 三端实测生效 |
+| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（uvicorn :9102） | 本机 launchd `com.cherrot.kimi-bridge`（**v1.7.18** 已重启生效）；146 `/mnt/存储/cotyk-bridge` 三服务 `kimi-bridge`/`claude-bridge`/`codex-bridge`（**v1.7.18** 已重启）；零刻 `C:\Users\15689\cotyk-bridge`（v1.7.7，计划任务 `cotyk-bridge-kimi` + 5min 看门狗 `CotykBridgeWatchdog`） | 本机/146 **v1.7.18**（`15e52bb`）；`/api/v1/version` 实测生效 |
 | 客户端 桌面 | 同一仓 `kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop` | 用户 Mac 装机 | **v1.1.31**（`09a1787`，代码已推 origin 未发 DMG；修预算耗尽重派 409 + hook_result 排序兜底）；装机运行 1.1.30 |
 | 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.36(79)**（`3e67221`，已发 APK；修新建会话默认模型 502+入口置顶） |
-| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.22** / bridge **1.7.17** / macos **1.1.31**） |
+| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.22** / bridge **1.7.18** / macos **1.1.31**） |
 
 **其他仓索引**：开发正源 `~/kimi-desktop`（1.1.31）、`~/kimi-mobile-app`（1.1.36）、`~/kimi-ios`（1.1.10）、`~/cotyk-bridge`（1.7.17）。服务端部署正源在 **146** `~/task-ledger`；联邦目录 `~/cotyk-registry`（:9400）；UI 规范 `~/design-system/UI-视觉规范-v1.0.md`。伞仓 `macos|android|ios` 仅发版只读快照，勿当开发源；无关项目（browserd 等）不在此索引。
 
@@ -49,7 +49,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 0 | **REL 发布门禁误判（已修 v0.12.21）**：`is_release_contract()` 曾扫 prompt 正文，「随 1.4.1 上线」「发版由主对话统一核验」这类句子即判发布类 → 普通任务被附加 `REL-release-assets` → 结构上不可能过 → blocked。已改为只看标题/objective/`release_assets`，`latest.json` 判据也格式无关。dc9c5108/fdd09e7e 已人工核验收尾 | 已修已关单（③ Android `runner_id` 随该单交付） | `ledger/contract_preflight.py` |
 | 0b | **直推 main 闸门三层已装**（`dispatch_nl.py` 第 9 纪律 + `lint_push_main()` 拒收；`merge_gate` 推 main 带 `-o cotyk-merge-gate`；两中央仓 `pre-receive` 只认该 option 或人工 `-o cotyk-allow-main=<reason>`） | v0.12.20 已部署 146 | `dispatch_nl.py`、`merge_gate.py`、中央仓 `hooks/pre-receive` |
 | 0c | **G0 门禁「假红」是 blocked 的最大来源**：G0 failed 686 次 / 59 个任务，其中 2 单（`1831755f` 515 次、`07af196b` 50 次）占 82%。根因是 `_ssh_exec` 超时 600s → rc=120 无输出，以及 pytest INTERNALERROR（python3.14 插件崩溃）；两者都被判 environment 类却仍计入失败。`1831755f` 合同 g0 指向 146 全量 `pytest tests/` | 未修（待定：G0 超时是否算失败 / 是否限 g0 只跑相关用例） | `ledger/gates.py:_ssh_exec`、`_g0` |
-| 1c | **模型池「零能力行」误滤已修（v0.12.22）**：桌面端下拉看不到后台新授的模型。根因两层：① 授权名必须是 CLI 声明真名（`unwalled/k3.2-flash`，裸 `k3.2-flash` 桥不认）；② `available_models()` 不传 `runner_id` 时用全库能力行当 target-known，零能力行模型被误滤。均已修，池从 12 条 → 15 条，`kimi:unwalled/k3.2-flash` 已下发 | 代码+数据已修；**桌面下拉实机核验待屏幕解锁**（客户端 10 分钟 TTL 或重启后生效） | `ledger/model_pool.py:927`、`bridge/kimi_sdk_config.py:162`；数据备份 `146:~/task-ledger/data/backup-k32-flash-20261224.sql` |
+| 1d | **裸 model_id 发不出去**：账本授权/catalog 存 `model_id` 值，桥 `check_model_allowed` 拿客户端传的裸串比 allowed 集；而 CLI 真名带 `unwalled/` 前缀（12-24 实测：会话存裸名 → 即便 config 有条目也过不了校验）。根修方向：桥校前用 `canonical_model_key` 归一，或 catalog 强制存真名 | 待修（本次手工改名绕过） | `bridge/model_pool_cache.py:check_model_allowed`、`ledger/model_pool.py` |
 | 1 | 桌面端新建会话误落到「调度任务区」：客户端「新建到」停留在调度任务态，请求带 `__agent_dispatch__` | **代码未修**（12-17 会话 f47efd1a） | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID` |
 | 1b | **用户消息排最尾部 + 预算耗尽重派 409**：桥剥 `<hook_result>` 前缀/过滤纯注入块（v1.7.16/17 已生效，真实会话已验证）；桌面 v1.1.31 补 `budget_amendment`+理由（`check` 全绿，未发 DMG） | 待桌面发版/实机核验 | `bridge/{wire_canonical,api_interactions,wire_warmup}.py`；`kimi-desktop/.../{InboxScreen,Api,OwnerInboxState}.kt` |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
@@ -58,9 +58,8 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 3e | 账本 `BridgeClient.send_prompt` 未把合同 `model` 传给桥（仅校验额度，resume 时丢模型）；mac codex 周末/夜间曾盲发已下线 `auto:146codex` | 桥侧已修 v1.7.13 并重启 9101；**账本 `send_prompt` 丢 model 待修** | `task-ledger/ledger/bridge_client.py:73` |
 | 3d | 跨机改派静默换仓容错 `disp-30c8e2b5` Rev1（同仓匹配、无同仓 409） | `awaiting_approval`，固定 `mac:codex` | `ledger/plan_ops.py:121`、`plan_read.py:149` |
 | 3c | 桥重启致孤儿 turn 静默中断（如 9557653c 在 06:35 随 9102 重启断流）：重启后内存 busy 丢失，无失败提示 | 待修：启动时扫描中断 turn 并补发 `turn.upsert failed`/审计事件；客户端同步渲染 `llm.failed`/`turn.upsert failed`（桌面 `WsClient.kt` 目前忽略） | `bridge/kimi_sdk_backend.py`；`kimi-desktop/WsClient.kt` |
-| 5 | 伞仓 `ledger/` `bridge/` 快照与此同版（v0.12.22 / 1.7.17） | 已同步（`39b87d86`） | `~/cotyk/scripts/SNAPSHOT-SYNC.txt` |
+| 5 | 伞仓 `ledger/` `bridge/` 快照与此同版（v0.12.22 / 1.7.18） | 已同步（`39b87d86` + `05c85ab2`） | `~/cotyk/scripts/SNAPSHOT-SYNC.txt` |
 | 5b | **task-ledger 未推 GitHub**：12-24 本机到 github.com 网络不通（`curl https://github.com` 超时），`git push github main` 未完成；中央仓已推 | 待网络恢复后 `cd ~/task-ledger && git push github main` | — |
-| 5c | 146 中央仓 `receive.advertisePushOptions` 原本未开，12-24 已 `git config` 打开（否则 `-o cotyk-allow-main` 被静默丢弃、直推 main 无法放行） | 已修 | `ssh 146 "git -C ~/task-ledger config receive.advertisePushOptions true"` |
 | 6 | 146 `cotyk-bridge-t-{key,idem}-heartbeat.service` + 本机 `ai.cotyk.*` 两枚（`/tmp` 测试残留，脚本已不在） | 待确认后清理 | `systemctl --user disable --now`；`launchctl bootout` |
 | 8 | 伞仓未跟踪 `ledger/data/task-ledger.db.bak-realmfix-{wal,shm}` | 可删勿提交 | — |
 
