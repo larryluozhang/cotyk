@@ -77,7 +77,18 @@ def wrap_dispatch_plan(title: str, contract: dict, revision: int = 1) -> dict:
             overrides[k] = v
     overrides.setdefault("judge", judge)
     overrides.setdefault("judge_backend", judge)
-    overrides.setdefault("branch_base", "main")
+    # TARGET-BRANCH-HEAL-20261222：branch_base 不再缺省写死 "main"。
+    # 仓库默认分支不是 main（unwalled-api=che、skill-library=master）时，
+    # 门禁/合并拿到不存在的 ref 会把真交付误判成 empty_delivery（12-21 两
+    # 个 MR 实证）。缺省就留空，由 ledger/target_branch.py 按远端实际默认
+    # 分支解析，探测不到则显式转人工——绝不猜。stage key 仍叫 "main"，
+    # 那只是阶段名，不是分支名。
+    overrides.pop("branch_base", None)
+    overrides.pop("target_branch", None)
+    for key in ("branch_base", "target_branch"):
+        value = contract.get(key)
+        if isinstance(value, str) and value.strip():
+            overrides[key] = value.strip()
     overrides["repo"] = contract["repo"]
     overrides["g0_command"] = contract.get("g0_command") or "true"
     base_gates = list(contract.get("gates") or ["G0", "G1"])

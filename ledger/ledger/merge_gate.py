@@ -28,15 +28,19 @@ from .g15_llm_review import (DECISION_AUTO, DECISION_JUDGE, judge_recorded,
                              run_llm_judge, extract_acceptance_criteria)
 from .sha_norm import norm_sha
 from .observability import write_event
+from .target_branch import resolve_target_branch
 from .tick_heartbeat import (STAGE_LLM_JUDGE, STAGE_MERGE, SlowStageWatchdog)
 
 APPROVAL_WINDOW_S = 24 * 3600     # 批准有效期（评审建议默认 24h）
 DECISION_API_PATH = re.compile(r"^/api/v1/decisions/([0-9a-zA-Z\-]+)$")
 CONFLICT_RECHECK_INTERVAL_S = 300  # FIX-CONFLICT-RECHECK：同一 MR 重验限流
+S0_INFRA_RETRY_MAX = 3            # S0 环境缺依赖的有界重试上限（超限转人工）
 # FIX-23c：合并前基线快进的重试次数——fetch 失败 / 校验仍漂移时自动
 # merge origin/{tgt} 重试上限（fetch 成功后校验漂移不会到这一步：
 # 快进失败即 merge origin/{tgt}；这里兜的是 merge 也失败的有界重试）。
 BASELINE_FASTFORWARD_RETRIES = 1
+# 门禁推送标记：中央仓 pre-receive 见到它才放行合并推送（见 2026-12-21 事故）。
+PUSH_OPTION_GATE = "cotyk-merge-gate"
 # FIX-TICK-HB：合并管道/LLM 评判阻塞 watchdog 阈值（秒）。
 # 2026-11-24 事故：ssh 合并管道 + LLM 评判同步阻塞单线程 tick 5 分钟，
 # 期间到位的批准全部延迟处理且日志无任何输出。哨兵线程超阈值打
@@ -119,6 +123,8 @@ class MergeGate:
             conn=self.L.conn)
         # EVIDENCE-DEGRADE：mr_id -> 上次降级重采时间（限流）
         self._evidence_retry_at: dict[str, float] = {}
+        # S0-INFRA：mr_id -> S0 环境缺依赖的已重试次数（有界，超限转人工）
+        self._s0_infra_tries: dict[str, int] = {}
         ensure_pipeline_schema(self.L.conn)
         _ensure_decision_record_column(self.L.conn)
         # T6b：批组两列（plans 表已存在时幂等补列）
@@ -266,10 +272,11 @@ class MergeGate:
 
         - 触发：WRITE origin/{tgt} tip != MR 记录的 target_base_sha
           （说明判定后基线已前移）；未前移不干跑，避免每 tick 浪费。
-        - 重验：git merge-tree --write-tree origin/{tgt} {head}（无写工作区
-          干跑）；rc=0 内容可合 → 假冲突自动解除；rc!=0 真冲突或命令失败
-          → 先试「采用分支上已 rebase 的成果」；仍不成则保持 merge_conflict
-          不动（真冲突路径行为完全不变，不 panic）。
+        - 重验：merge-tree 干跑（无写工作区）。新版 git 用 --write-tree；
+          git<2.38 自动降级到三参数语法（见 _merge_tree_probe）。可合 →
+          假冲突自动解除；真冲突 → 先试「采用分支上已 rebase 的成果」；
+          命令本身跑不起来（工具版本/ssh）→ 显式记 recheck_probe_failed，
+          绝不当作真冲突保持原状。
         - 解除去向选 approved 而非 open：approved 重走 candidate 管道时
           G1.5/S0 会对新基线全量重跑，比 open（只重走验收）覆盖更全、更稳。
         - 限流：同一 MR 重验间隔 >=5 分钟（内存态；重验本身幂等且被基线
@@ -301,7 +308,29 @@ class MergeGate:
                 host, f"cd {repo} && git fetch origin {tgt} >/dev/null 2>&1"
                       f" && git rev-parse origin/{tgt}")
             if rc != 0 or not out.strip():
-                continue                      # 重验失败：保持原状态
+                # TARGET-BRANCH-HEAL-20261222：目标分支不存在时，原先这里直接
+                # `continue` 保持 merge_conflict——MR 永不自愈，只能人工解封。
+                # 先尝试按仓库真实默认分支纠偏；成功则转 approved 走正常管道
+                # （candidate/S0/G1.5 会在新基线上全量重跑），失败才保持原状。
+                healed = self._heal_target_branch(mr, contract)
+                if healed and healed != tgt:
+                    self._mr_status(mr_id, "approved")
+                    if self.L.get_task(mr["task_id"])["status"] == "blocked":
+                        self.session_allocator.transition_task_guarded(
+                            mr["task_id"], "awaiting_merge",
+                            actor_type="dispatcher",
+                            payload={"unblocked_reason":
+                                     "target_branch_healed"})
+                    write_event(
+                        self.L.conn,
+                        event_type="merge_conflict_recheck_target_healed",
+                        aggregate_type="merge_request", aggregate_id=mr_id,
+                        payload={"old_target_branch": tgt,
+                                 "new_target_branch": healed,
+                                 "head": head})
+                    self.notify(f"🔧 MR {mr_id[:8]} 目标分支纠正为 "
+                                f"{healed}，解除阻塞回 approved 管道")
+                continue                      # 纠偏失败/无需纠偏：保持原状态
             main_tip = norm_sha(out.strip().splitlines()[-1])
             if main_tip == norm_sha(mr["target_base_sha"]):
                 continue                      # 基线未前移：不干跑
@@ -309,9 +338,20 @@ class MergeGate:
                 host, f"cd {repo} && git merge-base {head} origin/{tgt}")
             main_base = (norm_sha(out.strip().splitlines()[-1])
                          if rc == 0 and out.strip() else main_tip)
-            rc, _ = self.ssh(
-                host, f"cd {repo} && git merge-tree --write-tree"
-                      f" origin/{tgt} {head}")
+            rc, out = self._merge_tree_probe(host, repo, f"origin/{tgt}", head)
+            if rc == -1:
+                # 命令本身跑不起来（git 太旧 / ssh 抖动 / 参数不认识）。
+                # 这既不是冲突也不是可合——绝不能当成真冲突静默保持原状
+                # （2026-12-22 实证：146→mac 的 ssh 先命中 git 2.32，
+                # merge-tree 不认 --write-tree 返回 128，被当成真冲突，
+                # 两条 MR 每次重验都原地打转，人工不介入永不自愈）。
+                self._record_decision(mr, "recheck_probe_failed", mr["risk_tier"],
+                                      {"output_tail": (out or "")[-1000:],
+                                       "target_branch": tgt})
+                self.notify(f"⚠️ MR {mr_id[:8]} 冲突重验无法执行"
+                            f"（merge-tree 不可用，非内容冲突），保持原状："
+                            f"{(out or '')[-200:]}")
+                continue
             if rc != 0:
                 # MRG-LOOP-20261208-1：旧 head 真冲突时，先看候选/工人分支上
                 # 是否已有「基于当前 origin/{tgt} 的 rebase 成果」——同一份
@@ -413,10 +453,9 @@ class MergeGate:
         fork = norm_sha(out.strip().splitlines()[-1])
         if not main_tip or fork != main_tip:
             return False                      # 未基于当前 main：不是 rebase 产物
-        rc, _ = self.ssh(host, f"cd {repo} && git merge-tree --write-tree"
-                               f" origin/{tgt} {ref_tip}")
+        rc, _ = self._merge_tree_probe(host, repo, f"origin/{tgt}", ref_tip)
         if rc != 0:
-            return False                      # 该 ref tip 也冲突：真冲突
+            return False                      # 该 ref tip 也冲突/干跑不可用
         _, t1 = self.ssh(host, f"cd {repo} && git rev-parse {mr_head}^{{tree}}")
         _, t2 = self.ssh(host, f"cd {repo} && git rev-parse"
                                f" {ref_tip}^{{tree}}")
@@ -451,6 +490,78 @@ class MergeGate:
         self.notify(f"🔧 MR {mr['merge_request_id'][:8]} 采用 {source} 分支上的 "
                     f"rebase 成果：{mr_head[:8]} → {ref_tip[:8]}"
                     f"（base={fork[:8]}），解除 merge_conflict 并重走审查")
+        return True
+
+    def _heal_target_branch(self, mr, contract: dict) -> str:
+        """目标分支纠偏：合同/MR 记的分支在仓库里不存在时改用真实默认分支。
+
+        2026-12-22 定因（MR 2c9f9572 / c519d3be）：派单层把 `branch_base`
+        缺省成 "main"，`unwalled-api`（默认 `che`）等仓根本没有该 ref。
+        下游 `git rev-list --count main..<branch>` 返回 128，被「空交付」判定
+        当成「分支无新提交」——两份真交付被误杀并转人工。
+
+        这里只做**基于事实的纠正**：远端有合同声明的分支就照用（不碰），
+        没有就用 `git ls-remote --symref` 探测到的默认分支，并把纠正落库
+        （MR 行 + 事件），让后续 S0/合并/审计全部看到同一个目标分支。
+        探测失败返回空串——调用方必须显式转人工，绝不再猜 "main"。
+        """
+        current = (mr["target_branch"] or "").strip()
+        branch, source = resolve_target_branch(
+            self.ssh, contract.get("host"), contract.get("repo"), contract)
+        if not branch:
+            return ""
+        if source == "contract" and branch == current:
+            # MR 行已经是正确值：仍要确认合同同步——MR 曾被纠偏、合同
+            # 还是旧值（历史上的 part-sync）时，门禁会按旧分支取基线
+            # （2026-12-22 实证：diff_base_unresolvable: origin/main）。
+            self._sync_contract_target_branch(mr, contract, branch)
+            return branch
+        if source == "contract":
+            # 合同分支存在、但 MR 行记的是别的（历史脏数据）→ 以合同为准
+            reason = "contract_overrides_mr"
+        elif not current or branch != current:
+            reason = "target_branch_missing" if current else "target_branch_absent"
+        else:
+            return branch
+        self.L.conn.execute(
+            "UPDATE merge_requests SET target_branch=?, target_base_sha='',"
+            " updated_at=? WHERE merge_request_id=?",
+            (branch, _iso(), mr["merge_request_id"]))
+        healed_contract = self._sync_contract_target_branch(mr, contract, branch)
+        write_event(
+            self.L.conn,
+            event_type="merge_target_branch_healed",
+            aggregate_type="merge_request",
+            aggregate_id=mr["merge_request_id"],
+            actor_type="dispatcher",
+            payload={"old_target_branch": current, "new_target_branch": branch,
+                     "source": source, "reason": reason,
+                     "contract_updated": healed_contract,
+                     "repo": contract.get("repo")})
+        self.notify(f"🔧 MR {mr['merge_request_id'][:8]} 目标分支纠偏："
+                    f"{current or '(空)'} → {branch}（仓库无该 ref，按远端"
+                    f"默认分支纠正）")
+        return branch
+
+    def _sync_contract_target_branch(self, mr, contract: dict,
+                                     branch: str) -> bool:
+        """把目标分支写回任务合同（门禁读的是合同，不是 MR 行）。
+
+        G0/G1/S1 在 GateRunner 里独立读合同拿 branch_base，只改 MR 行会
+        立刻撞上 `diff_base_unresolvable: origin/main`（2026-12-22 MR
+        2c9f9572 实证：纠偏成功、G1 仍以 main 取基线而 error，MR 回
+        approved 又被 _revoke_stale_approvals 撤销，来回打转）。
+        """
+        if (contract.get("branch_base") or "").strip() == branch:
+            return False
+        new_contract = dict(contract)
+        new_contract["branch_base"] = branch
+        text = json.dumps(new_contract, ensure_ascii=False, sort_keys=True)
+        self.L.conn.execute(
+            "UPDATE tasks SET contract=?, contract_hash=?,"
+            " version=version+1, updated_at=? WHERE task_id=?",
+            (text, "sha256:" + hashlib.sha256(text.encode()).hexdigest(),
+             _iso(), mr["task_id"]))
         return True
 
     def _refresh_base(self, mr):
@@ -1287,15 +1398,40 @@ class MergeGate:
             return
         short = mr["merge_request_id"][:8]
         cand = f"candidate/{short}"
+        # 目标分支纠偏（2026-12-22）：MR 记的目标分支可能在仓库里根本不存在
+        # （派单层把缺省 branch_base 写死 main，而仓库只有 che/master）。
+        # 不纠正的话下面的 rev-list 必然 128，被当成空交付误杀。
+        tgt = self._heal_target_branch(mr, contract)
+        if not tgt:
+            self._mr_status(mr["merge_request_id"], "merge_conflict")
+            self._block_task(mr["task_id"], "target_branch_undetermined")
+            self.notify(f"🔴 MR {short} 无法确定目标分支（合同未声明且远端"
+                        f"默认分支探测失败），转人工核对 repo/分支后重派")
+            return
+        mr = dict(mr)                 # sqlite3.Row 只读：纠偏后换本地副本
+        mr["target_branch"] = tgt
         # 空交付防御：分支相对目标无新提交时合并必然是 "Already up to
-        #  date" 假成功（E2 事故）——拒绝合并，转人工
+        #  date" 假成功（E2 事故）——拒绝合并，转人工。
+        # 2026-12-22：命令失败（rc!=0：ref 不存在 / ssh 抖动 / 仓不可达）与
+        # 「确实 ahead=0」是两件事，必须分开归责——前者是环境/配置问题，
+        # 标 empty_delivery 会让人去查工人，方向全错。
         rc0, ahead = self.ssh(host, f"cd {repo} && git rev-list --count"
-                                    f" {mr['target_branch']}..{branch}")
-        if rc0 != 0 or ahead.strip() == "0":
+                                    f" {tgt}..{branch}")
+        if rc0 != 0:
+            self._mr_status(mr["merge_request_id"], "merge_conflict")
+            self._block_task(mr["task_id"], "rev_list_failed")
+            self._record_decision(mr, "rev_list_failed", mr["risk_tier"],
+                                  {"target_branch": tgt, "branch": branch,
+                                   "output_tail": (ahead or "")[-1000:]})
+            self.notify(f"🔴 MR {short} 交付计数失败（不是空交付）："
+                        f"`git rev-list --count {tgt}..{branch}` rc={rc0}。\n"
+                        f"{(ahead or '')[-400:]}\n转人工核对目标分支/仓库可达性")
+            return
+        if ahead.strip() == "0":
             self._mr_status(mr["merge_request_id"], "merge_conflict")
             self._block_task(mr["task_id"], "empty_delivery")
             self.notify(f"🔴 MR {mr['merge_request_id'][:8]} 空交付"
-                        f"（分支无新提交），拒绝合并，任务 blocked 等人工")
+                        f"（分支相对 {tgt} 无新提交），拒绝合并，任务 blocked 等人工")
             return
         # candidate 推送：sha 固定（管道起点，规格 §4）。
         # MRG-LOOP-20261208-1：candidate/* 是**管道自有的派生快照 ref**，
@@ -1326,6 +1462,28 @@ class MergeGate:
             return
         # S0 编译级验证：合同 G0 命令在 candidate 独立 worktree 重跑
         rc_s0, out_s0 = self._run_s0(host, repo, cand, contract, short)
+        if rc_s0 == 2:
+            # S0-INFRA-20261222：环境缺依赖（worktree 里没有 node_modules 等）
+            # 不是交付质量问题，判 s0_failed 会让人去查工人，方向全错。
+            # MR 状态表有 CHECK 约束不新增状态：保持 approved 有界重试，
+            # 超过 S0_INFRA_RETRY_MAX 次才显式转人工（环境要人来补）。
+            tries = self._s0_infra_tries.get(mr["merge_request_id"], 0) + 1
+            self._s0_infra_tries[mr["merge_request_id"]] = tries
+            if tries < S0_INFRA_RETRY_MAX:
+                self._record_decision(mr, "s0_infra_retry", mr["risk_tier"],
+                                      {"attempt": tries,
+                                       "output_tail": out_s0[-1500:]})
+                self.notify(f"🧾 MR {short} S0 环境不足（缺依赖，非工人失败），"
+                            f"第 {tries}/{S0_INFRA_RETRY_MAX} 次，下个 tick 重试")
+                return
+            self._mr_status(mr["merge_request_id"], "merge_conflict")
+            self._block_task(mr["task_id"], "s0_infra_insufficient")
+            self._record_decision(mr, "s0_infra_insufficient", mr["risk_tier"],
+                                  {"attempt": tries,
+                                   "output_tail": out_s0[-1500:]})
+            self.notify(f"🔴 MR {short} S0 连续 {tries} 次因缺依赖跑不起来"
+                        f"（非工人失败），转人工补环境：\n{out_s0[-500:]}")
+            return
         if rc_s0 != 0:
             self._mr_status(mr["merge_request_id"], "s0_failed")
             self._block_task(mr["task_id"], "s0_failed")
@@ -1339,7 +1497,7 @@ class MergeGate:
         # 实证）。根治：fetch 失败/校验漂移绝不静默——显式报错或自动
         # merge origin/{tgt} 重试；push 非快进也绝不静默。
         tgt = mr["target_branch"]
-        rc_base, out_base = self._sync_baseline(host, repo, tgt)
+        rc_base, out_base = self._sync_baseline(host, repo, tgt, mr)
         if rc_base != 0:
             self._mr_status(mr["merge_request_id"], "merge_conflict")
             self._block_task(mr["task_id"], "baseline_sync_failed")
@@ -1424,8 +1582,24 @@ class MergeGate:
         # 服务端钩子不继承客户端环境变量，只能用 push option 证明这次 main
         # 推送出自 merge gate（已过 candidate/S0/G1/G15），而非工人直推
         # （2026-12-21 事故：273a800c / 2a1253ac 绕过全部门禁入 main）。
-        rc3, out3 = self.ssh(host, f"cd {repo} && git push -o cotyk-merge-gate"
-                                   f" origin {mr['target_branch']}")
+        rc3, out3, degraded = self._push_target(host, repo, mr["target_branch"])
+        if degraded and rc3 == 0:
+            # 显式留痕：服务端不吃 push option，这次放行靠的是「该裸仓没有
+            # pre-receive 钩子」而非推送标记，运维需要知道哪些仓缺这项配置。
+            write_event(
+                self.L.conn,
+                event_type="merge_push_option_unsupported",
+                aggregate_type="merge_request",
+                aggregate_id=mr["merge_request_id"],
+                actor_type="dispatcher",
+                payload={"host": host, "repo": repo,
+                         "target_branch": mr["target_branch"],
+                         "note": "服务端未开 receive.advertisePushOptions，"
+                                 "已降级为普通推送；建议在该裸仓执行 "
+                                 "git config receive.advertisePushOptions true"})
+            self.notify(f"⚠️ MR {short} 远端裸仓不支持 push option"
+                        f"（{repo}），已降级普通推送成功；"
+                        f"建议开 receive.advertisePushOptions")
         if rc3 != 0:
             # FIX-23c：push 失败绝不可静默——按失败原因显式区分上报。
             # 非快进 = 本地 target 落后 origin（基线在 fetch/merge 后又前进，
@@ -1451,7 +1625,8 @@ class MergeGate:
         self.notify(f"🎉 MR {mr['merge_request_id'][:8]} 已合并入"
                     f" {mr['target_branch']}，任务 {mr['task_id'][:8]} 完成")
 
-    def _sync_baseline(self, host: str, repo: str, target: str) -> tuple[int, str]:
+    def _sync_baseline(self, host: str, repo: str, target: str,
+                       mr=None) -> tuple[int, str]:
         """FIX-23c：合并前把本地 target 快进到 origin/{target} 并强制校验。
 
         根治（2026-11-23 MR f188a732 实证）合并管道本地克隆的 main 停在旧
@@ -1493,16 +1668,121 @@ class MergeGate:
             rc_m, out_m = self.ssh(host, f"cd {repo} && git merge --ff-only"
                                          f" origin/{target}")
             if rc_m != 0:
+                # 本地 target 有 origin 没有的提交。绝大多数情况是「上一次
+                # 合并已落地但推送失败」留下的残留（2026-12-22 MR 2c9f9572
+                # 实证：push_failed 之后本地 che 领先 origin 3 个提交，
+                # 后续每个 MR 的基线同步都必败 → 死锁）。
+                # 只在能证明本地领先的那段全出自门禁时才补推：否则（本地
+                # 有人手提交）绝不代推，显式转人工。
+                rc_r, out_r = self._rescue_ahead_baseline(
+                    host, repo, target, mr)
+                if rc_r == 0:
+                    return 0, f"本地 {target} 领先 origin，已补推残留合并：\n{out_r}"
                 # --ff-only 失败 = 本地有 origin 没有的提交（非快进），重试无意义。
                 return rc_m, (f"基线漂移校验失败（rev-parse 不一致）且"
                               f"git merge --ff-only origin/{target} 失败"
                               f"（本地可能有 origin 没有的提交，非快进）：\n"
-                              f"{out_v[-300:]}\n{out_m[-500:]}")
+                              f"{out_v[-300:]}\n{out_m[-500:]}\n{out_r[-500:]}")
             last_err = (f"第 {attempt + 1} 轮 fetch+ff-only 后 rev-parse 校验"
                         f"仍不一致：\n{out_v[-300:]}")
         return 1, (f"自动 merge --ff-only origin/{target} 重试"
                    f" {BASELINE_FASTFORWARD_RETRIES} 次后基线仍漂移：\n"
                    f"{last_err}")
+
+    def _merge_tree_probe(self, host: str, repo: str, ours: str, theirs: str
+                          ) -> tuple[int, str]:
+        """无写工作区的三方合并干跑，返回 (verdict, 输出)。
+
+        verdict 约定：
+          0  → 可干净合并；
+          1  → 真内容冲突；
+         -1  → 命令不可用（git 太旧 / 参数不认识 / ssh 抖动），调用方
+               绝不能把它当成「冲突」。
+
+        背景（2026-12-22 实证）：`git merge-tree --write-tree` 需 git ≥ 2.38，
+        而 146 调度器经 `ssh mac` 执行命令时非交互 PATH 先命中
+        /usr/local/bin/git 2.32.0 → rc=128「unknown rev --write-tree」，
+        重验代码把 128 当冲突，MR 每次重验原地保持 merge_conflict，人工不
+        介入永不自愈。这里显式区分并降级到老版三参数 merge-tree（输出里
+        出现冲突标记即冲突；老版 merge-tree rc 恒为 0，只能靠文本判定）。
+        """
+        rc, out = self.ssh(host, f"cd {repo} && git merge-tree --write-tree"
+                                 f" {ours} {theirs}")
+        if rc == 0:
+            return 0, out
+        if rc not in (1, 128, 129, 2):
+            # ssh 传输层失败（255）/ 被信号杀（负值）：命令根本没跑起来。
+            return -1, out
+        low = (out or "").lower()
+        version_unsupported = any(s in low for s in (
+            "unknown rev", "unknown option", "not a valid option",
+            "usage: git merge-tree", "unrecognized argument",
+            "too many arguments", "needs a single revision"))
+        if not version_unsupported:
+            # 语法认识：新版 merge-tree 冲突时 rc=1，首行是结果 tree oid。
+            return 1, out
+        # 降级：老版三参数 merge-tree 需要显式 base
+        rc_b, out_b = self.ssh(host, f"cd {repo} && git merge-base"
+                                     f" {ours} {theirs}")
+        if rc_b != 0 or not out_b.strip():
+            return -1, (f"{out}\n[fallback] merge-base 失败：\n{out_b}")
+        base = norm_sha(out_b.strip().splitlines()[-1])
+        rc_o, out_o = self.ssh(host, f"cd {repo} && git merge-tree {base}"
+                                     f" {ours} {theirs}")
+        if rc_o != 0:
+            return -1, f"{out}\n[fallback] 老版 merge-tree 失败：\n{out_o}"
+        # 老版 merge-tree rc 恒为 0，只能靠冲突标记判定：双方都改同一文件时
+        # 它会打印 diff 片段（changed in both），只有出现 `<<<<<<<` 才是真
+        # 冲突，无标记说明改动可自动合并。
+        return (1 if "<<<<<<<" in out_o else 0), out_o
+
+    def _rescue_ahead_baseline(self, host: str, repo: str, target: str,
+                               mr=None) -> tuple[int, str]:
+        """本地 target 领先 origin 时，补推「门禁自己合并出来的残留提交」。
+
+        PUSH-OPTION-DEGRADE-20261222：服务端不支持 push option 时，合并已
+        在本地完成但推送被拒，本地 target 从此领先 origin；若不恢复，每条
+        后续 MR 的基线同步都会以「本地有 origin 没有的提交」必败——同一
+        克隆上的合并管道永久死锁（2026-12-22 两条 MR 实证）。
+
+        安全前提（缺一不可，否则拒绝代推、返回 !=0 交人工）：
+        1. 沿**第一父链**看本地 target 相对 origin/{target} 的每个提交都是
+           merge commit（门禁只产 merge；merge 的第二父侧是工人分支，
+           本来就不在 origin 上，不能拿全区间判）；
+        2. 第一父链的终点必须是 origin/{target} 本身——证明这条链就是在
+           origin 已有基线上做的连续本地合并，而非凭空造的提交。
+        """
+        rc_l, out_l = self.ssh(
+            host, f"cd {repo} && git log --first-parent --format='%H %P'"
+                  f" origin/{target}..{target}")
+        if rc_l != 0:
+            return 1, f"无法列出本地领先的提交：\n{out_l[-500:]}"
+        shas = [ln.split() for ln in out_l.splitlines() if ln.strip()]
+        if not shas:
+            return 1, "本地未领先 origin（无可补推残留）"
+        for parts in shas:
+            if len(parts) < 3:
+                return 1, (f"本地 {target} 第一父链上有非 merge 提交"
+                           f"（疑似人手提交，绝不代推）：{parts[0][:12]}")
+        rc_o, out_o = self.ssh(host, f"cd {repo} && git rev-parse origin/{target}")
+        origin_tip = norm_sha(out_o.strip().splitlines()[-1]) if rc_o == 0 and out_o.strip() else ""
+        if origin_tip != norm_sha(shas[-1][1]):
+            return 1, (f"本地 {target} 第一父链终点 {shas[-1][1][:12]} 不是 "
+                       f"origin/{target}（{origin_tip[:12]}），不是可安全补推的"
+                       f"残留合并，转人工")
+        rc_p, out_p = self.ssh(host, f"cd {repo} && git push origin {target}")
+        if rc_p != 0:
+            return rc_p, f"补推残留合并失败：\n{out_p[-800:]}"
+        write_event(
+            self.L.conn, event_type="baseline_ahead_rescued",
+            aggregate_type="merge_request",
+            aggregate_id=(mr["merge_request_id"] if mr else f"repo:{repo}"),
+            actor_type="dispatcher",
+            payload={"host": host, "repo": repo, "target_branch": target,
+                     "ahead_commits": [p[0] for p in shas],
+                     "note": "本地目标分支领先 origin（上次合并推送失败残留），"
+                             "已补推恢复；领先提交全部为门禁 merge commit"})
+        return 0, out_p
 
     @staticmethod
     def _is_non_fast_forward(push_output: str) -> bool:
@@ -1510,6 +1790,40 @@ class MergeGate:
         tail = push_output[-2000:].lower()
         return ("non-fast-forward" in tail or "fetch first" in tail
                 or "not a fast-forward" in tail or "stale info" in tail)
+
+    @staticmethod
+    def _push_option_unsupported(push_output: str) -> bool:
+        """识别服务端未开启 receive.advertisePushOptions 导致的推送被拒。
+
+        2026-12-22 实证：146 上 ~/git-repos/unwalled-api.git 没开
+        receive.advertisePushOptions，门禁的 `git push -o cotyk-merge-gate`
+        被服务端直接踹掉（fatal: 接收端不支持推送选项 / remote rejected）。
+        此时合并已在本地完成，却永远推不出去 → MR 卡 push_failed，且本地
+        目标分支领先 origin，后续 MR 的基线同步也连带必败（死锁）。
+        """
+        tail = push_output[-2000:]
+        low = tail.lower()
+        return ("接收端不支持推送选项" in tail
+                or "does not support push options" in low
+                or "remote rejected" in low and "hook declined" not in low
+                and "push option" in low)
+
+    def _push_target(self, host: str, repo: str, target: str
+                     ) -> tuple[int, str, bool]:
+        """推送目标分支；服务端不支持 push option 时降级为普通推送。
+
+        返回 (rc, 输出, 是否降级)。降级必须留痕（调用方写事件），不静默：
+        没有 pre-receive 钩子的裸仓本来就无从「绕过门禁」，而有钩子的仓
+        （task-ledger-scrubbed.git / cotyk-bridge.git）都开了 push option，
+        不会走到降级分支。
+        """
+        rc, out = self.ssh(host, f"cd {repo} && git push -o {PUSH_OPTION_GATE}"
+                                 f" origin {target}")
+        if rc == 0 or not self._push_option_unsupported(out):
+            return rc, out, False
+        rc2, out2 = self.ssh(host, f"cd {repo} && git push origin {target}")
+        return rc2, (f"{out}\n[degraded] 服务端不支持 push option，"
+                     f"已降级为普通推送：\n{out2}"), True
 
     def _run_s0(self, host: str, repo: str, cand: str, contract: dict,
                 short: str) -> tuple[int, str]:
@@ -1522,6 +1836,30 @@ class MergeGate:
             cmd = parts[1].strip()
         tmp = f"/tmp/cand-{short}"
         cand = norm_sha(cand)
+        # S0-ENV-20261222：candidate worktree 是干净 checkout，没有主克隆里
+        # 已装好的依赖目录（node_modules / vendor / .venv / Pods），monorepo
+        # 还会缺 workspace 软链（unwalled-api 实证：worktree 里 tsc 找不到
+        # @freellmapi/shared → 构建必挂，Dashboard MR 84741a90 因此被误判
+        # s0_failed）。这里的做法是**只读复用**主克隆的依赖目录：优先软链，
+        # 失败再退回复制，绝不修改主克隆。
+        dep_link = (
+            "for d in node_modules server/node_modules client/node_modules"
+            " cli/node_modules vendor .venv ios/Pods; do"
+            "  if [ -e \"{repo}/$d\" ] && [ ! -e \"{tmp}/$d\" ]; then"
+            "    mkdir -p \"$(dirname \"{tmp}/$d\")\";"
+            "    ln -s \"{repo}/$d\" \"{tmp}/$d\" 2>/dev/null"
+            "      || cp -a \"{repo}/$d\" \"{tmp}/$d\" 2>/dev/null;"
+            "  fi;"
+            " done;"
+            " if [ -d \"{repo}/node_modules/@freellmapi\" ]; then"
+            "  mkdir -p \"{tmp}/node_modules/@freellmapi\";"
+            "  for p in shared server client cli; do"
+            "   [ -e \"{tmp}/node_modules/@freellmapi/$p\" ]"
+            "     || ln -sfn \"../../$p\" \"{tmp}/node_modules/@freellmapi/$p\""
+            "     2>/dev/null;"
+            "  done;"
+            " fi;"
+        ).format(repo=repo, tmp=tmp)
         # FIX-20a 失败即报：worktree add 失败立即 rc=1 + 明确错误，
         # 绝不级联执行 G0 命令（曾级联出 "Unable to locate Java" 烟幕弹）
         wrapped = (
@@ -1531,6 +1869,7 @@ class MergeGate:
             # sdk.dir），worktree add 不带 → S0 G0 必失败（146 MOB-1.2
             # 实证 "SDK location not found"）。有则随带。
             f" cp {repo}/local.properties {tmp}/ 2>/dev/null;"
+            f" {dep_link}"
             f" (cd {tmp} && {cmd}); rc=$?;"
             f" else"
             f" echo 'candidate worktree add failed: {cand}'; rc=1;"
@@ -1540,6 +1879,12 @@ class MergeGate:
         rc, out = self.ssh(host, wrapped)
         if rc == 0:
             return 0, out
+        # S0-INFRA-20261222：依赖缺失类失败（找不到模块/命令）是环境态，
+        # 不是交付质量问题——必须与「测试真失败」分开归责，否则 returncode
+        # 2 会让 MR 落 s0_failed 并把任务 blocked 等工人返工（方向全错）。
+        if MergeGate.looks_like_env_failure(out):
+            return 2, ("infra_error(s0): candidate 环境缺依赖，未执行到有效验证\n"
+                       + out[-1500:])
         # 基线对照（2026-12-06）：G0 已在交付阶段做过同一对照，S0 在
         # candidate 上重跑会遇到同样的既有红用例——不再重复判红，否则
         # 已过 G0 的交付卡在 S0（07af196b b07549ae s0_failed 实证）。
@@ -1619,6 +1964,38 @@ class MergeGate:
         if row and row["decision_record"]:
             return json.loads(row["decision_record"])
         return None
+
+    @staticmethod
+    def looks_like_env_failure(output: str) -> bool:
+        """S0 失败是否属「环境缺依赖」而非交付质量问题。
+
+        判据（复用 `contract_preflight.G0_INFRA_MARKS` 的同一口径，保持
+        G0 与 S0 归责一致）：命令找不到、模块缺失、文件不存在这类环境态
+        报错。**必须窄**：测试断言红、编译类型错误、语法错误一律不算——
+        那些是真失败，判 infra 等于给人放假。
+        """
+        from .contract_preflight import G0_INFRA_MARKS
+        text = output or ""
+        if any(mark in text for mark in G0_INFRA_MARKS):
+            return True
+        env_marks = (
+            "command not found",
+            "Cannot find module",
+            "Cannot find package",
+            "ERR_MODULE_NOT_FOUND",
+            "MODULE_NOT_FOUND",
+            "ENOENT",
+            "no such file or directory",
+            "npm error code 127",
+            "npm ERR! code 127",
+            "is not recognized as an internal or external command",
+            "Could not find a version that satisfies the requirement",
+        )
+        lowered = text.lower()
+        return any(mark.lower() in lowered for mark in env_marks)
+
+    # 实例别名：部分测试用裸 gate 对象直接调 _run_s0，此处保证两种调法都可用
+    _looks_like_env_failure = looks_like_env_failure
 
     def _head_current(self, mr) -> bool:
         att = self.L.get_attempt(mr["attempt_id"])

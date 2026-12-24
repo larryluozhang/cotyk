@@ -81,6 +81,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="无快照变化上限分钟数（缺省 30）")
     p.add_argument("--allowed-paths", help="允许修改的路径（逗号分隔，相对 repo），"
                                            "用于自动提交圈定范围与 G1 检查；缺省不限制")
+    p.add_argument("--target-branch", help="交付要合入的目标分支（如 che/master）。"
+                                           "缺省不猜 main：派单时按 --repo 的远端默认"
+                                           "分支探测；探测不到则留空，由合并门禁"
+                                           "按仓库实际默认分支纠正或显式转人工")
     p.add_argument("--force-dup", action="store_true",
                    help="显式跳过计划/直派 objective 查重（写强制跳过审计）")
     p.add_argument("--direct", action="store_true",
@@ -458,6 +462,21 @@ def main() -> None:
         contract["allowed_paths"] = [p.strip() for p in args.allowed_paths.split(",") if p.strip()]
     if args.judge:
         contract["judge_backend"] = args.judge
+    # TARGET-BRANCH-HEAL-20261222：显式目标分支优先；未给则按远端默认分支
+    # 探测（只读 ls-remote），探测不到就留空——绝不静默写成 main。
+    from ledger.target_branch import probe_repo_local
+    target_branch = (args.target_branch or "").strip()
+    if not target_branch:
+        probed = probe_repo_local(args.repo)
+        if probed["ok"] and probed["default"]:
+            target_branch = probed["default"]
+            print(f"[target-branch] 未显式指定，按远端默认分支探测：{target_branch}")
+        else:
+            print("[target-branch] 未指定且探测失败：合同不写分支，"
+                  "由合并门禁按仓库实际默认分支纠正或转人工")
+    if target_branch:
+        contract["target_branch"] = target_branch
+        contract["branch_base"] = target_branch
     # CP-AUTH-01：预算双账（cash + quota）入合同——免费额度也进治理
     if args.cash_budget_usd is not None or args.quota_max_requests \
             or args.quota_max_tokens:

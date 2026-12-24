@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import shlex
@@ -22,6 +23,7 @@ from datetime import datetime, timezone
 from . import dag
 from .contract_preflight import classify_gate_failure, effective_write_paths
 from .session_allocator import SessionAllocator
+from .target_branch import resolve_target_branch
 
 
 # MRG-LOOP-20261208-1：交付 head 口径来源标记（审计/卡面共用）
@@ -317,6 +319,9 @@ class GateRunner:
         self.notify = notify or (lambda t: print(t))
         # ssh 执行器可注入（测试用假实现）；默认真 ssh
         self.ssh = ssh_runner or self._ssh_exec
+        # TARGET-BRANCH-HEAL-20261222：目标分支探测缓存（(host,repo,declared)
+        # → (branch, source)），一门禁进程内只探一次，避免每门禁一次 ssh。
+        self._target_probe_cache: dict = {}
 
     # ---------- ssh 命令执行（G0/G1 的 runner） ----------
     @staticmethod
@@ -510,7 +515,8 @@ class GateRunner:
         # 旧守卫 att["workspace_id"] and ... 短路成空串致门禁拒跑（2026-11-17 根因）
         wt_path = self._wt_path(aid) if (att["workspace_id"] or att["session_key"]) else ""
         location = resolve_execution_location(self.L, self.bridges, att)
-        contract = dict(contract, validation_host=location["host"])
+        contract = dict(contract, validation_host=location["host"],
+                        _task_id=task_id)
         wt_path = location["path"]
         head = self._head_sha(att, wt_path, contract)
         # 逐门禁：缺当前 sha 的结果则跑；error 结果 5 分钟后重跑
@@ -599,13 +605,14 @@ class GateRunner:
                 " contract_hash, status, created_at, updated_at)"
                 " VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (mr, task_id, aid, head,
-                 contract.get("target_branch") or contract.get("branch_base") or "main",
+                 self._contract_target(contract, location["host"],
+                                       contract.get("repo") or ""),
                  self._target_base(att, contract) or "",
                  task["contract_hash"], "open", now, now))
             self.notify(f"✅ 任务 {task_id[:8]} 门禁全过（{summary}）\n"
                         f"head={head[:12]} merge_request={mr[:8]}\n"
                         f"等待人工批准合并到 "
-                        f"{contract.get('target_branch') or contract.get('branch_base') or 'main'}")
+                        f"{self._contract_target(contract, location['host'], contract['repo'])}")
         else:
             # failed → 返工；error → 留 reviewing 等重跑；missing → 下一轮
             # FIX-19b ENVIRONMENT 域（工具链/runner 环境性失败）→
@@ -1023,8 +1030,10 @@ class GateRunner:
         rc, diff = self.ssh(
             contract.get("validation_host", contract["host"]),
             self._diff_cmd(wt_path,
-                           target_branch=(contract.get("target_branch")
-                                          or contract.get("branch_base") or "main"))
+                           target_branch=self._contract_target(
+                               contract,
+                               contract.get("validation_host", contract["host"]),
+                               contract.get("repo") or ""))
             + " | head -c 200000")
         if rc != 0:
             return rc, diff
@@ -1158,19 +1167,132 @@ class GateRunner:
 
         必须 -c core.quotepath=false：git 默认把非 ASCII 路径转义成
         "docs/Windows\\350\\275..."（C 引用式），G1 前缀匹配必误判越界
-        （2026-11-15 OPS-1 事故：中文文件名 SOP 被误杀）。"""
-        base_ref = "origin/" + (target_branch or "main")
-        base = (f"$(git -c core.quotepath=false merge-base HEAD {base_ref}"
-                " 2>/dev/null || git rev-parse HEAD)")
+        （2026-11-15 OPS-1 事故：中文文件名 SOP 被误杀）。
+
+        TARGET-BRANCH-HEAL-20261222：基线取不到时**显式失败（rc=2）**，
+        不再回落 `git rev-parse HEAD`。原兜底会得到空 diff —— G1 判
+        「改动路径 ⊆ allowed」自动放行，等于 fail-open：仓库默认分支不是
+        main（unwalled-api=che、skill-library=master）时，任何越界改动
+        都能悄悄过 G1。命令形态（基线走 `$()`）保持不变，调用方与既有
+        测试无需改动。
+        """
+        if target_branch:
+            base_ref = "origin/" + target_branch
+            local_ref = target_branch
+            label = base_ref
+        else:
+            # 调用方明确表示「不知道目标分支」：用仓库自己的 origin/HEAD。
+            # 这里**不回落 main**——那正是 2c9f9572/c519d3be 被误杀的起点。
+            base_ref = "origin/HEAD"
+            local_ref = ""
+            label = "origin/HEAD"
+        # 基线解析：origin/<b> → 本地 <b> → 仓库默认分支 origin/HEAD。
+        # 前两者按合同分支名取（快路径）；都取不到说明**合同分支名在这仓
+        # 根本不存在**（unwalled-api=che、skill-library=master 而合同写
+        # main，2026-12-22 两条 MR 实证）——此时用 origin/HEAD（远端默认
+        # 分支，正是 resolve_target_branch 纠偏会选的那个）才是对的基线。
+        # 绝不拿 HEAD 兜底：那会把「分支写错」伪装成「无变更」，G1 静默
+        # 放行（fail-open）。
+        refs = ([base_ref, local_ref] if local_ref else [base_ref]) + ["origin/HEAD"]
+        candidates = " || ".join(
+            f"git -c core.quotepath=false merge-base HEAD {r} 2>/dev/null"
+            for r in refs)
+        prelude = (f"b=$({candidates})"
+                   f"; if [ -z \"$b\" ]; then"
+                   f" echo \"diff_base_unresolvable: {label}\" >&2; exit 2;"
+                   f" fi;")
         if names_only:
-            return (f"cd {wt_path} && git -c core.quotepath=false diff"
-                    f" --name-only {base} 2>/dev/null;"
+            return (f"cd {wt_path} && {prelude}"
+                    f" git -c core.quotepath=false diff"
+                    f" --name-only \"$b\" 2>/dev/null;"
                     " git -c core.quotepath=false ls-files -o --exclude-standard")
         inner = ('for f in $(git -c core.quotepath=false ls-files -o'
                  ' --exclude-standard); do'
                  ' echo; echo "=== $f ==="; sed -n "1,120p" "$f"; done')
-        return (f"cd {wt_path} && git -c core.quotepath=false diff {base}"
-                f" 2>/dev/null; {inner}")
+        return (f"cd {wt_path} && {prelude}"
+                f" git -c core.quotepath=false diff \"$b\" 2>/dev/null;"
+                f" {inner}")
+
+    def _contract_target(self, contract: dict, host: str = "",
+                         repo: str = "") -> str:
+        """门禁要用哪个目标分支（合同声明 / 远端默认探测 / 空）。
+
+        TARGET-BRANCH-HEAL-20261222：门禁层原先到处写
+        `target_branch or branch_base or "main"`，仓库没有 main 时 diff 基
+        与 base 快照全部落空（rev-parse 失败 → base 空 → 门禁拿不到正确
+        基线）。
+
+        2026-12-22 第二次实证：只把纠偏留在 merge_gate 不够——G1 通过后新
+        建的 MR 仍按合同旧值写 `target_branch=main`（MR d55cce45 实证），
+        G1 自己也要靠 `origin/HEAD` 兜底才拿得到基线。所以这里**建 MR 时
+        探测一次**并把纠正写回合同（task_id 从 contract 里带，或由调用方
+        预先 `self._target_contract` 传入），让 MR/门禁/后续管道看到同一个
+        分支。
+
+        探测结果按 (host, repo, declared) 缓存，避免同一 tick 内每个门禁都
+        做一次 ssh 往返；探测不可用（目录不在 / ssh 不通）时沿用合同声明
+        值并缓存负结果——有界，不会每 tick 重试。
+        """
+        declared = contract.get("target_branch") or contract.get("branch_base")
+        declared = (declared or "").strip()
+        if not declared:
+            return ""
+        if not (host and repo and self.ssh):
+            return declared
+        key = (host, repo, declared)
+        cached = self._target_probe_cache.get(key)
+        if cached is None:
+            branch, source = resolve_target_branch(
+                self.ssh, host, repo, {"branch_base": declared})
+            cached = (branch or declared, source)
+            self._target_probe_cache[key] = cached
+        branch, source = cached
+        if source == "healed" and branch and branch != declared:
+            self._heal_contract_branch(contract, branch)
+        return branch
+
+    def _heal_contract_branch(self, contract: dict, branch: str) -> None:
+        """把纠偏后的目标分支写回任务合同（幂等、留痕）。
+
+        门禁只读合同；不改合同的话，下一 tick 建的 MR 又是旧分支。
+        `task_id` 优先取合同字段，其次取调用方在 contract 上挂的
+        `_task_id` 影子键（GateRunner 内部不持有 task 上下文）。
+        """
+        task_id = (contract.get("_task_id") or contract.get("task_id") or "")
+        if not task_id:
+            return
+        key = ("healed", task_id)
+        if key in self._target_probe_cache:
+            return
+        self._target_probe_cache[key] = True
+        row = self.L.conn.execute(
+            "SELECT contract FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            return
+        try:
+            live = json.loads(row["contract"] or "{}")
+        except json.JSONDecodeError:
+            return
+        if (live.get("branch_base") or "").strip() == branch:
+            return
+        live["branch_base"] = branch
+        text = json.dumps(live, ensure_ascii=False, sort_keys=True)
+        self.L.conn.execute(
+            "UPDATE tasks SET contract=?, contract_hash=?, version=version+1,"
+            " updated_at=? WHERE task_id=?",
+            (text, "sha256:" + hashlib.sha256(text.encode()).hexdigest(),
+             _iso(), task_id))
+        from .observability import write_event as _write_event
+        _write_event(
+            self.L.conn, event_type="gate_target_branch_healed",
+            aggregate_type="task", aggregate_id=task_id,
+            actor_type="dispatcher",
+            payload={"contract_branch_base": live.get("branch_base"),
+                     "declared": (contract.get("branch_base") or
+                                  contract.get("target_branch") or ""),
+                     "healed_to": branch})
+        self.notify(f"🔧 任务 {task_id[:8]} 合同目标分支纠偏为 {branch}"
+                    f"（仓库无合同声明分支，按远端默认分支）")
 
     def _g1(self, att, wt_path, contract) -> tuple[int, str]:
         """默认规则：变更路径 ⊆ effective_write_paths（含 untracked；合同给的话）。
@@ -1190,9 +1312,11 @@ class GateRunner:
             return 0, "no allowed_paths configured: auto-pass"
         rc, out = self.ssh(contract.get("validation_host", contract["host"]),
                            self._diff_cmd(wt_path, names_only=True,
-                                          target_branch=(contract.get("target_branch")
-                                                         or contract.get("branch_base")
-                                                         or "main")))
+                                          target_branch=self._contract_target(
+                                              contract,
+                                              contract.get("validation_host",
+                                                           contract["host"]),
+                                              contract.get("repo") or "")))
         if rc != 0:
             return rc, out
         changed = out.split()
@@ -1218,10 +1342,13 @@ class GateRunner:
     def _g2_prompt(self, att, wt_path, contract) -> str:
         rc, diff = self.ssh(
             contract.get("validation_host", contract["host"]),
-            self._diff_cmd(wt_path, target_branch=(contract.get("target_branch")
-                                                   or contract.get("branch_base")
-                                                   or "main"))
+            self._diff_cmd(wt_path, target_branch=self._contract_target(
+                contract,
+                contract.get("validation_host", contract["host"]),
+                contract.get("repo") or ""))
             + " | head -c 30000")
+        if rc != 0:
+            raise RuntimeError(f"diff 采集失败（rc={rc}）：{diff[-500:]}")
         if not diff.strip():
             raise RuntimeError("empty diff（无变更内容，拒绝空评判）")
         rel_note = ""
@@ -1271,7 +1398,7 @@ class GateRunner:
         if bridge is None:
             raise RuntimeError(f"无评判 bridge: {host}:{judge_backend}")
         owner, review_attempt = self.session_allocator.review_owner(
-            att["task_id"], f"{host}:{judge_backend}", wt_path or contract["repo"])
+            att["task_id"], f"{host}:{judge_backend}", wt_path or contract.get("repo") or "")
         allocation = self.session_allocator.ensure_session(owner, review_attempt)
         if not allocation.ready:
             raise RuntimeError(f"评判会话等待对账: {allocation.reason_code}")
@@ -1367,9 +1494,13 @@ class GateRunner:
 
     def _target_base(self, att, contract) -> str:
         repo = contract.get("validation_repo") or contract["repo"]
+        target = self._contract_target(
+            contract, contract.get("validation_host", contract["host"]), repo)
+        if not target:
+            return ""
         rc, out = self.ssh(contract.get("validation_host", contract["host"]),
                            f"git -C {shlex.quote(repo)} rev-parse"
-                           f" {contract.get('target_branch') or contract.get('branch_base') or 'main'}")
+                           f" {shlex.quote(target)}")
         return out.strip().splitlines()[-1] if rc == 0 else ""
 
     def _latest_result(self, aid, gate, sha) -> bool:

@@ -872,6 +872,35 @@ class CapabilityLifecycleTest(unittest.TestCase):
         keys = {m["model_key"] for m in self.mp.available_models(self.conn)}
         self.assertIn("claude:sonnet", keys)
 
+    def test_partial_capability_rows_keep_unknown_models(self):
+        # 混合场景（2026-12-24 k3.2-flash 实证）：库里有部分能力行时，
+        # 零能力行模型仍是「未知」不能被当成目标桥下线——
+        # 选择器口径（不传 runner_id）只按模型自身能力行滤
+        self.mp.upsert_catalog(self.conn, "claude:sonnet")
+        self.mp.upsert_catalog(self.conn, "claude:opus")
+        self.mp.upsert_catalog(self.conn, "claude:haiku")
+        self._report()                                   # sonnet active
+        self._report(model="opus")                       # opus 上报后置 stale
+        self.conn.execute(
+            "UPDATE runner_model_capabilities SET status='stale'"
+            " WHERE model_id='opus'")
+        self.conn.commit()
+        keys = {m["model_key"] for m in self.mp.available_models(self.conn)}
+        self.assertIn("claude:sonnet", keys)
+        self.assertIn("claude:haiku", keys)              # 零能力行 → 保留
+        self.assertNotIn("claude:opus", keys)            # 自身全 stale → 滤
+        # 显式 runner 语义不变：目标桥零能力行 → 回落 realm 全量视图（不滤 stale）
+        self.assertEqual(
+            {m["model_key"] for m in
+             self.mp.available_models(self.conn, runner_id="old:claude")},
+            {"claude:sonnet", "claude:opus", "claude:haiku"})
+        # 显式 runner 语义不变：该桥有能力行时只留其本机 active 模型
+        # （未上报到该桥的模型一律不显示，防跨机误选）
+        self.assertEqual(
+            {m["model_key"] for m in
+             self.mp.available_models(self.conn, runner_id="mac:claude")},
+            {"claude:sonnet"})
+
     def test_mark_runner_offline_health_check_failure(self):
         # 桥健康检查失败 → status=stale（桥下线不显示可用）
         self._report()

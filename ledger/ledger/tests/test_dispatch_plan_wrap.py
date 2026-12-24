@@ -76,7 +76,10 @@ class WrapPureFunctionTest(unittest.TestCase):
         plan = wrap_dispatch_plan("修 Y", c)
         ov = plan["stages"][0]["contract_overrides"]
         self.assertEqual(ov["judge"], "codex")
-        self.assertEqual(ov["branch_base"], "main")
+        # TARGET-BRANCH-HEAL-20261222：branch_base 不再缺省写死 main。
+        # 缺省留空 → 运行时按仓库远端默认分支解析（探测不到则转人工），
+        # 因为 unwalled-api=che、skill-library=master 等仓根本没有 main。
+        self.assertNotIn("branch_base", ov)
         self.assertEqual(ov["g0_command"], "true")
         self.assertEqual(ov["gates"], ["G0", "G1"])
         self.assertEqual(plan["stages"][0]["allowed_paths"], ["./"])

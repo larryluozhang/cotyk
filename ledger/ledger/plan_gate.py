@@ -30,8 +30,12 @@ DEFAULT_SCHEMA_PATH = os.path.join(
 
 PLAN_TOP_FIELDS = ["plan_id", "stages"]
 STAGE_FIELDS = ["stage_id", "backend", "host", "repo", "allowed_paths", "prompt"]
-CONTRACT_FIELDS = ["backend", "host", "judge", "gates", "repo", "branch_base",
+CONTRACT_FIELDS = ["backend", "host", "judge", "gates", "repo",
                    "g0_command", "allowed_paths", "prompt"]
+# TARGET-BRANCH-HEAL-20261222：branch_base 不再是必填合同字段（也不再缺省
+# 写死 main）。缺省留空 → 运行时按远端实际默认分支解析（ledger/target_branch.py），
+# 探测不到则合并门禁显式转人工。宽容此字段是为让非 main 默认分支的仓库
+# （unwalled-api=che、skill-library=master）能正常派单与合并。
 
 
 def _check(id_, status, detail):
@@ -95,6 +99,8 @@ def compile_task_contract(plan, stage):
     for field in ("backend", "host"):
         contract[field] = stage.get(field)
     for field in ("judge", "gates", "repo", "branch_base", "g0_command"):
+        # TARGET-BRANCH-HEAL-20261222：branch_base 缺失时保持空（不填 main），
+        # 由运行时按远端默认分支解析。
         contract[field] = pick(field)
     contract["allowed_paths"] = stage.get("allowed_paths")
     contract["prompt"] = stage.get("prompt")

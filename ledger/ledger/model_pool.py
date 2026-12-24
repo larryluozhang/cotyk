@@ -895,6 +895,10 @@ def available_models(conn: sqlite3.Connection, *,
     行时回落 realm 全量视图（旧桥/未上报兼容）；有行但全部 stale 则
     返回空列表。返回 dict 附 template_available，供桥判断凭证模板
     是否已授权到该桥（元数据不含 token 明文）。
+
+    未指定 runner_id（客户端选择器口径）时不做「目标桥已知」判定：
+    库里存在任何能力行都不代表目标桥认这些模型，只按每个模型自身的
+    能力行判 stale/不可用，零能力行的模型一律按未知保留。
     """
     reconcile_capability_statuses(conn)
     policy = get_policy(conn)
@@ -923,14 +927,18 @@ def available_models(conn: sqlite3.Connection, *,
     if runner_id:
         runner_caps = [cap for cap in cap_rows
                        if cap["runner_id"] == runner_id]
+        # 目标桥有无能力行只有显式指定 runner 时才可知；未指定时不能拿
+        # 全库能力行冒充「目标桥已知」，否则零能力行的模型（目录新增、
+        # 尚无桥上报）会被当成「目标桥下线」误滤（2026-12-24 k3.2-flash 实证）
+        runner_known = bool(runner_caps)
     else:
         runner_caps = cap_rows
+        runner_known = False
     template_ids = _template_model_ids(conn, runner_id) if runner_id \
         else set()
     by_model: dict[str, list] = {}
     for cap in cap_rows:
         by_model.setdefault(cap["model_id"], []).append(cap)
-    runner_known = bool(runner_caps)
     visible = []
     for model in models:
         caps = [cap for cap in runner_caps

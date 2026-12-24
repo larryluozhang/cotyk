@@ -63,6 +63,13 @@ def compile_task_contract(plan: dict, stage: dict) -> dict:
     contract["prompt"] = _require(stage.get("prompt"), "prompt", where)
     for k in CONTRACT_KEYS:
         value = overrides[k] if overrides.get(k) not in (None, "") else defaults.get(k)
+        if k == "branch_base" and value in (None, ""):
+            # TARGET-BRANCH-HEAL-20261222：目标分支不再强制缺省 main。仓库
+            # 默认分支不是 main 时（unwalled-api=che、skill-library=master）
+            # 写死 main 会让门禁/合并拿不到 ref，把真交付误判 empty_delivery。
+            # 这里允许留空，由运行时按远端实际默认分支解析。
+            contract[k] = ""
+            continue
         contract[k] = _require(value, k, where)
     # FIX-26：CONTRACT_KEYS 之外的运行时键（judge_backend/target_branch/
     # deadline_minutes 等）原样透传，保证物化合同与直派合同逐字段一致

@@ -2,6 +2,34 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.12.22] - 2026-12-24
+
+**MODEL-POOL-UNKNOWN-CAP：目录新增模型在客户端选择器里被误滤。**
+
+背景（k3.2-flash 实证）：后台给 `kimi:k3.2-flash` 授了 allow，桌面端模型
+下拉里却始终看不到。账本 19 条 allow 行实际只下发 12 条，被吞掉的 7 条
+里有 `claude:auto:claude`、`codex:glm-5.3-flash` 这类明显该可用的模型。
+
+根因在 `ledger/model_pool.py:available_models()`：不传 `runner_id`（客户端
+选择器就是这条路径）时仍用**全库**能力行当 `runner_caps`，于是
+`runner_known = bool(runner_caps)` 恒为 True，「零能力行」的模型被当成
+「目标桥下线」直接滤掉——与函数自身注释「完全无能力行的模型保留（未知
+≠ 不可用）」自相矛盾。原测试 `test_unknown_capability_stays_visible` 只覆盖
+「全库一条能力行都没有」的场景，漏了混合场景。
+
+修法：
+
+- `runner_known` 只在显式传 `runner_id` 时按该桥能力行判定；未指定时固定
+  False，模型只按自身能力行判 stale/不可用，零能力行一律按未知保留。
+  显式 `runner_id` 语义完全不变（目标桥无行→回落 realm 全量视图；有行但
+  该模型全 stale→滤掉）。
+- 删除 `if runner_id` 分支之后那句无条件 `runner_known = bool(runner_caps)`
+  覆盖赋值——它是修掉分支判定后修复仍不生效的原因。
+- 新增回归测试 `test_partial_capability_rows_keep_unknown_models`：混合场景下
+  未知模型保留、自身全 stale 的模型滤掉、显式 runner 的跨机过滤不变。
+
+测试：`tests/test_model_pool.py` 56 项全过。
+
 ## [v0.12.21] - 2026-12-22
 
 **REL-RELEASE-SCOPE：发布类门禁误判导致普通任务必然 blocked。**

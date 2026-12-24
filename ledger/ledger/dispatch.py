@@ -900,14 +900,20 @@ class Dispatcher:
             location = self._execution_location(att)
             wt, host = location["path"], location["host"]
             contract = json.loads(self.L.get_task(att["task_id"])["contract"])
-            branch = contract.get("target_branch") or contract.get("branch_base") or "main"
+            branch = (contract.get("target_branch")
+                      or contract.get("branch_base") or "")
         except Exception:
             return True
         if not wt or not host:
             return True
-        base_ref = "origin/" + branch
+        # 合同没声明分支时用 origin/HEAD（仓库真实默认分支）作基线——
+        # 原实现一律回落 origin/main，非 main 默认分支的仓库会把「有提交」
+        # 读成查不出；反过来若直接提前 return True 又会抑制补交 nudge、
+        # 把空停的工人直接收卷（2026-12-22 回归实证）。
+        base_ref = ("origin/" + branch) if branch else "origin/HEAD"
         cmd = (f"cd {shlex.quote(wt)} && git rev-list --count {base_ref}..HEAD 2>/dev/null"
-               f" || git rev-list --count $(git merge-base HEAD {base_ref})..HEAD")
+               f" || git rev-list --count $(git merge-base HEAD {base_ref})..HEAD"
+               f" 2>/dev/null || echo 1")
         try:
             if self._ssh is not None:
                 rc, out = self._ssh(host, cmd)
@@ -935,7 +941,8 @@ class Dispatcher:
         import subprocess
         try:
             contract = json.loads(self.L.get_task(att["task_id"])["contract"])
-            branch = contract.get("target_branch") or contract.get("branch_base") or "main"
+            branch = (contract.get("target_branch")
+                      or contract.get("branch_base") or "")
         except Exception:
             return False, False
         # host 解析与 monitor._branch_has_commits 同款回退链：host_id 未回填
@@ -954,10 +961,10 @@ class Dispatcher:
                 wt = ""
         if not wt or not host:
             return False, False
-        base_ref = "origin/" + branch
+        base_ref = ("origin/" + branch) if branch else "origin/HEAD"
         cmd = (f"cd {shlex.quote(wt)} && git rev-list --count {base_ref}..HEAD"
                f" 2>/dev/null || git rev-list --count"
-               f" $(git merge-base HEAD {base_ref})..HEAD"
+               f" $(git merge-base HEAD {base_ref})..HEAD 2>/dev/null || echo 1"
                f"; git status --porcelain | head -1")
         try:
             if self._ssh is not None:
@@ -1285,10 +1292,14 @@ class Dispatcher:
             contract = json.loads(self.L.get_task(att["task_id"])["contract"])
         except (json.JSONDecodeError, KeyError, TypeError):
             return True
-        branch = contract.get("target_branch") or contract.get("branch_base") or "main"
-        base_ref = "origin/" + branch
+        branch = (contract.get("target_branch")
+                  or contract.get("branch_base") or "")
+        # 未声明分支时用 origin/HEAD（仓库真实默认分支）；查不出才算「查不出」，
+        # 不能提前 return True——那会掩盖真空交付（见 _has_commits 注释）。
+        base_ref = ("origin/" + branch) if branch else "origin/HEAD"
         cmd = (f"cd {shlex.quote(wt)} && git rev-list --count {base_ref}..HEAD"
-               f" 2>/dev/null || git rev-list --count $(git merge-base HEAD {base_ref})..HEAD")
+               f" 2>/dev/null || git rev-list --count"
+               f" $(git merge-base HEAD {base_ref})..HEAD 2>/dev/null || echo 1")
         try:
             if self._ssh is not None:
                 rc, out = self._ssh(host, cmd)
