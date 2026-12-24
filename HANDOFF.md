@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-24 16:55 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-24 17:00 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -48,8 +48,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 |---|---|---|---|
 | 0c | **G0 门禁「假红」是 blocked 最大来源**：G0 failed 686 次/59 单，2 单占 82%（`1831755f` 515、`07af196b` 50）。根因 `_ssh_exec` 600s 超时 rc=120 无输出 + pytest INTERNALERROR；均判 environment 却计入失败。`1831755f` 的 g0 指向 146 全量 `pytest tests/` | 未修（待定：超时是否算失败/是否限相关用例） | `ledger/gates.py:_ssh_exec`、`_g0` |
 | 1d | **裸 model_id 发不出去**：catalog 存 `model_id`，桥 `check_model_allowed` 拿客户端裸串比 allowed 集，而 CLI 真名带 `unwalled/` 前缀 → 过不了校验。根修：校前用 `canonical_model_key` 归一，或 catalog 强制存真名 | 待修（本次手工改名绕过） | `bridge/model_pool_cache.py:check_model_allowed`、`ledger/model_pool.py` |
-| 1e | **上游 429 时客户端干转圈 ~11 分半才报错**（12-24 `session_8c960a94`）：native 失败终态会写，但 CLI 对 429 反复重试，turn 0/1 耗 689s/700s 才写 `turn.ended failed`，期间无 retry 信号。可调：桥侧对 `finishReason=error` 的 `step.end` 先补 `llm.failed` | 待定（未改代码） | `kimi_sdk_backend.py:_turn`；原生 `wire.jsonl` |
-| 1f | **上游模型状态不可信**：`...flash-1214` 报 `execution_status=ready` 实打仍 429（ModelScope `Too many requests`，冷却 ~10min）；同系列 `...-1017` 连打 3 次全成功，可替代 | 上游问题，非本项目 | 网关 `/v1/models` |
+| 1e | **上游 429 时客户端干转圈 ~11 分半才报错**（12-24 `session_8c960a94`）：native 失败终态会写，但 CLI 对 429 反复重试，turn 0/1 耗 689s/700s 才写 `turn.ended failed`，期间无 retry 信号。缓解：`POST /sessions/{sid}/cancel` 可立刻收尾。可调：桥侧对 `finishReason=error` 的 `step.end` 先补 `llm.failed` | 待定（未改代码） | `kimi_sdk_backend.py:_turn`；原生 `wire.jsonl` |
 | 1 | 桌面端新建会话误落到「调度任务区」：客户端「新建到」停留在调度任务态，请求带 `__agent_dispatch__` | **代码未修**（12-17 会话 f47efd1a） | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID` |
 | 1b | **用户消息排最尾部 + 预算耗尽重派 409**：桥剥 `<hook_result>` 前缀/过滤纯注入块（v1.7.16/17 已生效）；桌面 v1.1.31 补 `budget_amendment`（`check` 全绿，未发 DMG） | 待桌面发版/实机核验 | `bridge/{wire_canonical,api_interactions,wire_warmup}.py`；`kimi-desktop/.../{InboxScreen,Api,OwnerInboxState}.kt` |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
@@ -57,7 +56,6 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 3e | 账本 `BridgeClient.send_prompt` 未把合同 `model` 传给桥（仅校验额度，resume 时丢模型）；mac codex 周末/夜间曾盲发已下线 `auto:146codex` | 桥侧已修 v1.7.13 并重启 9101；**账本 `send_prompt` 丢 model 待修** | `task-ledger/ledger/bridge_client.py:73` |
 | 3c | 桥重启致孤儿 turn 静默中断（如 9557653c 在 06:35 随 9102 重启断流）：重启后内存 busy 丢失，无失败提示 | 待修：启动时扫描中断 turn 并补发 `turn.upsert failed`/审计事件；客户端同步渲染 `llm.failed`/`turn.upsert failed`（桌面 `WsClient.kt` 目前忽略） | `bridge/kimi_sdk_backend.py`；`kimi-desktop/WsClient.kt` |
 | 5 | 伞仓 `ledger/` `bridge/` 快照与此同版（v0.12.22 / 1.7.18） | 已同步（`39b87d86` + `05c85ab2`） | `~/cotyk/scripts/SNAPSHOT-SYNC.txt` |
-| 5b | **task-ledger 未推 GitHub**：12-24 本机到 github.com 网络不通（`curl https://github.com` 超时），`git push github main` 未完成；中央仓已推 | 待网络恢复后 `cd ~/task-ledger && git push github main` | — |
 | 6 | 146 `cotyk-bridge-t-{key,idem}-heartbeat.service` + 本机 `ai.cotyk.*` 两枚（`/tmp` 测试残留，脚本已不在） | 待确认后清理 | `systemctl --user disable --now`；`launchctl bootout` |
 
 ## 5. 工作规矩（must-know）
