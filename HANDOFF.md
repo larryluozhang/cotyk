@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-25 00:05 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-25 00:12 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -55,7 +55,6 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 3e | 账本 `BridgeClient.send_prompt` 未把合同 `model` 传给桥（仅校验额度，resume 时丢模型）；mac codex 周末/夜间曾盲发已下线 `auto:146codex` | 桥侧已修 v1.7.13 并重启 9101；**账本 `send_prompt` 丢 model 待修** | `task-ledger/ledger/bridge_client.py:73` |
 | 1g | **native 子代理 watcher 同样的 never-awaited 缺陷**（12-25 实测日志）：`native_subagents.py:391 _dispatch` 在 `to_thread` 线程里 `create_task` → 广播被丢弃。1.7.20 只修了 `native_turn_events`，子代理路径仍可能丢事件 | 待修（同 1.7.20 修法） | `bridge/native_subagents.py:391` |
 | 3c | 桥重启致孤儿 turn 静默中断（如 9557653c 在 06:35 随 9102 重启断流）：重启后内存 busy 丢失，无失败提示 | 待修：启动时扫描中断 turn 并补发 `turn.upsert failed`/审计事件；客户端同步渲染 `llm.failed`/`turn.upsert failed`（桌面 `WsClient.kt` 目前忽略） | `bridge/kimi_sdk_backend.py`；`kimi-desktop/WsClient.kt` |
-| 5b | **cotyk-bridge 未推 GitHub**：12-25 00:00 本机到 github.com 超时（`curl https://github.com` 000）；中央仓与 146 已推、快照已同步。待网络恢复后 `cd ~/cotyk-bridge && git push github main` | 待办 | — |
 | 5 | 伞仓 `ledger/` `bridge/` 快照与此同版（v0.12.22 / 1.7.18） | 已同步（`39b87d86` + `05c85ab2`） | `~/cotyk/scripts/SNAPSHOT-SYNC.txt` |
 | 6 | 146 `cotyk-bridge-t-{key,idem}-heartbeat.service` + 本机 `ai.cotyk.*` 两枚（`/tmp` 测试残留，脚本已不在） | 待确认后清理 | `systemctl --user disable --now`；`launchctl bootout` |
 
