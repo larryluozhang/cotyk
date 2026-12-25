@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-25 17:32 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-25 17:45 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -28,7 +28,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.36(79)**（`3e67221`，已发 APK；修新建会话默认模型 502+入口置顶） |
 | 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.22** / bridge **1.7.21** / macos **1.1.31**） |
 
-**本机 Kimi Code CLI**：`~/.kimi-code/bin/kimi` 已升至 **2.11.0**（2.9.0 备份 `kimi.bak-toptype-2.9.0`）；58627 由 launchd `com.cherrot.kimi-web` 托管，重启后生效。
+**本机 Kimi Code CLI**：`~/.kimi-code/bin/kimi` 与 `:58627` 原生服务均已升至 **2.11.0**（17:30 经 launchd `com.cherrot.kimi-web` 重启生效；2.9.0 备份 `kimi.bak-toptype-2.9.0`）。
 
 **其他仓索引**：正源 `~/kimi-desktop`、`~/kimi-mobile-app`、`~/kimi-ios`、`~/cotyk-bridge`；服务端部署正源在 **146** `~/task-ledger`；联邦目录 `~/cotyk-registry`（:9400）。伞仓 `macos|android|ios` 仅只读快照。
 
@@ -40,7 +40,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **计划 `plan-compact-p0-20261225`（Rev2 合同，`mac:codex`，`merged` 链）**：`4e64e89b` W1(running) → `5c39ab19` W2A → `a2bf79ff` W2B → 并行 `99b650bc`/`d0f6c869`/`118c1c76`（桌面/安卓/iOS）。规格书 `docs/20261225-compact-context-architecture-spec.md`。要点：版本改 `pyproject.toml`（无 `VERSION`）；业务码 40910 空/40911 不支持/40912 忙/40913 占用/40990 转后台/40991 失败取消/40992 unknown（HTTP 200）；WS 终态看 `item.kind=="compaction"`+`notice`（2s 窗口找 error）+wire。合并后需人工重启桥生效，有 running 任务时勿重启 9101。
+- **计划 `plan-compact-p0-20261225`（Rev2 合同，`mac:codex`，`merged` 链）**：`4e64e89b` W1(running，17:43 主控 abort 网关挂死 turn 后已续跑收尾) → `5c39ab19` W2A → `a2bf79ff` W2B → 并行 `99b650bc`/`d0f6c869`/`118c1c76`（桌面/安卓/iOS）。规格书 `docs/20261225-compact-context-architecture-spec.md`。要点：版本改 `pyproject.toml`（无 `VERSION`）；业务码 40910 空/40911 不支持/40912 忙/40913 占用/40990 转后台/40991 失败取消/40992 unknown（HTTP 200）；WS 终态看 `item.kind=="compaction"`+`notice`（2s 窗口找 error）+wire。合并后需人工重启桥生效，有 running 任务时勿重启 9101。
 - **stale draft（12-07/08，先判关单或重派；compact 两条与本计划重叠）**：`8476531d`；`d87656c7`/`c8d2d61e`；`2f178437`；`abc7939d`；`bc4fbc70`。
 
 ## 4. 已知问题 / 下一步（按优先级）
