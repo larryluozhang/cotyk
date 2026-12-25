@@ -11,7 +11,9 @@ class ApiBusinessException(
     httpCode: Int,
     val businessCode: Int,
     message: String
-) : ApiException(httpCode, message)
+) : ApiException(httpCode, message) {
+    val code0: Int get() = businessCode
+}
 
 /** 模型池条目适用范围取值（GET /api/v1/model-pool models[].routable_scope，
  *  model-pool-routable-scope-01；与 task-ledger ROUTABLE_SCOPES 同集合） */
@@ -161,9 +163,8 @@ object Api {
     const val DEFAULT_INBOX_URL = "http://127.0.0.1:9300"
     const val DEFAULT_REGISTRY_URL = "http://127.0.0.1:9400"
 
-    /** 压缩会话历史请求超时：压缩是把长历史 LLM 摘要成单条，耗时随历史长度增长，
-     *  默认 30s 在长会话上经常误报（超时误报根治），统一提到 180s，抽成常量不硬编码在调用点。 */
-    const val COMPACT_TIMEOUT_MS = 180_000L
+    /** 压缩会话历史请求超时：async=true 时桥立即受理返回 operationId（毫秒级），30s 足够。 */
+    const val COMPACT_TIMEOUT_MS = 30_000L
 
     /**
      * 拉取待处理收件箱：GET {baseUrl}/api/v1/inbox（无鉴权），响应顶层为 {counts, items}（非 checkAuth 的 {code,data} 包裹）。
@@ -1325,32 +1326,23 @@ object Api {
         }
     }
 
-    /** 压缩会话历史（空历史时服务端报业务错误，如实测 40910）。
-     *  超时不再直接判失败（超时误报根治）：若请求本身超时，重拉一次历史复核——
-     *  历史明显缩短（压缩已把长历史摘要成单条）则按成功返回 true，否则抛 ApiException。
-     *  @return true=压缩完成或超时但复核确认已压缩；不抛 = 成功 */
-    fun compactSession(server: String, token: String, sessionId: String, timeoutMs: Long = COMPACT_TIMEOUT_MS): Boolean {
-        // 压缩前记录历史规模，作为"是否已压缩"的复核基线
-        val before = runCatching { getMessages(server, token, sessionId).messages.size }.getOrNull()
+    /**
+     * 异步压缩会话历史：发 {"async": true}，桥立即返回 data={operationId, kind, state, sessionId}。
+     * 终态由 WS operation.updated（或 getSessionOperation 对账）裁决，不再按历史条数判成功。
+     * 非 0 业务码抛 ApiBusinessException（businessCode/code0 保留桥数字码），网络异常如实抛出。
+     */
+    fun compactSession(server: String, token: String, sessionId: String, timeoutMs: Long = COMPACT_TIMEOUT_MS): JSONObject {
         return try {
-            postData(server, token, "/api/v1/sessions/$sessionId:compact", JSONObject(), timeoutMs)
-            true
+            postData(server, token, "/api/v1/sessions/$sessionId:compact", JSONObject().put("async", true), timeoutMs)
         } catch (e: ApiException) {
             if (!isRouteUnsupported(e)) throw e
             throw ApiException(e.httpCode, "当前服务端不支持压缩会话历史")
-        } catch (e: IOException) {
-            // 请求超时：不直接判失败，重拉历史确认压缩是否已实际完成
-            val after = runCatching { getMessages(server, token, sessionId).messages.size }.getOrNull()
-            if (before != null && after != null && after < before) {
-                AppLog.log("SLASH", "压缩请求超时但历史已缩短（${before} 条 → ${after} 条），判定压缩已完成")
-                return true
-            }
-            val msg = when {
-                before == null || after == null -> "压缩请求超时，且无法复核历史状态，请稍后重试"
-                else -> "压缩请求超时，历史未见缩短（$before 条 → $after 条），请稍后重试"
-            }
-            throw ApiException(0, msg)
         }
+    }
+
+    /** 查询会话 operation 当前状态：GET /api/v1/sessions/{sid}/operations/{opId} 的 data */
+    fun getSessionOperation(server: String, token: String, sessionId: String, operationId: String, timeoutMs: Long = 30_000): JSONObject {
+        return getData(server, token, "/api/v1/sessions/$sessionId/operations/$operationId", timeoutMs)
     }
 
     /** 归档会话：从活跃会话列表移除 */

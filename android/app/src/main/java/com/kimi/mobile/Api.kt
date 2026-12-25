@@ -18,7 +18,11 @@ class ApiException(
     val httpCode: Int,
     message: String,
     /** 服务端业务错误码（如 MODEL_NOT_ALLOWED/MODEL_DISABLED）；无则为空串 */
-    val errorCode: String = ""
+    val errorCode: String = "",
+    /** HTTP 200 信封里的整数业务码（如 40910/40990/40991/40992）；非整数信封码或 HTTP 错误时为 null */
+    val businessCode: Int? = null,
+    /** 业务错误信封携带的 data（如 40990 转后台时含 operationId/state）；无则为 null */
+    val data: JSONObject? = null
 ) : Exception(message)
 
 data class SessionItem(
@@ -551,7 +555,15 @@ object Api {
         val strCode = (obj.opt("code") as? String).orEmpty()
         val ec = if (strCode in MODEL_REJECT_CODES) strCode else errCode
         val code0 = if (strCode.isEmpty()) obj.optInt("code", 0) else 0
-        if (code0 != 0) throw ApiException(200, obj.optString("msg", "服务器返回错误 code=$code0"), ec)
+        if (code0 != 0) {
+            throw ApiException(
+                200,
+                obj.optString("msg", "服务器返回错误 code=$code0"),
+                ec,
+                businessCode = code0,
+                data = obj.optJSONObject("data")
+            )
+        }
         // 仅信封 code 字段明确为拒绝码字符串时才判模型拒绝；不得用 body.contains 在成功响应上误判
         // （会话正文/标题提到 MODEL_NOT_ALLOWED 等词属正常内容，曾因 codex 桥发版任务合同文本误杀整主机）
         if (strCode in MODEL_REJECT_CODES) throw ApiException(200, obj.optString("msg", "模型不可用，请重新选择"), strCode)
@@ -927,6 +939,24 @@ object Api {
         }
     }
 
+    /** 登记新工作区（主机目录）：POST /api/v1/workspaces {path}。目录不存在抛 ApiException。 */
+    fun createWorkspace(server: String, token: String, path: String): WorkspaceItem {
+        val payload = JSONObject().put("path", path.trim())
+        val req = builder(server, token, "/api/v1/workspaces")
+            .post(payload.toString().toRequestBody(JSON))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string() ?: ""
+            val data = checkAuth(resp.code, body)
+            return WorkspaceItem(
+                id = data.optString("id"),
+                name = data.optString("name", "").ifEmpty { data.optString("root", "") },
+                root = data.optString("root", ""),
+                sessionCount = data.optInt("session_count", 0)
+            )
+        }
+    }
+
     fun createSession(
         server: String, token: String, workspace: WorkspaceItem,
         permissionMode: String = "", model: String = ""
@@ -1122,10 +1152,26 @@ object Api {
 
     /** 会话动作：POST /api/v1/sessions/{id}:{action}（compact/archive/fork/abort），返回 data；
      *  业务错误（如空历史 compact 的 40910）抛 ApiException */
-    fun sessionAction(server: String, token: String, sessionId: String, action: String): JSONObject {
+    fun sessionAction(
+        server: String,
+        token: String,
+        sessionId: String,
+        action: String,
+        body: JSONObject? = null
+    ): JSONObject {
+        val payload = (body ?: JSONObject()).toString()
         val req = builder(server, token, "/api/v1/sessions/$sessionId:$action")
-            .post("{}".toRequestBody(JSON))
+            .post(payload.toRequestBody(JSON))
             .build()
+        client.newCall(req).execute().use { resp ->
+            val respBody = resp.body?.string() ?: ""
+            return checkAuth(resp.code, respBody)
+        }
+    }
+
+    /** 查询会话异步操作状态：GET /api/v1/sessions/{sessionId}/operations/{operationId} */
+    fun getSessionOperation(server: String, token: String, sessionId: String, operationId: String): JSONObject {
+        val req = builder(server, token, "/api/v1/sessions/$sessionId/operations/$operationId").build()
         client.newCall(req).execute().use { resp ->
             val body = resp.body?.string() ?: ""
             return checkAuth(resp.code, body)

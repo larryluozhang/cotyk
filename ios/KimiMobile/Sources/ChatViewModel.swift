@@ -38,6 +38,10 @@ final class ChatViewModel: ObservableObject {
     /// 周期历史轮询任务（含队列调和）：busy 时 15s 一轮、空闲时按设置档位一轮兜底
     /// （默认 60s，0=关闭）；视图消失时取消，onAppear 重启；幂等防叠加
     private var busyPollTask: Task<Void, Never>?
+    @Published var compactOperationId: String? = nil
+    @Published var compactInProgress: Bool = false
+    private var compactPollTask: Task<Void, Never>?
+    private var recentFinishedCompactIds: [String] = []
     /// 待确认的本地乐观回显（queued 的用户消息在轮到执行前不进服务端历史；
     /// 历史刷新时以服务端历史 + GET /prompts?status=queued 队列调和，见 applyHistory）
     private var pendingLocal: [ChatMessage] = []
@@ -169,6 +173,8 @@ final class ChatViewModel: ObservableObject {
     func onDisappear() {
         busyPollTask?.cancel()
         busyPollTask = nil
+        compactPollTask?.cancel()
+        compactPollTask = nil
         ws?.stop()
         ws = nil
     }
@@ -290,8 +296,8 @@ final class ChatViewModel: ObservableObject {
                 pending.isQueued = false
                 pending.deliveryFailed = false
                 print("[Reconcile] echo「\(pending.text.prefix(15))」→ 执行中")
-            } else if let q = remainingQueued.firstIndex(where: { $0.text == pending.text }) {
-                remainingQueued.remove(at: q)
+            } else if let qIdx = remainingQueued.firstIndex(where: { $0.text == pending.text }) {
+                let q = remainingQueued.remove(at: qIdx)
                 pending.isExecuting = false
                 pending.isQueued = true
                 pending.queuedPromptId = q.id
@@ -731,7 +737,7 @@ final class ChatViewModel: ObservableObject {
         let cmd = String(text.split(separator: " ").first ?? "").lowercased()
         switch cmd {
         case "/compact":
-            runSessionAction("compact", successToast: "已压缩上下文")
+            runCompact()
             return true
         case "/archive":
             runSessionAction("archive", successToast: "已归档") { [weak self] _ in
@@ -866,6 +872,163 @@ final class ChatViewModel: ObservableObject {
         }
     }
 
+    private static let compactTerminalStates: Set<String> = ["succeeded", "failed", "cancelled", "unknown"]
+
+    /// /compact：body 传 {"async": true} 立即受理（兼容账本代理不透传 Prefer 头），
+    /// 终态等 WS operation.updated 或轮询 GET operations/{id} 对齐，绝不凭 HTTP 受理弹成功
+    private func runCompact() {
+        if compactInProgress {
+            toast = "压缩正在进行中…"
+            return
+        }
+        statusText = "正在压缩会话上下文…"
+        compactInProgress = true
+        compactOperationId = nil
+        compactPollTask?.cancel()
+        compactPollTask = nil
+        let server = store.serverURL, token = store.token, sid = sessionId
+        Task {
+            do {
+                let data = try await APIClient.sessionAction(server: server, token: token,
+                                                             sessionId: sid, action: "compact",
+                                                             body: ["async": true])
+                let opId = data["operationId"] as? String ?? ""
+                // 兼容旧桥：不带 operationId 的旧同步响应直接按成功收尾并刷新历史
+                guard !opId.isEmpty else {
+                    finishCompact(operation: ["state": "succeeded"])
+                    return
+                }
+                // WS 终态可能先于 HTTP 响应到达并已收尾：避免重复进入压缩中/重复弹成功
+                if recentFinishedCompactIds.contains(opId) {
+                    return
+                }
+                compactOperationId = opId
+                let st = data["state"] as? String ?? "queued"
+                if Self.compactTerminalStates.contains(st) {
+                    finishCompact(operation: data)
+                    return
+                }
+                statusText = "压缩中…"
+                compactInProgress = true
+                startCompactPolling(operationId: opId)
+            } catch let e as APIError {
+                handleCompactAPIError(e)
+            } catch {
+                compactInProgress = false
+                statusText = nil
+                compactOperationId = nil
+                toast = "压缩失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// 40990 为 25s 窗口超时但后台仍在执行（非失败）：取出 operationId 继续跟踪终态
+    private func handleCompactAPIError(_ e: APIError) {
+        compactPollTask?.cancel()
+        compactPollTask = nil
+        if e.code == 40990 {
+            let opId = e.data?["operationId"] as? String ?? ""
+            if !opId.isEmpty {
+                compactOperationId = opId
+                compactInProgress = true
+                statusText = "压缩中…"
+                startCompactPolling(operationId: opId)
+                return
+            }
+            compactInProgress = true
+            statusText = "压缩已转后台执行，请稍后刷新查看"
+            return
+        }
+        compactInProgress = false
+        compactOperationId = nil
+        statusText = nil
+        handleAPIError(e)
+    }
+
+    /// 断线/丢帧兜底：周期查询 Operation 状态直到终态（WS operation.updated 先到则提前停止）
+    private func startCompactPolling(operationId: String) {
+        compactPollTask?.cancel()
+        let server = store.serverURL, token = store.token, sid = sessionId
+        compactPollTask = Task { [weak self] in
+            var ticks = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard !Task.isCancelled else { return }
+                guard let self = self, self.compactInProgress,
+                      self.compactOperationId == operationId else { return }
+                ticks += 1
+                do {
+                    let op = try await APIClient.getSessionOperation(server: server, token: token,
+                                                                    sessionId: sid, operationId: operationId)
+                    guard !Task.isCancelled, self.compactOperationId == operationId else { return }
+                    let st = op["state"] as? String ?? ""
+                    if Self.compactTerminalStates.contains(st) {
+                        self.finishCompact(operation: op)
+                        return
+                    }
+                } catch let e as APIError where e.isAuthError {
+                    self.compactInProgress = false
+                    self.compactOperationId = nil
+                    self.statusText = nil
+                    self.handleAPIError(e)
+                    return
+                } catch {
+                    // 单次查询失败忽略，下轮重试
+                }
+                // 最长兜底 5 分钟：桥后台总超时 240s，超时后复位压缩中状态避免永久卡住
+                if ticks >= 100 {
+                    self.statusText = nil
+                    self.compactInProgress = false
+                    self.compactOperationId = nil
+                    self.toast = "压缩结果暂无法确认，请稍后刷新查看"
+                    return
+                }
+            }
+        }
+    }
+
+    private func finishCompact(operation: [String: Any]) {
+        let p = (operation["payload"] as? [String: Any]) ?? operation
+        let st = p["state"] as? String ?? ""
+        guard Self.compactTerminalStates.contains(st) else { return }
+        compactPollTask?.cancel()
+        compactPollTask = nil
+        if let fid = p["operationId"] as? String, !fid.isEmpty {
+            recentFinishedCompactIds.append(fid)
+            if recentFinishedCompactIds.count > 16 {
+                recentFinishedCompactIds.removeFirst(recentFinishedCompactIds.count - 16)
+            }
+        }
+        statusText = nil
+        compactInProgress = false
+        compactOperationId = nil
+        switch st {
+        case "succeeded":
+            toast = "已压缩上下文"
+            // 清空旧占用以便 REST 兜底立即补拉压缩后 token（WS context.usage/meta.merge 到达后仍以 WS 为准）
+            contextUsed = nil
+            loadHistory()
+            loadContextUsageFallback()
+        case "failed":
+            var msg: String?
+            if let err = p["error"] as? [String: Any] {
+                msg = err["message"] as? String
+            } else if let s = p["error"] as? String {
+                msg = s
+            }
+            if (msg ?? "").isEmpty { msg = "压缩失败" }
+            toast = "压缩失败：\(msg ?? "压缩失败")"
+            loadHistory()
+            loadContextUsageFallback()
+        case "cancelled":
+            toast = "压缩已取消"
+        case "unknown":
+            toast = "压缩结果暂无法确认，请稍后刷新查看"
+        default:
+            break
+        }
+    }
+
     // MARK: - WS 事件
 
     private func handle(_ e: WSEvent) {
@@ -879,8 +1042,11 @@ final class ChatViewModel: ObservableObject {
         switch e {
         case .open:
             loadHistory()
+            if compactInProgress, let opId = compactOperationId, !opId.isEmpty {
+                startCompactPolling(operationId: opId)
+            }
         case .closed:
-            statusText = "连接断开，正在重连…"
+            if !compactInProgress { statusText = "连接断开，正在重连…" }
         case .authError:
             toast = "Token 无效，请到设置页重新填写"
         case .error(let msg):
@@ -889,15 +1055,21 @@ final class ChatViewModel: ObservableObject {
             busy = b
             if b {
                 turnActive = true
-                if frameOrder.isEmpty { statusText = "工作中…" }
+                if !compactInProgress, frameOrder.isEmpty { statusText = "工作中…" }
                 startBusyPolling()
             } else {
                 turnActive = false
-                statusText = nil
+                if !compactInProgress { statusText = nil }
                 // 轮询任务不停：转闲后自动降为设置档位一轮兜底调和，仅视图消失时取消
                 loadHistory() // busy 消失最后刷一次（迟到订阅者收不到 turn.upsert，靠这次收尾）
             }
         case .phase(let kind, let stream):
+            if compactInProgress {
+                if kind == "ended" || kind == "interrupted" {
+                    busy = false
+                }
+                break
+            }
             switch kind {
             case "running", "tool_call":
                 statusText = (stream == "thinking") ? "正在思考…" : "工作中…"
@@ -978,8 +1150,41 @@ final class ChatViewModel: ObservableObject {
             frameTexts.removeAll()
         case .contextUsage(let used, let limit):
             // 缺失字段保留旧值（merge 增量可能只带其中一个）
-            if let used = used { contextUsed = used }
-            if let limit = limit { contextLimit = limit }
+            if let used = used, used > 0 { contextUsed = used }
+            if let limit = limit, limit > 0 { contextLimit = limit }
+        case .operationUpdated(let info):
+            let p = (info["payload"] as? [String: Any]) ?? info
+            if let kind = p["kind"] as? String, kind != "compact" { break }
+            let incomingId = p["operationId"] as? String ?? ""
+            if let currentId = compactOperationId, !currentId.isEmpty,
+               !incomingId.isEmpty, currentId != incomingId {
+                break
+            }
+            // 无本地在跑压缩时忽略陌生终态推送（如其他端刚完成的操作，重连快照），避免误弹成功
+            if !compactInProgress && compactOperationId == nil {
+                if let st = p["state"] as? String, !Self.compactTerminalStates.contains(st) {
+                    compactOperationId = incomingId.isEmpty ? nil : incomingId
+                    compactInProgress = true
+                    statusText = "压缩中…"
+                    if !incomingId.isEmpty { startCompactPolling(operationId: incomingId) }
+                }
+                break
+            }
+            if (compactOperationId == nil || compactOperationId?.isEmpty == true), !incomingId.isEmpty {
+                compactOperationId = incomingId
+            }
+            let st = p["state"] as? String ?? ""
+            if Self.compactTerminalStates.contains(st) {
+                finishCompact(operation: info)
+            } else {
+                statusText = "压缩中…"
+                compactInProgress = true
+            }
+        case .sessionStatus(let info):
+            let p = (info["payload"] as? [String: Any]) ?? info
+            if let busyValue = p["busy"] as? Bool {
+                busy = busyValue
+            }
         }
     }
 

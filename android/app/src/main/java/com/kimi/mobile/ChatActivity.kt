@@ -70,6 +70,55 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
          *  （或内容追加触发的小幅合法滚动）仍在容差内就被重新钉回跟随态，下轮刷新又拽底。 */
         fun nextAutoFollow(autoFollow: Boolean, dy: Int, atBottom: Boolean): Boolean =
             if (dy < 0) false else if (dy > 0 && atBottom) true else autoFollow
+
+        /**
+         * 解析 operation.updated op（或 getSessionOperation 返回的 data）为 CompactAction。
+         * 防御兼容平铺顶层与嵌套 payload；kind 非空且非 "compact" 忽略；
+         * currentOperationId 与 op.operationId 均非空且不同则忽略（防旧任务干扰）。
+         */
+        internal fun reduceCompactOperation(
+            op: JSONObject,
+            currentOperationId: String?
+        ): CompactAction {
+            val p = op.optJSONObject("payload") ?: op
+            val kind = if (p.isNull("kind")) "" else p.optString("kind", "")
+            if (kind.isNotEmpty() && kind != "compact") return CompactAction.None
+            val opId = if (p.isNull("operationId")) "" else p.optString("operationId", "")
+            if (!currentOperationId.isNullOrEmpty() && opId.isNotEmpty() && currentOperationId != opId) {
+                return CompactAction.None
+            }
+            val state = if (p.isNull("state")) "" else p.optString("state", "")
+            return when (state) {
+                "accepted", "queued", "running" -> CompactAction.Started
+                "succeeded" -> CompactAction.Succeeded
+                "failed" -> CompactAction.Failed(compactErrorReason(p))
+                "cancelled" -> CompactAction.Cancelled
+                "unknown" -> CompactAction.Unknown
+                else -> CompactAction.None
+            }
+        }
+
+        private fun compactErrorReason(p: JSONObject): String {
+            val err = if (p.isNull("error")) null else p.opt("error")
+            val fromErr = when (err) {
+                is JSONObject -> if (err.isNull("message")) "" else err.optString("message", "")
+                is String -> err
+                else -> ""
+            }.trim()
+            if (fromErr.isNotEmpty()) return fromErr
+            val msg = if (p.isNull("msg")) "" else p.optString("msg", "").trim()
+            return msg.ifEmpty { "未知原因" }
+        }
+    }
+
+    /** compact operation 归约动作（纯函数输出，供 UI 执行与单元测试锁定） */
+    sealed class CompactAction {
+        object None : CompactAction()
+        object Started : CompactAction()
+        object Succeeded : CompactAction()
+        data class Failed(val message: String) : CompactAction()
+        object Cancelled : CompactAction()
+        object Unknown : CompactAction()
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -178,6 +227,12 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
      *  上限展示时优先按当前模型的 max_context_size（listModels），见 updateContextView */
     @Volatile private var contextTokens = -1L
     @Volatile private var contextLimit = -1L
+
+    // ---------- /compact 异步操作跟踪 ----------
+    @Volatile private var compactOperationId: String? = null
+    @Volatile private var compactHandledTerminalId: String? = null
+    private var compactPollRunnable: Runnable? = null
+    private var compactPollStartedAtMs = 0L
 
     // ---------- 会话模式栏 ----------
     @Volatile private var profile: SessionProfile? = null
@@ -338,6 +393,7 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
         loadServerMeta()
         loadModels()
         connectViaManager()
+        compactOperationId?.let { reconcileCompactOperation(it) }
     }
 
     // AND-RT-02：不再在 onStart/onStop 建/断 WS。onCreate 末尾向 ConnectionManager 订阅
@@ -636,6 +692,7 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
         slashPopup = null
         // AND-RT-02：只释放本 Activity 的订阅租约；会话有活动任务时连接由管理器继续持有
         // （busy 期间保连，空闲宽限后才收），onDestroy 不误断被活动任务持有的连接
+        stopCompactPolling()
         connSub?.release()
         connSub = null
     }
@@ -1934,10 +1991,7 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
     private fun handleSlash(text: String): Boolean {
         // 按首 token 匹配命令（/fork xxx 也算 /fork），与 CLI 行为一致
         when (text.lowercase().substringBefore(' ').substringBefore('\n')) {
-            "/compact" -> runSessionAction("compact") {
-                Toast.makeText(this, "历史已压缩", Toast.LENGTH_SHORT).show()
-                loadHistory()
-            }
+            "/compact" -> runCompactAction()
             "/archive" -> runSessionAction("archive") {
                 Toast.makeText(this, "会话已归档", Toast.LENGTH_SHORT).show()
                 finish() // 返回会话列表
@@ -1958,6 +2012,194 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
             else -> return false
         }
         return true
+    }
+
+    /** /compact：body 传 {"async":true} 立即受理，成功/失败以 operation.updated 终态（或 GET 对账）为准 */
+    private fun runCompactAction() {
+        val existing = compactOperationId
+        if (!existing.isNullOrEmpty()) {
+            showStatus("压缩中…")
+            Toast.makeText(this, "压缩中…", Toast.LENGTH_SHORT).show()
+            reconcileCompactOperation(existing)
+            return
+        }
+        showStatus("正在压缩会话历史…")
+        Thread {
+            try {
+                val data = Api.sessionAction(
+                    server(), token(), sessionId, "compact", JSONObject().put("async", true)
+                )
+                handler.post {
+                    if (isFinishing || isDestroyed) return@post
+                    val opId = if (data.isNull("operationId")) "" else data.optString("operationId", "")
+                    val state = if (data.isNull("state")) "" else data.optString("state", "")
+                    if (opId.isNotEmpty()) {
+                        compactOperationId = opId
+                        if (state in setOf("succeeded", "failed", "cancelled", "unknown")) {
+                            handleCompactTerminal(state, data)
+                        } else {
+                            showStatus("压缩中…")
+                            Toast.makeText(this, "压缩中…", Toast.LENGTH_SHORT).show()
+                            startCompactPolling(opId)
+                        }
+                    } else {
+                        // 旧桥兼容：HTTP code=0 且无 operationId（旧桥同步压完直接返回）
+                        compactOperationId = null
+                        hideStatus()
+                        Toast.makeText(this, "历史已压缩", Toast.LENGTH_SHORT).show()
+                        loadHistory()
+                        updateContextView()
+                    }
+                }
+            } catch (e: ApiException) {
+                handler.post {
+                    if (isFinishing || isDestroyed) return@post
+                    val bgData = e.data
+                    val bgOpId = if (bgData != null && !bgData.isNull("operationId")) bgData.optString("operationId", "") else ""
+                    if (e.businessCode == 40990 && bgOpId.isNotEmpty()) {
+                        compactOperationId = bgOpId
+                        showStatus("压缩中…")
+                        Toast.makeText(this, "压缩中…", Toast.LENGTH_SHORT).show()
+                        startCompactPolling(bgOpId)
+                        return@post
+                    }
+                    compactOperationId = null
+                    stopCompactPolling()
+                    hideStatus()
+                    when {
+                        e.httpCode == 401 || e.httpCode == 403 -> handleApiError(e)
+                        e.businessCode == 40992 -> {
+                            Toast.makeText(this, "压缩结果待确认，请稍后刷新查看", Toast.LENGTH_LONG).show()
+                        }
+                        e.businessCode == 40991 && (e.message ?: "").contains("已取消") -> {
+                            Toast.makeText(this, "压缩已取消", Toast.LENGTH_LONG).show()
+                        }
+                        else -> handleApiError(e)
+                    }
+                }
+            } catch (e: Exception) {
+                handler.post {
+                    if (isFinishing || isDestroyed) return@post
+                    compactOperationId = null
+                    stopCompactPolling()
+                    hideStatus()
+                    Toast.makeText(this, "压缩失败：${e.message ?: e.toString()}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    /** 处理 compact 终态（或进行态）快照：幂等防重（同一 operationId 终态只提示/刷新一次） */
+    private fun handleCompactTerminal(state: String, data: JSONObject) {
+        val opId = if (data.isNull("operationId")) "" else data.optString("operationId", "")
+        val snapshot = if (data.optString("state", "") == state) data else JSONObject(data.toString()).put("state", state)
+        applyCompactAction(reduceCompactOperation(snapshot, compactOperationId), opId)
+    }
+
+    private fun applyCompactAction(action: CompactAction, opId: String) {
+        if (isFinishing || isDestroyed) return
+        if (action !is CompactAction.Started && action !is CompactAction.None) {
+            val terminalKey = opId.ifEmpty { "anonymous" }
+            if (compactHandledTerminalId == terminalKey && compactOperationId == null) return
+            compactHandledTerminalId = terminalKey
+        }
+        when (action) {
+            is CompactAction.None -> Unit
+            is CompactAction.Started -> {
+                if (opId.isNotEmpty() && compactHandledTerminalId == opId) return
+                if (opId.isNotEmpty() && compactOperationId != opId) {
+                    compactOperationId = opId
+                    startCompactPolling(opId)
+                }
+                showStatus("压缩中…")
+            }
+            is CompactAction.Succeeded -> {
+                compactOperationId = null
+                stopCompactPolling()
+                hideStatus()
+                Toast.makeText(this, "历史已压缩", Toast.LENGTH_SHORT).show()
+                loadHistory()
+                updateContextView()
+            }
+            is CompactAction.Failed -> {
+                compactOperationId = null
+                stopCompactPolling()
+                hideStatus()
+                Toast.makeText(this, "压缩失败：" + action.message, Toast.LENGTH_LONG).show()
+            }
+            is CompactAction.Cancelled -> {
+                compactOperationId = null
+                stopCompactPolling()
+                hideStatus()
+                Toast.makeText(this, "压缩已取消", Toast.LENGTH_LONG).show()
+            }
+            is CompactAction.Unknown -> {
+                compactOperationId = null
+                stopCompactPolling()
+                hideStatus()
+                Toast.makeText(this, "压缩结果待确认，请稍后刷新查看", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    override fun onOperationUpdated(op: JSONObject) {
+        handler.post {
+            if (isFinishing || isDestroyed) return@post
+            val action = reduceCompactOperation(op, compactOperationId)
+            val p = op.optJSONObject("payload") ?: op
+            val opId = if (p.isNull("operationId")) "" else p.optString("operationId", "")
+            applyCompactAction(action, opId)
+        }
+    }
+
+    /** 后台对账一次 GET /operations/{opId}（重连、重进会话或 WS 漏帧兜底） */
+    private fun reconcileCompactOperation(opId: String) {
+        Thread {
+            val data = try {
+                Api.getSessionOperation(server(), token(), sessionId, opId)
+            } catch (e: Exception) {
+                null
+            } ?: return@Thread
+            handler.post {
+                if (isFinishing || isDestroyed || compactOperationId != opId) return@post
+                applyCompactAction(reduceCompactOperation(data, compactOperationId), opId)
+            }
+        }.start()
+    }
+
+    /** 轻量轮询兜底：WS 在线时终态先到并自清；WS 断连时最长 240s 内靠 REST 收敛终态 */
+    private fun startCompactPolling(opId: String) {
+        stopCompactPolling()
+        compactPollStartedAtMs = System.currentTimeMillis()
+        val r = object : Runnable {
+            override fun run() {
+                if (isFinishing || isDestroyed || compactOperationId != opId) return
+                Thread {
+                    val data = try {
+                        Api.getSessionOperation(server(), token(), sessionId, opId)
+                    } catch (e: Exception) {
+                        null
+                    }
+                    handler.post {
+                        if (isFinishing || isDestroyed || compactOperationId != opId) return@post
+                        if (data != null) {
+                            applyCompactAction(reduceCompactOperation(data, compactOperationId), opId)
+                            if (compactOperationId != opId) return@post
+                        }
+                        if (System.currentTimeMillis() - compactPollStartedAtMs < 240_000L) {
+                            compactPollRunnable?.let { handler.postDelayed(it, 3_000L) }
+                        }
+                    }
+                }.start()
+            }
+        }
+        compactPollRunnable = r
+        handler.postDelayed(r, 3_000L)
+    }
+
+    private fun stopCompactPolling() {
+        compactPollRunnable?.let { handler.removeCallbacks(it) }
+        compactPollRunnable = null
     }
 
     /** 子线程执行会话动作（POST /sessions/{id}:{action}），成功回调在主线程 */
@@ -2168,6 +2410,7 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
             }
             stopHistoryPoll() // AND-RT-06：WS 恢复即停兜底轮询
             loadHistory()
+            compactOperationId?.let { reconcileCompactOperation(it) }
         }
     }
 
@@ -2426,6 +2669,14 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
     }
 
     private fun hideStatus() {
+        // compact 未完成期间收到普通 busy=false / turn 结束信号不抹掉「压缩中…」状态条；
+        // 所有 compact 终态分支均已先把 compactOperationId 置 null 再调 hideStatus()。
+        if (compactOperationId != null) {
+            tvStatus.text = "压缩中…"
+            statusBar.visibility = View.VISIBLE
+            updateStopButton()
+            return
+        }
         statusBar.visibility = View.GONE
     }
 

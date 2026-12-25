@@ -1,3 +1,13 @@
+## 1.1.36 (2026-12-20)
+- **修复新建会话 502（默认模型不在本机可用清单）**：手机端本地存的旧默认模型（如 `kimi-code/kimi-for-coding`）若不在目标主机 `GET /api/v1/models` 可用清单内，此前新建会话硬下发会被桥模型池策略拒绝（`MODEL_NOT_ALLOWED` → bridge-proxy 转 502）。现改为：建会话前先比对目标主机模型清单，不在清单（含剥 `kimi-code/` 前缀比对）则改为空串=跟随 CLI/桥默认路由，不再阻塞新建会话。
+
+## 1.1.35 (2026-12-19)
+- **「新建工作区」入口置顶**（对齐桌面 1.1.28）：工作区选择器对话框里「＋ 新建工作区（输入主机目录）…」从列表末尾挪到**最上面第一项**（原列表项整体下移一位），更容易看到。流程不变：点它 → 输入主机上的目录绝对路径（须已存在）→ `POST /api/v1/workspaces` 登记 → 设为新建目标。
+
+## 1.1.34 (2026-12-19)
+- **「新建到」工作区选择器加「＋ 新建工作区（输入主机目录）…」**（对齐桌面端 1.1.27）：点「新建到」→ 选主机 → 工作区列表末尾多一行，点它弹出输入框填主机上的目录绝对路径（须已存在）→ `POST /api/v1/workspaces {path}` 登记到桥配置 `workspaces` 清单（桥 ≥1.7.10/1.7.12 支持）→ 登记成功后自动设为新建目标并刷新「新建到」指示器；桥版本过旧（404/不支持）时提示需升级桥。之后在该目录新建的会话自动归入同一工作区。
+- 关联：桥侧 `POST /api/v1/workspaces` 新端点（cotyk-bridge 1.7.10 并入 main）；绑定 `Api.createWorkspace(server, token, path)`。
+
 ## 1.1.33 (2026-12-17)
 - 对话页忙/闲回归根治（与桌面端 1.1.26 同源）：kimi 原生服务把后台任务回调通知（`<notification id="task:bash-…:failed" …>`）当会话 `active` prompt 下发时，`active` 文本被系统注入判定滤空 → `active=null` → 轮询误判「busy 消失」把「工作中」误清（桌面实证 body=951B → active=null）。修：`Api.parsePromptQueue(data)` 纯函数——**`active` 对象存在即忙**，文本全为系统注入时产出 `QueuedPrompt(system=true, text="")` 绝不返回 null；`queued[]` 幻影仍跳过（旧行为）；`ChatActivity` 的闲→忙/忙→闲判定只认 `active != null || queued 非空`（system active 算忙），但 system active 不匹配本地回显文本、不建「执行中」用户气泡、不显示幻影文本
 - 测试：新增 `ActiveSystemPromptTest` 7 用例（Robolectric）；全量 159 用例绿

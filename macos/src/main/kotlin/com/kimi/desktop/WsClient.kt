@@ -66,6 +66,15 @@ class WsClient(
         fun onSubagentEvent(event: SubagentStreamEvent) {}
         /** 桥/SDK 广播的 op 级错误（如 llm.failed），默认转发到 onTurnState("failed", ...) */
         fun onStreamError(reason: String, error: String) { onTurnState("failed", error) }
+        /** 桥 operation 生命周期更新（compact 等）；op 为完整 op JSON（可能含嵌套 payload），默认空实现 */
+        fun onOperationUpdated(op: JSONObject) {}
+        /** 上下文用量事件（context.usage）：null 表示未知，调用方不得用 0 覆盖已有值。默认转发到 onContextUsage */
+        fun onContextUsageEvent(usedTokens: Long?, maxTokens: Long?, isEstimate: Boolean) {
+            if (usedTokens != null && usedTokens > 0) onContextUsage(usedTokens, maxTokens ?: -1L)
+            else if (maxTokens != null && maxTokens > 0) onContextUsage(-1L, maxTokens)
+        }
+        /** 会话运行与能力快照（session.status op），默认空实现 */
+        fun onSessionStatus(sessionStatus: JSONObject) {}
     }
 
     private enum class Proto { OLD, NEW }
@@ -489,10 +498,15 @@ class WsClient(
             }
             "transcript.ops" -> {
                 // 防御：新协议通道收到批帧时同样提取子代理 op，不触碰普通帧过滤
-                val ops = msg.optJSONObject("payload")?.optJSONArray("ops") ?: return
+                val payload = msg.optJSONObject("payload")
+                val ops = payload?.optJSONArray("ops") ?: msg.optJSONArray("ops") ?: return
+                val envelopeSessionId = msg.optString("session_id").ifEmpty { payload?.optString("session_id", "") ?: "" }
                 for (i in 0 until ops.length()) {
                     val op = ops.optJSONObject(i) ?: continue
                     if (isSubagentOp(op)) dispatchSubagentOp(op)
+                    if (op.optString("op") in NEW_COMPACT_OPS) {
+                        dispatchOps(JSONArray().put(op), envelopeSessionId)
+                    }
                 }
             }
             "response" -> AppLog.log("WS", "response request_id=${msg.optString("request_id")} code=${msg.optInt("code")}")
@@ -738,7 +752,12 @@ class WsClient(
     private fun dispatchOps(ops: JSONArray, envelopeSessionId: String = "") {
         for (i in 0 until ops.length()) {
             val op = ops.optJSONObject(i) ?: continue
-            val opSessionId = envelopeSessionId.ifEmpty { op.optString("session_id") }
+            val p = op.optJSONObject("payload")
+            val opSessionId = envelopeSessionId.ifEmpty {
+                op.optString("session_id").ifEmpty {
+                    op.optString("sessionId").ifEmpty { p?.optString("sessionId", "") ?: "" }
+                }
+            }
             if (opSessionId.isNotEmpty() && opSessionId != sessionId) continue
             when (op.optString("op")) {
                 "frame.upsert" -> {
@@ -787,7 +806,7 @@ class WsClient(
                         )
                     }
                     // agent.contextTokens（可能无 phase 同发，二者独立处理）
-                    if (agent.has("contextTokens")) {
+                    if (agent.has("contextTokens") && !agent.isNull("contextTokens")) {
                         listener.onContextUsage(
                             agent.optLong("contextTokens", -1),
                             agent.optLong("maxContextTokens", -1)
@@ -807,8 +826,23 @@ class WsClient(
                 }
                 "subagent.started", "subagent.event", "subagent.finished", "subagent.failed" -> dispatchSubagentOp(op)
                 // 旧版兼容 op {"op":"subagent","event":{...}}：与结构化 subagent.* 同批下发，忽略避免重复计数
+                "operation.updated" -> listener.onOperationUpdated(op)
+                "context.usage" -> {
+                    val p2 = op.optJSONObject("payload") ?: op
+                    val used = nullableLong(p2, "usedTokens") ?: if (p2 !== op) nullableLong(op, "usedTokens") else null
+                    val max = nullableLong(p2, "maxTokens") ?: if (p2 !== op) nullableLong(op, "maxTokens") else null
+                    val isEstimate = (if (p2.has("isEstimate")) p2 else op).optBoolean("isEstimate", false)
+                    listener.onContextUsageEvent(used, max, isEstimate)
+                }
+                "session.status" -> listener.onSessionStatus(op)
             }
         }
+    }
+
+    private fun nullableLong(obj: JSONObject, key: String): Long? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        val v = obj.optLong(key, Long.MIN_VALUE)
+        return if (v == Long.MIN_VALUE) null else v
     }
 
     private fun isSubagentOp(op: JSONObject): Boolean =
@@ -843,6 +877,8 @@ class WsClient(
     }
 
     companion object {
+        private val NEW_COMPACT_OPS = setOf("operation.updated", "context.usage", "session.status")
+
         /** 从 turn / llm.failed / subagent.failed 载荷提取人类可读错误摘要：
          * 兼容 error 为字符串或 {"message": ..., "type"/"code": ...} 对象、end_reason、reason。 */
         internal fun extractErrorMessage(obj: JSONObject): String? {

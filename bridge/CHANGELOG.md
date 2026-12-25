@@ -1,3 +1,123 @@
+## [1.7.25] - 2026-12-26
+
+修复 W2B（1.7.24）在 main.py `_startup` 引用未导入的 `backend` 导致的
+`NameError: name 'backend' is not defined` —— 9102 kimi 桥启动即崩、
+launchd 无限重启（~22:40 起 mac:kimi 对 146 账本/客户端断联），
+9100/9101（仍在跑 1.7.21 旧代码）不受影响。补 `from . import backend`。
+
+- `bridge/main.py`：`_startup` 内 `if backend.is_kimi()` 前显式导入
+- 实证：146 侧 bridge-proxy `GET mac:kimi /api/v1/sessions` →
+  `ConnectError: All connection attempts failed`；本机
+  `~/.claude-bridge/logs/kimi-bridge.log` 末尾 NameError + startup failed
+## [1.7.24] - 2026-12-25
+
+P0 Wave 2B：Claude 长驻进程 `/compact` 真实终态接入 + Codex `contextCompaction`
+item 终态接入，替换 W1 过渡桩（不再另起一次性 `claude -p /compact`，不再吞 Codex 异常）。
+
+- `bridge/claude_proc.py`：
+  - 新增 `ClaudeCompactCollector`（严格由唯一 `_reader` 协程调用 `feed(ev)`，绝不另读
+    `proc.stdout`）：`result` 仅作栅栏，失败证据（`compact_result=="failed"` /
+    `compact_error` / `is_error=True` / `subtype` error 前缀）优先于成功证据；
+    成功证据仅认 `compact_result in ("success","succeeded")` 或 `compact_boundary`
+    （兼容 `system.subtype` 与顶层 `type` 两种布局），禁止用 `num_turns` 兜底；
+    无成功证据判 `failed`（`compact.unconfirmed`），历史不足判 `compact.no_work`；
+    其它所有事件（`init`/`assistant`/`user` 等）全部隔离消费，不产 `frame.upsert`/
+    `turn.upsert`、不污染 `translator.turn_open`。
+  - `ClaudeSession` 普通 prompt 与 compact 共用 `self.queue` FIFO + `_pump_next`
+    严格串行派发（Prompt A → Compact → Prompt B 顺序执行，不插队）；compact 期间
+    `operation_busy=True`（`busy = turn_busy or operation_busy`）并广播
+    `work.changed`；同一时刻同 session compact 单飞复用 Future；下一命令写入 stdin
+    后原子解绑 collector，避免新旧事件串流。
+  - compact 总超时默认 180s（`_CLAUDE_COMPACT_TIMEOUT_S` 可 monkeypatch）；超时、
+    进程在 `result` 栅栏前退出均判 `unknown`（`compact.unknown_timeout`）并回收长驻
+    进程（`terminate` → 5s → `kill`，清理 `self.proc=None`），回收完成前后续 prompt
+    排队等待，恢复后经 `--resume` 在新长驻进程拉起。
+- `bridge/compact_drivers.py`：
+  - `run_claude_compact` 通过 `backend.registry()`（与 `api_sessions` 同一注册表入口）
+    获取 `ClaudeSession` 并调用 `sess.run_compact()`，复用原进程与原实例；无活跃进程
+    且无磁盘 jsonl 的会话返回 `compact.empty_history`（HTTP 40910）。
+  - `run_codex_compact` 调用 `codex_backend.compact` 并等待 `contextCompaction` 终态；
+    RPC 异常经 `_exc_to_compact_error` 分类映射（`session.occupied`→40913、
+    `compact.conflict`/`session.busy`→40912、`compact.no_work`→40910、其余失败→
+    `provider.compaction_failed`→40991），超时/unknown→40992。
+- `bridge/codex_backend.py`：
+  - `compact(thread_id, timeout=None)` 删除 `except RuntimeError: pass`，RPC 错误原样
+    抛出；调用 `thread/compact/start` 前注册一次性 `_CodexCompactWaiter`，在
+    `_on_notification` 统一入口拦截分发。
+  - 核实 Codex 0.167.0 二进制协议：`ThreadItemPayload` 内部标签 `contextCompaction`
+    （兼容 `context-compaction`），`ContextCompactionItem.status` 取值为
+    `in_progress/completed/failed`，通知字段 `{item, threadId, turnId, ...}`，另有
+    `thread/compacted` 通知；兼容 `item/completed` 与 `turn/completed` 任意先后顺序及
+    0.5s 宽限期；item/turn 失败→`failed`、取消→`cancelled`、无终态超时（240s）→
+    `unknown`；集中判定函数 `is_codex_compact_done_event`；finally 清理 Future、
+    grace task 与注册项防泄漏。
+- 测试与版本：新增 `tests/test_compact_clc.py`（25 个 `test_clc_` 隔离单测，覆盖上述
+  全部路径与 HTTP 200 数字 code 信封）；`pyproject.toml` 增加 pytest `pythonpath=["."]`
+  确保测试导入当前工作区代码；版本升级至 `1.7.24`。
+
+## [1.7.23] - 2026-12-25
+
+P0 Wave 2A Rev2：Kimi 原生新协议 WS 常驻订阅、`context.usage`/`meta.merge` 用量推送，
+以及 Kimi native compact「WS 结构化事件为主 + wire 增量兜底」真实终态 Driver。
+
+- 新增 `bridge/kimi_native_ws.py`：复用 `kimi_native_proxy.base_url()`/`_load_token()`
+  推导 `ws(s)://.../api/v1/ws`，`websockets` 缺包优雅降级（仅 warning，退回 wire 兜底），
+  握手兼容 `additional_headers`/`extra_headers`；新协议 `subscribe`（唯一 `request_id`，
+  `response code!=0` 记 warning）、`ping`→`pong`、断线指数退避重连（2s~30s 带抖动）并重订阅。
+  按需订阅 `ensure_subscribed(session_id)` 与 `start()`/`stop()` 后台任务生命周期。
+  `context` 帧双发平铺 `context.usage`（未知/非正值给 `None`）与旧版兼容
+  `meta.merge`（`meta.agent.contextTokens`/`maxContextTokens`，仅有效正值，二者皆无则不发）；
+  `agent` 帧更新缓存并仅在 `compacting` 翻转时发 `session.status`；解析 `item`/
+  `item.started`/`item.ended`/`turns`/`turn` 的 `kind:"compaction"` item 与
+  `notice`（`compaction.cancelled` 与 `level:error`）进入每 session 事件总线（多订阅者
+  广播队列 + 最近 100 条历史缓存）。
+- `bridge/native_turn_events.py`：新增 `read_compaction_window`（按 inode/offset0 读完整行，
+  标记 `inconsistent`）与 `evaluate_compact_records`（配对 begin→complete/cancel、
+  第二 begin 判 `pairing_ambiguous`、合并 `context.apply_compaction` token 统计）。
+- `bridge/compact_drivers.py`：`run_kimi_native_compact(session_id, op, emit)`（保持三参数
+  签名）升级为 WS 事件 + wire 增量并发观察：记录基线 item_ids/inode/offset0 到 meta；
+  透传 `prompt_id=operation_id`（仅 meta 指定时带 `instruction`）；区分同步拒绝码
+  `compact.no_work`(40910)/`compact.conflict`(40912)/`session.occupied`(40913)/
+  `session.busy`(40912)；提交网络异常（status=None）进入 60s 不确定观察窗口；
+  2.11 `accepted_as=="queue"` 监听 `pending_compaction` 清空且 2s 未开压判 `cancelled`；
+  成功凭基线外新 item `outcome=="completed"`（映射 camelCase token 字段，允许 token 反增），
+  `compaction.cancelled` warning 后 2.0s 汇聚窗口内见 error notice / failed item /
+  wire error 判 `failed`，否则判 `cancelled`；新增 `recover_kimi_native_compact` 恢复函数。
+- `bridge/main.py` / `bridge/api_sessions.py` / `bridge/ws.py`：startup 仅 `backend.is_kimi()`
+  时后台启动原生 WS（异常只记日志），shutdown 干净 `stop()`；`:compact` 与 transcript
+  WS 订阅按需触发 `ensure_subscribed`；reset 快照补发缓存 `context.usage`；启动恢复接入
+  `recover_kimi_native_compact`。
+
+## [1.7.22] - 2026-12-25
+
+P0 Wave 1：桥 Compact Operation 基础设施（operation_manager / compact_drivers /
+api_sessions / ws）。旧客户端原样可用；不再凭 HTTP 200 判压缩成功。
+
+- 新增 `bridge/operation_manager.py`：SQLite `operations`/`session_seq`（跨重启
+  持久化）、严格状态机（accepted→queued→running→终态；终态不跳回 running；
+  `unknown` 仅凭可靠取证改判终态）、同 session compact 幂等/单飞（Idempotency-Key
+  严格幂等；活跃复用；unknown 未解决时复用且不启动新任务）、terminal_future、
+  后台 task 包装与异常兜底 `operation.internal_error`、启动恢复
+  `recover_on_startup`。
+- 新增 `bridge/compact_drivers.py`：统一 `run_compact_for_session` 分派。Kimi
+  native 用 wire.jsonl 增量观察 `full_compaction.begin→complete/cancel` 得真实终态
+  （cancel 提取 error.message/providerCode；240s 无证据 → unknown）；Kimi SDK
+  `bridge_owned` 显式 `driver.capability_unsupported`（不再假成功）；Claude/Codex
+  过渡实现（wait_for + returncode 检查，Wave 2 替换为长驻栅栏/item 终态）。
+- `bridge/api_sessions.py`：`:compact` 支持 `Prefer: respond-async` / body
+  `{"async":true}` / `Idempotency-Key`；旧客户端 25s `asyncio.shield` 窗口
+  （超时 HTTP 200 + 40990，后台不取消）；失败统一 HTTP 200 + 数字业务码
+  （40910 空历史、40911 不支持、40912 忙碌/冲突、40913 外部占用、
+  40991 失败、40992 unknown）。新增
+  `GET /sessions/{id}/operations/{opid}`（会话归属校验，40404）。
+- `bridge/ws.py`：`broadcast_session_ops` 为每 op 分配持久化递增 `sequence` 并走
+  `transcript.ops` 管道；`transcript.reset` 后补发未终结 operation +
+  session.status/context.usage 快照（不改原 reset 字段）。
+- `bridge/main.py`：startup 恢复未终结 operation（wire offset0 续读；无证据 →
+  unknown），shutdown 干净取消后台 task。
+- 测试：`test_opmgr_*` 覆盖状态机/幂等/unknown 拦截/异步立即返回/25s 超时后台
+  续跑/数字错误码/sequence 与 v2 帧形/native wire 观察器。
+
 ## [1.7.21] - 2026-12-25
 
 **FIX-NATIVE-SUBAGENT-BROADCAST：子代理 watcher 同源 never-awaited 丢事件。**

@@ -49,6 +49,10 @@ class WsClient(
         fun onTranscriptReset()
         /** 上下文用量更新：tokens 已用 / maxTokens 上限（0 表示未知）；来源为 reset 快照 meta.agent 或 meta.merge */
         fun onContextUsage(tokens: Long, maxTokens: Long)
+        /** compact 等异步操作生命周期更新（平铺或嵌套 payload 兼容，由接收方防御解析） */
+        fun onOperationUpdated(op: JSONObject) {}
+        /** 会话运行与能力快照 op（session.status） */
+        fun onSessionStatus(statusJson: JSONObject) {}
     }
 
     private val scheduler = Executors.newSingleThreadScheduledExecutor()
@@ -292,7 +296,30 @@ class WsClient(
                     val err = if (turn.isNull("error")) null else turn.getString("error")
                     listener.onTurnState(state, err)
                 }
+                "operation.updated" -> {
+                    listener.onOperationUpdated(op)
+                }
+                "context.usage" -> {
+                    val usage = parseContextUsageTokens(op)
+                    if (usage != null) listener.onContextUsage(usage.first, usage.second)
+                }
+                "session.status" -> {
+                    listener.onSessionStatus(op)
+                }
             }
         }
+    }
+}
+
+/** 解析 context.usage op（兼容平铺顶层或嵌套 payload），返回 (usedTokens, maxTokens)：
+ *  为 null 或非正数的字段绝不把已有值覆盖为 0（used 缺省传 0 由 onContextUsage 跳过更新）。 */
+internal fun parseContextUsageTokens(op: JSONObject): Pair<Long, Long>? {
+    val p = op.optJSONObject("payload") ?: op
+    val used: Long? = if (p.isNull("usedTokens")) null else p.optLong("usedTokens", 0L).takeIf { it > 0 }
+    val max: Long? = if (p.isNull("maxTokens")) null else p.optLong("maxTokens", 0L).takeIf { it > 0 }
+    return when {
+        used != null -> used to (max ?: 0L)
+        max != null -> 0L to max
+        else -> null
     }
 }

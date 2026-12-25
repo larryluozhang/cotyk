@@ -1,74 +1,87 @@
 package com.kimi.desktop
 
+import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
-/** 压缩会话历史超时误报根治：compact 请求超时后重拉历史复核，历史已缩短则按成功处理。 */
+/** 异步 compact（async=true）协议契约：立即返回 operationId，失败抛 ApiBusinessException，超时不再按历史条数判成功。 */
 class CompactTimeoutTest {
 
-    /** canonical 单条消息（role+content.text 由 parseCanonicalItem 解析为可见气泡） */
-    private fun msg(id: Int, role: String = "assistant", text: String = "m$id"): String =
-        """{"id":"m$id","role":"$role","content":[{"type":"text","text":"$text"}]}"""
-
-    /** /sessions 列表 JSON（getMessages 经 /messages 回退路径解析 items） */
-    private fun pageJson(vararg msgs: String): String {
-        val items = msgs.joinToString(",")
-        return """{"code":0,"msg":"ok","data":{"items":[$items]}}"""
-    }
-
     @Test
-    fun compactTimeoutButActuallyCompletedIsTreatedAsSuccess() = kotlinx.coroutines.runBlocking {
-        // compact 请求拖到超过 client 超时；重拉历史时已从 10 条缩成 2 条（压缩生效）
-        var beforeCall = true
+    fun compactSessionSendsAsyncTrueAndReturnsOperationData() {
         LedgerTestServer { req ->
-            when {
-                // compact 端点挂起（睡眠远超 client 超时），迫使 client watchdog 关闭 socket → 超时 IOException
-                req.method == "POST" && req.path == "/api/v1/sessions/s1:compact" -> {
-                    Thread.sleep(1500)
-                    LedgerTestResponse(pageJson(msg(1)))
-                }
-                // 老端点不识别 → 回退旧 GET /messages（无副作用，纯翻页说明）
-                req.path.endsWith("/agents/main/turns") ->
-                    LedgerTestResponse("""{"code":404,"msg":"not found"}""", code = 404)
-                req.path == "/api/v1/sessions/s1/messages" -> {
-                    val body = if (beforeCall) pageJson(msg(1), msg(2), msg(3), msg(4), msg(5), msg(6), msg(7), msg(8), msg(9), msg(10))
-                    else pageJson(msg(1), msg(2)) // 压缩后：长历史被摘要成 2 条
-                    beforeCall = false
-                    LedgerTestResponse(body)
-                }
-                else -> LedgerTestResponse(pageJson(msg(1)))
+            if (req.method == "POST" && req.path == "/api/v1/sessions/s1:compact") {
+                LedgerTestResponse(
+                    """{"code":0,"msg":"","data":{"operationId":"op_abc123","kind":"compact","state":"accepted","sessionId":"s1"}}"""
+                )
+            } else {
+                LedgerTestResponse("""{"code":404,"msg":"not found"}""", code = 404)
             }
         }.use { server ->
-            // 用很小超时注入，模拟 180s 超时场景（生产走 COMPACT_TIMEOUT_MS）
-            val ok = Api.compactSession(server.url, "t", "s1", timeoutMs = 300)
-            assertEquals(true, ok, "超时但历史已缩短应按成功处理")
+            val data = Api.compactSession(server.url, "t", "s1")
+            assertEquals("op_abc123", data.optString("operationId"))
+            assertEquals("accepted", data.optString("state"))
+            assertEquals(1, server.requests.size)
+            val req = server.requests.single()
+            assertEquals("POST", req.method)
+            assertEquals("/api/v1/sessions/s1:compact", req.path)
+            assertEquals(true, req.json().optBoolean("async"))
+            assertEquals("Bearer t", req.authorization)
         }
     }
 
     @Test
-    fun compactTimeoutButHistoryUnchangedIsFailure() = kotlinx.coroutines.runBlocking {
-        var beforeCall = true
+    fun compactSessionBusiness40991ThrowsApiBusinessException() {
         LedgerTestServer { req ->
-            when {
-                req.method == "POST" && req.path == "/api/v1/sessions/s1:compact" -> {
-                    Thread.sleep(1500)
-                    LedgerTestResponse(pageJson(msg(1)))
-                }
-                req.path.endsWith("/agents/main/turns") ->
-                    LedgerTestResponse("""{"code":404,"msg":"not found"}""", code = 404)
-                req.path == "/api/v1/sessions/s1/messages" -> {
-                    // 压缩未生效：重拉仍 10 条
-                    beforeCall = false
-                    LedgerTestResponse(pageJson(msg(1), msg(2), msg(3), msg(4), msg(5), msg(6), msg(7), msg(8), msg(9), msg(10)))
-                }
-                else -> LedgerTestResponse(pageJson(msg(1)))
-            }
+            LedgerTestResponse("""{"code":40991,"msg":"provider.compaction_failed: 429 rate limit","data":{}}""")
         }.use { server ->
-            val ex = assertFailsWith<ApiException> {
+            val ex = assertFailsWith<ApiBusinessException> {
+                Api.compactSession(server.url, "t", "s1")
+            }
+            assertEquals(40991, ex.code0)
+            assertEquals(40991, ex.businessCode)
+            assertEquals(200, ex.httpCode)
+            assertTrue(ex.message!!.contains("429 rate limit"), "message 应包含真实原因：${ex.message}")
+            // 业务失败不得再回拉历史消息做兜底
+            assertEquals(1, server.requests.size)
+        }
+    }
+
+    @Test
+    fun compactSessionNetworkTimeoutThrowsIOExceptionWithoutHistoryFallback() {
+        LedgerTestServer { req ->
+            if (req.method == "POST" && req.path == "/api/v1/sessions/s1:compact") {
+                Thread.sleep(1500)
+            }
+            LedgerTestResponse("""{"code":0,"data":{"items":[]}}""")
+        }.use { server ->
+            assertFailsWith<IOException> {
                 Api.compactSession(server.url, "t", "s1", timeoutMs = 300)
             }
-            kotlin.test.assertTrue(ex.message!!.contains("历史未见缩短"), "超时且历史未缩短应报失败：${ex.message}")
+            assertEquals(1, server.requests.size, "超时后不得调用 getMessages 复核")
+            assertTrue(server.requests.single().path.endsWith(":compact"))
+        }
+    }
+
+    @Test
+    fun compactSessionGetSessionOperationReadsState() {
+        LedgerTestServer { req ->
+            if (req.method == "GET" && req.path == "/api/v1/sessions/s1/operations/op_abc123") {
+                LedgerTestResponse(
+                    """{"code":0,"msg":"","data":{"operationId":"op_abc123","kind":"compact","state":"succeeded","sessionId":"s1","error":null,"result":{"tokensBefore":160000,"tokensAfter":42000,"compactedCount":19}}}"""
+                )
+            } else {
+                LedgerTestResponse("""{"code":404,"msg":"not found"}""", code = 404)
+            }
+        }.use { server ->
+            val data = Api.getSessionOperation(server.url, "t", "s1", "op_abc123")
+            assertEquals("succeeded", data.optString("state"))
+            assertEquals("op_abc123", data.optString("operationId"))
+            assertEquals(42000L, data.optJSONObject("result")!!.optLong("tokensAfter"))
+            assertEquals(1, server.requests.size)
+            assertEquals("GET", server.requests.single().method)
         }
     }
 }

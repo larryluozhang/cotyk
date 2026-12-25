@@ -713,6 +713,18 @@ class ConnectionManager private constructor(private val appContext: Context) {
                         KpiRecorder.begin("bridge", "turn.state", 0L)
                         dispatchTo(targets) { it.onTurnState(state, err) }
                     }
+                    "operation.updated" -> {
+                        dispatchTo(targets) { it.onOperationUpdated(op) }
+                    }
+                    "context.usage" -> {
+                        val usage = parseContextUsageTokens(op)
+                        if (usage != null) {
+                            dispatchTo(targets) { it.onContextUsage(usage.first, usage.second) }
+                        }
+                    }
+                    "session.status" -> {
+                        dispatchTo(targets) { it.onSessionStatus(op) }
+                    }
                 }
             }
         }

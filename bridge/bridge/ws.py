@@ -176,6 +176,23 @@ class WsHub:
             envelopes.append(env)
         await self._dispatch(session_id, envelopes)
 
+    async def broadcast_session_ops(self, session_id: str,
+                                   ops: list[dict]) -> None:
+        """Operation 基础设施专用：为每个 op 分配持久化 sequence 后走
+        transcript.op 管道（旧协议 v2 由 _send_legacy 包成
+        {"type":"transcript.ops","payload":{"ops":[...]}}）。"""
+        if not ops:
+            return
+        from . import operation_manager
+        seq_ops = []
+        for op in ops:
+            item = dict(op)
+            if "sequence" not in item:
+                item["sequence"] = operation_manager.op_manager.next_sequence(
+                    session_id)
+            seq_ops.append(item)
+        await self.publish_ops(session_id, seq_ops)
+
     async def broadcast_meta(self, session_id: str, meta: dict) -> None:
         agent: dict = {}
         if "phase" in meta:
@@ -276,6 +293,7 @@ async def ws_endpoint(ws: WebSocket):
                 subs.append(sub)
                 await ws.send_text(json.dumps(
                     {"type": "ack", "id": msg.get("id"), "code": 0}))
+                _ensure_native_subscribed(session_id)
                 await _send_reset(ws, session_id)
             elif mtype == "subscribe_v3":
                 session_id = (msg.get("payload") or {}).get("session_id", "")
@@ -308,6 +326,7 @@ async def _handle_subscribe_v3(ws: WebSocket, sub: Sub, session_id: str,
             return
         replay = events
         replay_from = int(after_seq)
+    _ensure_native_subscribed(session_id)
     sub.cursor = log.high_watermark
     sub.live = False  # 回放期间广播只进 outbox（无竞态窗口）
     await ws.send_text(json.dumps(
@@ -369,3 +388,58 @@ async def _send_reset(ws: WebSocket, session_id: str) -> None:
     }
     await ws.send_text(json.dumps({"type": "transcript.reset", "payload": payload},
                                   ensure_ascii=False))
+    await _send_operation_snapshot(ws, session_id)
+
+
+async def _send_operation_snapshot(ws: WebSocket, session_id: str) -> None:
+    """reset 后补发未终结 operation + 最新 session.status/context.usage。
+
+    不改变 transcript.reset 原字段（test_ws_reset_native_busy 硬约束），
+    仅在其后追加一条 transcript.ops（P0 三个新 op 统一走该批帧）。
+    """
+    try:
+        from . import operation_manager
+        snap = operation_manager.op_manager.get_latest_session_snapshot(session_id)
+    except Exception:
+        return
+    ops = list(snap.get("operations") or [])
+    for key in ("status", "usage"):
+        item = snap.get(key)
+        if item is None and key == "usage":
+            try:
+                from . import kimi_native_ws
+                item = kimi_native_ws.get_cached_usage(session_id)
+            except Exception:
+                item = None
+        if item:
+            ops.append(dict(item))
+    if not ops:
+        return
+    try:
+        from . import operation_manager
+        manager = operation_manager.op_manager
+        for op in ops:
+            if "sequence" not in op:
+                op["sequence"] = manager.next_sequence(session_id)
+            elif isinstance(op.get("sequence"), int):
+                # 持久化 session_seq 游标至少推进到已补发序号，避免回退。
+                manager.bump_sequence(session_id, op["sequence"])
+    except Exception:
+        pass
+    try:
+        await ws.send_text(json.dumps(
+            {"type": "transcript.ops", "payload": {"ops": ops}},
+            ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def _ensure_native_subscribed(session_id: str) -> None:
+    try:
+        from . import backend as _b
+        if not _b.is_kimi():
+            return
+        from . import kimi_native_ws
+        kimi_native_ws.ensure_subscribed(session_id)
+    except Exception:
+        pass

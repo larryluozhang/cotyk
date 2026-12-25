@@ -4,6 +4,10 @@ import Foundation
 struct APIError: LocalizedError {
     let httpCode: Int
     let message: String
+    /// 信封业务错误码（HTTP 200 且 code != 0 时为该 code，如 40910/40990/40991；HTTP 错误时为 nil）
+    var code: Int? = nil
+    /// 信封 data（如 40990 携带的 operationId/state），无则为空字典
+    var data: [String: Any]? = nil
 
     var isAuthError: Bool { httpCode == 401 || httpCode == 403 }
 
@@ -54,7 +58,8 @@ enum APIClient {
         let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         if let code0 = obj["code"] as? Int, code0 != 0 {
             let msg = obj["msg"] as? String ?? "服务器返回错误 code=\(code0)"
-            throw APIError(httpCode: 200, message: msg)
+            throw APIError(httpCode: 200, message: msg, code: code0,
+                           data: obj["data"] as? [String: Any])
         }
         return obj["data"] as? [String: Any] ?? [:]
     }
@@ -505,6 +510,17 @@ enum APIClient {
         let req = try request(server: server, token: token,
                               path: "/api/v1/sessions/\(sessionId):\(action)",
                               method: "POST", body: body)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        return try unwrap(data, resp)
+    }
+
+    /// 查询会话 Operation 状态（GET /api/v1/sessions/{sid}/operations/{opId}）；
+    /// 路径在账本代理 /api/v1/sessions 白名单内，返回解包后的 data
+    static func getSessionOperation(server: String, token: String, sessionId: String,
+                                    operationId: String) async throws -> [String: Any] {
+        let req = try request(server: server, token: token,
+                              path: "/api/v1/sessions/\(sessionId)/operations/\(operationId)",
+                              method: "GET", body: nil)
         let (data, resp) = try await URLSession.shared.data(for: req)
         return try unwrap(data, resp)
     }

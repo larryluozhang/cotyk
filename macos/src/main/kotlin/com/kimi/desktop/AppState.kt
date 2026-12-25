@@ -8,6 +8,94 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
+import org.json.JSONObject
+
+data class CompactUiEffect(
+    val compacting: Boolean,
+    val operationId: String?,
+    val notice: String? = null,
+    val isSuccess: Boolean = false,
+    val isError: Boolean = false,
+    val refreshHistory: Boolean = false
+)
+
+private fun compactErrorReason(op: JSONObject, payload: JSONObject?): String {
+    val candidates = listOfNotNull(op.optJSONObject("error"), payload?.optJSONObject("error"))
+    for (err in candidates) {
+        val msg = err.optString("message").ifEmpty { err.optString("msg") }
+        if (msg.isNotBlank()) return msg
+    }
+    val stringErr = op.optString("error", "").takeIf { it.isNotBlank() && it != "null" }
+        ?: payload?.optString("error", "")?.takeIf { it.isNotBlank() && it != "null" }
+    if (stringErr != null) return stringErr
+    return "未知原因"
+}
+
+/**
+ * compact 异步终态纯函数归约：仅在收到明确终态时复位压缩中状态。
+ * 非本 kind（kind 非空且非 compact）或明确不匹配的 operationId 返回 null 表示忽略。
+ */
+fun reduceCompactState(
+    currentCompacting: Boolean,
+    currentOpId: String?,
+    op: JSONObject,
+    sessionId: String = ""
+): CompactUiEffect? {
+    val p = op.optJSONObject("payload") ?: op
+    val kind = (if (p.has("kind")) p else op).optString("kind", "")
+    if (kind.isNotEmpty() && kind != "compact") return null
+    val opSessionId = sequenceOf(
+        p.optString("sessionId", ""),
+        p.optString("session_id", ""),
+        op.optString("sessionId", ""),
+        op.optString("session_id", "")
+    ).firstOrNull { it.isNotEmpty() }.orEmpty()
+    if (sessionId.isNotEmpty() && opSessionId.isNotEmpty() && opSessionId != sessionId) return null
+    val opId = sequenceOf(
+        p.optString("operationId", ""),
+        op.optString("operationId", "")
+    ).firstOrNull { it.isNotEmpty() }.orEmpty()
+    if (opId.isNotEmpty() && !currentOpId.isNullOrEmpty() && opId != currentOpId) return null
+
+    val opState = sequenceOf(
+        p.optString("state", ""),
+        op.optString("state", "")
+    ).firstOrNull { it.isNotEmpty() }.orEmpty()
+    val nextOpId = opId.ifEmpty { currentOpId }
+    return when (opState) {
+        "accepted", "queued", "running" ->
+            CompactUiEffect(compacting = true, operationId = nextOpId)
+        "succeeded" -> {
+            if (!currentCompacting && (currentOpId.isNullOrEmpty() || opId.isEmpty())) return null
+            CompactUiEffect(
+                compacting = false,
+                operationId = null,
+                notice = "✅ 会话历史已压缩",
+                isSuccess = true,
+                refreshHistory = true
+            )
+        }
+        "failed" -> CompactUiEffect(
+            compacting = false,
+            operationId = null,
+            notice = "压缩失败：${compactErrorReason(op, p)}",
+            isError = true
+        )
+        "cancelled" -> CompactUiEffect(
+            compacting = false,
+            operationId = null,
+            notice = "压缩已取消",
+            isError = true
+        )
+        "unknown" -> CompactUiEffect(
+            compacting = false,
+            operationId = null,
+            notice = "压缩结果待确认：请稍后检查会话或重试",
+            isError = true
+        )
+        else -> null
+    }
+}
 
 enum class Screen { Gate, Main, Inbox, Ideas, Plans }
 
@@ -218,6 +306,8 @@ class AppState {
     var busy by mutableStateOf(false)
     /** 本地正执行 /compact 压缩会话历史（进行中在顶部状态条回显「压缩中…」，不另造 UI） */
     var compacting by mutableStateOf(false)
+    /** 当前会话进行中的 compact operationId（用于忽略迟到/串会话的 operation.updated） */
+    var compactOperationId by mutableStateOf<String?>(null)
     /** 最近一次 reconcileHistory 是否应用了变化（busy 轮询据此做 15s→30s 退避） */
     var lastReconcileChanged by mutableStateOf(false)
     var phase by mutableStateOf("")

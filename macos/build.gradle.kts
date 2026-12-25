@@ -9,7 +9,7 @@ plugins {
 }
 
 group = "com.kimi.desktop"
-version = "1.1.31"
+version = "1.1.32"
 
 // 版本号唯一来源是上面的 version；此任务把它写进资源 version.properties，代码从 classpath 读取
 val generateVersionProperties = tasks.register("generateVersionProperties") {

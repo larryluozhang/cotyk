@@ -836,6 +836,63 @@ private suspend fun refreshHistory(state: AppState, sessionId: String, profile: 
     }
 }
 
+private suspend fun applyCompactUiEffect(
+    state: AppState,
+    sessionId: String,
+    effect: CompactUiEffect
+) {
+    if (state.activeSessionId != sessionId) return
+    state.compacting = effect.compacting
+    state.compactOperationId = effect.operationId
+    val notice = effect.notice ?: return
+    if (effect.refreshHistory) {
+        refreshHistory(state, sessionId)
+    }
+    if (state.activeSessionId != sessionId) return
+    if (effect.isError) {
+        state.chatError = notice
+        state.messages.add(ChatMessage("err-compact-" + System.nanoTime(), "error", notice))
+    } else {
+        state.messages.add(ChatMessage("sys-compact-" + System.nanoTime(), "assistant", notice))
+    }
+}
+
+internal suspend fun handleCompactOperationUpdate(
+    state: AppState,
+    sessionId: String,
+    op: JSONObject,
+    @Suppress("UNUSED_PARAMETER") scope: kotlinx.coroutines.CoroutineScope
+) {
+    val effect = reduceCompactState(state.compacting, state.compactOperationId, op, sessionId) ?: return
+    applyCompactUiEffect(state, sessionId, effect)
+}
+
+private fun launchCompactReconcileFallback(
+    state: AppState,
+    sessionId: String,
+    operationId: String,
+    scope: kotlinx.coroutines.CoroutineScope
+) {
+    scope.launch {
+        delay(240_000)
+        if (state.activeSessionId != sessionId || !state.compacting) return@launch
+        if (operationId.isNotEmpty() && !state.compactOperationId.isNullOrEmpty() && state.compactOperationId != operationId) return@launch
+        val data = if (operationId.isNotEmpty()) {
+            runCatching {
+                withContext(Dispatchers.IO) { Api.getSessionOperation(state.server(), state.token(), sessionId, operationId) }
+            }.getOrNull()
+        } else null
+        if (state.activeSessionId != sessionId || !state.compacting) return@launch
+        if (data != null && data.optString("state") in setOf("succeeded", "failed", "cancelled", "unknown")) {
+            handleCompactOperationUpdate(state, sessionId, data, scope)
+        } else {
+            state.compacting = false
+            state.compactOperationId = null
+            state.messages.add(ChatMessage("sys-compact-" + System.nanoTime(), "assistant", "压缩仍在后台执行，请稍后查看"))
+        }
+    }
+}
+
 /**
  * 加载上一页更早历史并前插（reconcileHistory 按时间排序天然兼容，pendingEchoes/queued/active 调和不受影响）。
  * 游标取当前列表首条真实服务端消息 id（跳过 queued-/active- 等本地合成气泡）。
@@ -2340,6 +2397,8 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
         state.chatError = null
         state.contextTokens = -1
         state.maxContextTokens = -1
+        state.compacting = false
+        state.compactOperationId = null
         state.busy = state.activeSession()?.busy ?: false
         state.resetOlderHistory()
         state.steerUnsupportedByBackend = false
@@ -2447,8 +2506,38 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                 state.subagents.onEvent(sessionKey, event)
             }
             override fun onContextUsage(contextTokens: Long, maxContextTokens: Long) {
-                state.contextTokens = contextTokens
+                if (contextTokens > 0) state.contextTokens = contextTokens
                 if (maxContextTokens > 0) state.maxContextTokens = maxContextTokens
+            }
+            override fun onContextUsageEvent(usedTokens: Long?, maxTokens: Long?, isEstimate: Boolean) {
+                if (state.activeSessionId != sessionId) return
+                if (usedTokens != null && usedTokens > 0) state.contextTokens = usedTokens
+                if (maxTokens != null && maxTokens > 0) state.maxContextTokens = maxTokens
+            }
+            override fun onOperationUpdated(op: JSONObject) {
+                if (state.activeSessionId != sessionId) return
+                scope.launch { handleCompactOperationUpdate(state, sessionId, op, scope) }
+            }
+            override fun onSessionStatus(sessionStatus: JSONObject) {
+                if (state.activeSessionId != sessionId) return
+                val p = sessionStatus.optJSONObject("payload") ?: sessionStatus
+                val sid = p.optString("sessionId", "").ifEmpty {
+                    p.optString("session_id", "").ifEmpty { sessionStatus.optString("sessionId", "") }
+                }
+                if (sid.isNotEmpty() && sid != sessionId) return
+                val busyVal: Boolean? = when {
+                    p.has("busy") && !p.isNull("busy") -> p.optBoolean("busy")
+                    sessionStatus.has("busy") && !sessionStatus.isNull("busy") -> sessionStatus.optBoolean("busy")
+                    else -> when ((if (p.has("status")) p else sessionStatus).optString("status", "")) {
+                        "running", "externally_active" -> true
+                        "idle" -> false
+                        else -> null
+                    }
+                }
+                if (busyVal != null) {
+                    state.busy = busyVal
+                    state.setSessionBusy(sessionId, busyVal)
+                }
             }
             // WS 双协议推送的审批/问答事件（v2.7.0）：pending 立即出卡（去重后追加，5s 轮询
             // 随后全量覆盖，同一数据源模型天然一致）；ended 按 interaction_id 移除对应卡片
@@ -2867,7 +2956,7 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
             sessionId = sessionId,
             contextUsage = if (state.contextTokens >= 0) formatContextUsage(state.contextTokens, contextLimit(state)) else null,
             runningStatus = if (state.compacting) {
-                "压缩中…"
+                "正在压缩会话历史…"
             } else if (state.busy || state.pendingEchoes.any { it.sessionId == sessionId && !it.undelivered }) {
                 when {
                     state.pendingEchoes.any { it.sessionId == sessionId && it.queued } -> "排队中…"
@@ -3172,13 +3261,51 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                 "/compact" -> {
                     scope.launch {
                         state.compacting = true
+                        state.compactOperationId = null
                         try {
-                            withContext(Dispatchers.IO) { Api.compactSession(state.server(), state.token(), sessionId) }
-                            AppLog.log("SLASH", "已压缩会话历史 session=${sessionId.take(24)}")
-                            state.messages.add(ChatMessage("sys-" + System.currentTimeMillis(), "assistant", "✅ 会话历史已压缩"))
-                            refreshHistory(state, sessionId)
-                        } catch (e: Throwable) { slashFail(e, "压缩会话") }
-                        finally { state.compacting = false }
+                            val data = withContext(Dispatchers.IO) { Api.compactSession(state.server(), state.token(), sessionId) }
+                            // 等待 HTTP 期间若 WS 终态已先到并复位 compacting=false，直接以 WS 终态为准，避免重复提示/覆盖 operationId
+                            if (state.activeSessionId != sessionId || !state.compacting) return@launch
+                            val operationId = data.optString("operationId", "")
+                            val initialState = data.optString("state", "")
+                            state.compactOperationId = operationId.ifEmpty { null }
+                            when (initialState) {
+                                "succeeded", "failed", "cancelled", "unknown" -> {
+                                    handleCompactOperationUpdate(state, sessionId, data, scope)
+                                }
+                                "" -> if (operationId.isEmpty()) {
+                                    // 兼容旧桥：未返回 operationId/state 时直接按旧成功路径处理
+                                    state.compacting = false
+                                    AppLog.log("SLASH", "旧桥 compact 直接返回成功 session=${sessionId.take(24)}")
+                                    refreshHistory(state, sessionId)
+                                    if (state.activeSessionId == sessionId) {
+                                        state.messages.add(ChatMessage("sys-compact-" + System.nanoTime(), "assistant", "✅ 会话历史已压缩"))
+                                    }
+                                } else {
+                                    launchCompactReconcileFallback(state, sessionId, operationId, scope)
+                                }
+                                else -> {
+                                    // accepted/queued/running：保持 compacting=true 等 WS operation.updated，不提前弹成功
+                                    launchCompactReconcileFallback(state, sessionId, operationId, scope)
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: ApiBusinessException) {
+                            if (e.businessCode == 40990) {
+                                // 转后台继续执行，不是失败；保持压缩中等待 operation.updated
+                                state.compacting = true
+                                state.messages.add(ChatMessage("sys-compact-" + System.nanoTime(), "assistant", e.message ?: "压缩已受理，正在后台执行"))
+                            } else {
+                                state.compacting = false
+                                state.compactOperationId = null
+                                slashFail(e, "压缩会话")
+                            }
+                        } catch (e: Throwable) {
+                            state.compacting = false
+                            state.compactOperationId = null
+                            slashFail(e, "压缩会话")
+                        }
                     }
                     true
                 }

@@ -20,6 +20,10 @@ enum WSEvent {
     /// 或 transcript.ops meta.merge 的 agent.contextTokens/maxContextTokens；
     /// 缺失的字段传 nil，由上层合并保留旧值
     case contextUsage(used: Int?, limit: Int?)
+    /// compact 等异步操作状态更新（transcript.ops 的 operation.updated，字段已平铺合并）
+    case operationUpdated([String: Any])
+    /// 会话运行与能力快照（transcript.ops 的 session.status，字段已平铺合并）
+    case sessionStatus([String: Any])
 }
 
 /**
@@ -207,9 +211,10 @@ final class WSService: NSObject {
                 emitContextUsage(agent)
             }
 
-        case "transcript.ops":
+        case "transcript.ops", "transcript.op":
             guard let p = msg["payload"] as? [String: Any],
-                  let ops = p["ops"] as? [[String: Any]] else { return }
+                  let ops = (p["ops"] as? [[String: Any]]) ?? (p["op"] != nil ? [p] : nil)
+            else { return }
             dispatchOps(ops)
 
         default:
@@ -255,6 +260,34 @@ final class WSService: NSObject {
                 guard let turn = op["turn"] as? [String: Any] else { continue }
                 emit(.turnState(state: turn["state"] as? String ?? "",
                                 error: turn["error"] as? String))
+            case "operation.updated":
+                var merged = op
+                if let p = op["payload"] as? [String: Any] {
+                    for (k, v) in p { merged[k] = v }
+                }
+                emit(.operationUpdated(merged))
+            case "context.usage":
+                let p = (op["payload"] as? [String: Any]) ?? op
+                // usedTokens/maxTokens 可能为 null（NSNull）：读出来是 nil，上层保留旧值不清零
+                let used = (p["usedTokens"] as? NSNumber).flatMap { $0.intValue > 0 ? $0.intValue : nil }
+                let limit = (p["maxTokens"] as? NSNumber).flatMap { $0.intValue > 0 ? $0.intValue : nil }
+                if used != nil || limit != nil {
+                    emit(.contextUsage(used: used, limit: limit))
+                }
+            case "session.status":
+                var merged = op
+                if let p = op["payload"] as? [String: Any] {
+                    for (k, v) in p { merged[k] = v }
+                }
+                emit(.sessionStatus(merged))
+            case "llm.failed":
+                let p = (op["payload"] as? [String: Any]) ?? op
+                var msg = (p["error"] as? String) ?? (p["message"] as? String)
+                if msg == nil, let err = p["error"] as? [String: Any] {
+                    msg = err["message"] as? String
+                }
+                if (msg ?? "").isEmpty { msg = "模型调用失败" }
+                emit(.error(msg ?? "模型调用失败"))
             default:
                 continue
             }

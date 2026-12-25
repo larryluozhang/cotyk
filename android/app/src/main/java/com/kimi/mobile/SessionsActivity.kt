@@ -1026,15 +1026,16 @@ class SessionsActivity : CotykActivity() {
 
     private fun showTargetWorkspacePicker(profile: HostProfile) {
         val list = workspacesByProfile[profile.id].orEmpty()
-        if (list.isEmpty()) {
-            Toast.makeText(this, "该主机没有可用工作区", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val labels = list.map { it.name.ifEmpty { it.root } }.toTypedArray()
+        // 「＋ 新建工作区」入口放列表最上面（更醒目），列表项下移；在主机目录上登记新工作区（POST /api/v1/workspaces）
+        val labels = (listOf("＋ 新建工作区（输入主机目录）…") + list.map { it.name.ifEmpty { it.root } }).toTypedArray()
         AlertDialog.Builder(this)
             .setTitle("${profile.name.ifEmpty { profile.url }} / 选择工作区")
             .setItems(labels) { _, which ->
-                val ws = list[which]
+                if (which == 0) {
+                    showCreateWorkspaceDialog(profile)
+                    return@setItems
+                }
+                val ws = list[which - 1]
                 targetHostId = profile.id
                 targetWorkspaceId = ws.id
                 Prefs.setTargetHostId(this, profile.id)
@@ -1042,6 +1043,52 @@ class SessionsActivity : CotykActivity() {
                 Prefs.setLastWorkspaceId(this, ws.id)
                 refreshNewTarget()
             }
+            .show()
+    }
+
+    /** 新建工作区：输入主机上的目录绝对路径（须已存在）→ 登记后设为新建目标并刷新「新建到」指示器。 */
+    private fun showCreateWorkspaceDialog(profile: HostProfile) {
+        val input = EditText(this)
+        input.hint = "/abs/path/to/project（目录须已存在）"
+        input.setSingleLine(true)
+        AlertDialog.Builder(this)
+            .setTitle("新建工作区 · ${profile.name.ifEmpty { profile.url }}")
+            .setMessage("在主机目录上登记一个工作区；之后在该目录新建的会话自动归入。")
+            .setView(input)
+            .setPositiveButton("登记并设为新建目标") { _, _ ->
+                val path = input.text.toString().trim()
+                if (path.isEmpty() || !path.startsWith("/")) {
+                    Toast.makeText(this, "请输入绝对路径（以 / 开头）", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                Thread {
+                    try {
+                        val ws = Api.createWorkspace(server(profile), token(profile), path)
+                        handler.post {
+                            val old = workspacesByProfile[profile.id].orEmpty()
+                            if (old.none { it.id == ws.id }) workspacesByProfile = workspacesByProfile + (profile.id to (old + ws))
+                            targetHostId = profile.id
+                            targetWorkspaceId = ws.id
+                            Prefs.setTargetHostId(this, profile.id)
+                            Prefs.setTargetWorkspaceId(this, ws.id)
+                            Prefs.setLastWorkspaceId(this, ws.id)
+                            refreshNewTarget()
+                            Toast.makeText(this, "已登记工作区「${ws.name}」", Toast.LENGTH_SHORT).show()
+                        }
+                    } catch (e: ApiException) {
+                        handler.post {
+                            if (Api.isRouteUnsupported(e)) {
+                                Toast.makeText(this, "登记失败：服务端不支持 POST /api/v1/workspaces（桥版本过旧，需 ≥1.7.8）", Toast.LENGTH_LONG).show()
+                            } else {
+                                Toast.makeText(this, "登记失败：${e.message}", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    } catch (e: Exception) {
+                        handler.post { Toast.makeText(this, "登记失败：${e.message}", Toast.LENGTH_LONG).show() }
+                    }
+                }.start()
+            }
+            .setNegativeButton("取消", null)
             .show()
     }
 
@@ -1406,18 +1453,37 @@ class SessionsActivity : CotykActivity() {
         }
         Thread {
             try {
-                // 本机档案的 permission_mode/model 降级为「新建会话默认值」：随建会话 metadata 下发
+                // 本机档案的 permission_mode/model 降级为「新建会话默认值」：随建会话 metadata 下发。
+                // FIX-DEFAULT-MODEL-502（2026-12-20 实证）：本地存的旧默认模型（如 kimi-code/kimi-for-coding）
+                // 若不在该主机 /api/v1/models 可用清单内，硬下发会被桥池策略 400 MODEL_NOT_ALLOWED 拒（代理转 502）。
+                // 此时改为空串=跟随 CLI/桥默认路由，并提示用户，不让新建会话直接失败。
+                val savedModel = Prefs.defaultModel(this@SessionsActivity)
+                var effModel = savedModel
+                if (savedModel.isNotEmpty()) {
+                    try {
+                        val available = Api.listModels(server(host), token(host))
+                            .flatMap { listOf(it.model, it.model.substringAfter(":", it.model)) }
+                            .toSet()
+                        val bare = savedModel.substringAfter("/", savedModel)
+                        if (savedModel !in available && bare !in available) {
+                            effModel = ""
+                            android.util.Log.i("MODEL", "默认模型 '$savedModel' 不在本机可用清单，新建会话改跟随默认")
+                        }
+                    } catch (_: Exception) {
+                        // 拉取模型清单失败不阻塞建会话，按原值尝试
+                    }
+                }
                 val s = Api.createSession(
                     server(host), token(host), ws,
                     permissionMode = Prefs.defaultPermissionMode(this@SessionsActivity),
-                    model = Prefs.defaultModel(this@SessionsActivity)
+                    model = effModel
                 )
                 handler.post {
                     val intent = Intent(this, ChatActivity::class.java)
                     intent.putExtra(ChatActivity.EXTRA_SESSION_ID, s.id)
                     intent.putExtra(ChatActivity.EXTRA_SESSION_TITLE, s.title)
                     intent.putExtra(ChatActivity.EXTRA_SERVER_PERMISSION_MODE, Prefs.defaultPermissionMode(this@SessionsActivity))
-                    intent.putExtra(ChatActivity.EXTRA_SERVER_MODEL, Prefs.defaultModel(this@SessionsActivity))
+                    intent.putExtra(ChatActivity.EXTRA_SERVER_MODEL, effModel)
                     startActivity(intent)
                 }
             } catch (e: ApiException) {
