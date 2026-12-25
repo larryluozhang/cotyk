@@ -22,8 +22,8 @@ android {
         applicationId = "com.kimi.mobile"
         minSdk = 26
         targetSdk = 34
-        versionCode = 79
-        versionName = "1.1.36"
+        versionCode = 81
+        versionName = "1.1.38"
     }
 
     buildFeatures {

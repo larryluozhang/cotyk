@@ -1,6 +1,9 @@
 # 版本记录
 
-## 1.1.31 (2026-12-21)
+## 1.1.33 (2026-12-26)
+- **`/compact` 异步真实终态与上下文 token 实时推送（COMPACT-P0，依赖桥 ≥1.7.23）**：`/compact` 改为异步受理（`async: true` 立即返回 `operationId`），按 `operationId` 跟踪 WS `operation.updated` 终态（`succeeded` 才提示成功并刷新历史；`failed`/`cancelled`/`unknown` 如实展示服务端 `error.message`；240s 未终结自动走 `GET /api/v1/sessions/{sid}/operations/{id}` REST 对账兜底），不再凭 HTTP 200 或历史条数判成功。`40990` 转后台继续跟踪不报假失败；`40910`/`40911`/`40912`/`40913`/`40991`/`40992` 按业务码精确提示（空历史不再假成功，SDK 会话如实提示不支持）。
+- **上下文 token 实时更新**：接入新 `context.usage`（`usedTokens`/`maxTokens` 为 null 时不清零已有显示）与 `session.status` op，同时保留原 `meta.merge` 解析路径兼容旧桥。桌面版本由未发布的 1.1.31/1.1.32 顺延至 `1.1.33`，三端桌面（macOS/Windows）同步升级。
+- **视觉与测试**：新增 `CompactOperationTest.kt` 8 用例、更新 `CompactTimeoutTest.kt`；零颜色/渐变/表面层级令牌改动（§10 检查通过）。
 - **预算耗尽阻塞任务支持在界面手动重派（BUDGET-AMENDMENT）**：账本 v0.12.14 起对 `attempts_exhausted` / `dispatch_budget_exhausted` / `reworks_exhausted` 类阻塞强制要求 `budget_amendment=true` 且追加理由 ≥10 字，旧客户端重派弹窗只传 `action`/`note` 导致 409 无法重派。现重派弹窗识别预算耗尽原因，展示说明并提供必填「预算追加理由」（<10 字禁用确认钮），随请求发送 `budget_amendment` / `amend_reason`；普通阻塞/接管行为不变。
 - **对话消息顺序兜底（FIX-HOOK-RESULT-USER-ECHO）**：`Api.stripHookResultPrefix` 在 turns 与 canonical `/messages` 两条读径剥离开头的 `<hook_result>…</hook_result>`（配合桥 ≥1.7.16），避免旧桥/原生透传时 hook 注入包裹用户 prompt 导致本地回显无法确认、滞留列表尾部。
 - **测试**：`LedgerApiTest` +1（预算追加字段透传与普通阻塞隔离）、`LedgerUiTest` +1（预算理由必填与提交）、`ActiveSystemPromptTest` +1（hook 前缀剥离与回显确认排序）；定向测试通过。

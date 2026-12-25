@@ -67,15 +67,16 @@ fi
 [ -z "$NOTES" ] && NOTES="（无 notes，见 CHANGELOG）"
 
 # ---------- ④ 组装 android 段（读-改-写） ----------
-TMP_JSON="$(mktemp)"
-if ! gh release download "$TAG" --repo "$REPO" -p latest.json --clobber -D "$(dirname "$TMP_JSON")" 2>/dev/null \
-   && ! curl -sL -x http://127.0.0.1:7890 \
-        "https://github.com/$REPO/releases/download/$TAG/latest.json" -o "$TMP_JSON" 2>/dev/null; then
-  echo "❌ 拉取远端 latest.json 失败（gh/curl 均不可达），中止。"
-  rm -f "$TMP_JSON"; exit 1
+TMP_DIR_JSON="$(mktemp -d)"
+TMP_JSON="$TMP_DIR_JSON/latest.json"
+if ! timeout 15 gh release download "$TAG" --repo "$REPO" -p latest.json --clobber -D "$TMP_DIR_JSON" 2>/dev/null; then
+  curl -sL --max-time 15 -x http://127.0.0.1:7890 \
+       "https://github.com/$REPO/releases/download/$TAG/latest.json" -o "$TMP_JSON" 2>/dev/null
 fi
-# gh 成功时文件名为 latest.json 在 tmpdir；mv 到 TMP_JSON 统一路径
-[ -f "$(dirname "$TMP_JSON")/latest.json" ] && mv "$(dirname "$TMP_JSON")/latest.json" "$TMP_JSON"
+if [ ! -s "$TMP_JSON" ]; then
+  echo "❌ 拉取远端 latest.json 失败（gh/curl 均不可达），中止。"
+  rm -rf "$TMP_DIR_JSON"; exit 1
+fi
 
 python3 - "$TMP_JSON" "$LOCAL_NAME" "$LOCAL_CODE" "$APK_BASE" "$SHA" "$NOTES" <<'PYEOF'
 import json, sys
@@ -111,6 +112,7 @@ if [ "$DRY_RUN" = "1" ]; then
   python3 -c "import json;print(json.dumps(json.load(open('$TMP_JSON'))['android'],ensure_ascii=False,indent=2))"
   rm -f "$TMP_JSON"
   echo "DRY-RUN 结束（未上传任何内容）"
+  rm -rf "$TMP_DIR_JSON"
   exit 0
 fi
 
@@ -129,20 +131,21 @@ gh release upload "$TAG" --repo "$REPO" "$STAGE/$APK_NAMED" --clobber || { echo 
 
 echo "== ④ 上传 latest.json（读-改-写，只动 android 段） =="
 gh release upload "$TAG" --repo "$REPO" "$STAGE/latest.json" --clobber || { echo "❌ 上传 latest.json 失败"; rm -rf "$STAGE"; rm -f "$TMP_JSON"; exit 1; }
-rm -rf "$STAGE"
-rm -f "$TMP_JSON"
+rm -rf "$STAGE" "$TMP_DIR_JSON"
 
 # ---------- ⑤ 发布后校验 ----------
 echo "== ⑤ 发布后校验 =="
 sleep 2
-VERIFY="$(mktemp)"
-if ! gh release download "$TAG" --repo "$REPO" -p latest.json --clobber -D "$(dirname "$VERIFY")" 2>/dev/null \
-   && ! curl -sL -x http://127.0.0.1:7890 \
-        "https://github.com/$REPO/releases/download/$TAG/latest.json" -o "$VERIFY" 2>/dev/null; then
-  echo "❌ 校验下载失败，无法确认（请人工核查）"
-  rm -f "$VERIFY"; exit 1
+VERIFY_DIR="$(mktemp -d)"
+VERIFY="$VERIFY_DIR/latest.json"
+if ! timeout 15 gh release download "$TAG" --repo "$REPO" -p latest.json --clobber -D "$VERIFY_DIR" 2>/dev/null; then
+  curl -sL --max-time 15 -x http://127.0.0.1:7890 \
+       "https://github.com/$REPO/releases/download/$TAG/latest.json" -o "$VERIFY" 2>/dev/null
 fi
-[ -f "$(dirname "$VERIFY")/latest.json" ] && mv "$(dirname "$VERIFY")/latest.json" "$VERIFY"
+if [ ! -s "$VERIFY" ]; then
+  echo "❌ 校验下载失败，无法确认（请人工核查）"
+  rm -rf "$VERIFY_DIR"; exit 1
+fi
 
 VER_CODE=$(python3 -c "import json;print(json.load(open('$VERIFY'))['android']['version_code'])" 2>/dev/null)
 VER_SHA=$(python3 -c "import json;print(json.load(open('$VERIFY'))['android']['sha256'])" 2>/dev/null)
