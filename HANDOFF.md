@@ -23,7 +23,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 组件 | 独立开发仓 | 本机位置 | 部署机 | 当前版本 |
 |---|---|---|---|---|
 | 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.22**（`135c75c`，已部署 146 并重启 inbox；model-pool 未指定 runner 时零能力行模型不再被误滤） |
-| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（uvicorn :9102） | 本机 launchd `com.cherrot.kimi-bridge`（**v1.7.21** 已重启生效）；146 `/mnt/存储/cotyk-bridge` 三服务 `kimi-bridge`/`claude-bridge`/`codex-bridge`（**v1.7.21** 已重启）；零刻 `C:\Users\15689\cotyk-bridge`（v1.7.7，计划任务 `cotyk-bridge-kimi` + 5min 看门狗 `CotykBridgeWatchdog`） | 本机/146 **v1.7.21**（`b1c84d6`）；`/api/v1/version` 实测生效 |
+| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（uvicorn :9102） | 本机 launchd `com.cherrot.kimi-bridge`（**v1.7.25** 已重启生效，修 1.7.24 NameError）；146 `/mnt/存储/cotyk-bridge` 三服务 `kimi-bridge`/`claude-bridge`/`codex-bridge`（**v1.7.21**）；零刻 `C:\Users\15689\cotyk-bridge`（v1.7.7，计划任务 `cotyk-bridge-kimi` + 5min 看门狗 `CotykBridgeWatchdog`） | 本机 **v1.7.25**（`072b362`）；146 仍 v1.7.21（`b1c84d6`） |
 | 客户端 桌面 | 同一仓 `kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop` | 用户 Mac 装机 | **v1.1.31**（`09a1787`，代码已推 origin 未发 DMG；修预算耗尽重派 409 + hook_result 排序兜底）；装机运行 1.1.30 |
 | 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.36(79)**（`3e67221`，已发 APK；修新建会话默认模型 502+入口置顶） |
 | 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.22** / bridge **1.7.21** / macos **1.1.31**） |
@@ -40,7 +40,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **计划 `plan-compact-p0-20261225`（Rev3 加固，`mac:codex`，`merged` 链）**：`4e64e89b` W1 merged（`fec2b29`）→ `5c39ab19` W2A merged（`cf65768`）→ `a2bf79ff` W2B **已 merged**（`f47de5e`，桥 pyproject **1.7.24**：Claude 原长驻单 reader `/compact` + Codex `contextCompaction` 终态）→ **W3 三端已并行 running**：`99b650bc` 桌面（1.1.32）/`d0f6c869` 安卓/`118c1c76` iOS（精确协议样例已 steer 三端）。**本机运行中的 9100/9101/9102 桥进程仍是 1.7.21 旧代码**（重启前须确认无 running compact/工人 turn；当前主控会话 `session_818fd583` 在 9102 上显示 busy、底层 turn 在 58627，重启 9102 会断当轮流式回显，宜在无 running 时或后台延时执行）。审批 token 从 `:9300/api/v1/inbox` 的 `items[].approval_token`/`g15_token` 取（DB 里明文常被清），调 `POST /api/v1/approve`。
+- **计划 `plan-compact-p0-20261225`（Rev3 加固，`mac:codex`，`merged` 链）**：`4e64e89b` W1 merged（`fec2b29`）→ `5c39ab19` W2A merged（`cf65768`）→ `a2bf79ff` W2B **已 merged**（`f47de5e`，桥 pyproject **1.7.24**：Claude 原长驻单 reader `/compact` + Codex `contextCompaction` 终态）→ **W3 三端已并行 running**：`99b650bc` 桌面（1.1.32）/`d0f6c869` 安卓/`118c1c76` iOS（精确协议样例已 steer 三端）。**本机 9102 已升 v1.7.25**（12-26 05:36 重启生效，修 1.7.24 NameError 崩溃）；**9100/9101 仍是 1.7.21 旧代码**（重启前须确认无 running compact/工人 turn；当前主控会话 `session_818fd583` 在 9102 上显示 busy、底层 turn 在 58627，重启 9102 会断当轮流式回显，宜在无 running 时或后台延时执行）。审批 token 从 `:9300/api/v1/inbox` 的 `items[].approval_token`/`g15_token` 取（DB 里明文常被清），调 `POST /api/v1/approve`。
 - **stale draft（12-07/08，先判关单或重派；compact 两条与本计划重叠）**：`8476531d`；`d87656c7`/`c8d2d61e`；`2f178437`；`abc7939d`；`bc4fbc70`。
 
 ## 4. 已知问题 / 下一步（按优先级）
