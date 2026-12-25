@@ -79,9 +79,9 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 ## 7. 常见陷阱（只写 cotyk 专属、反复踩的）
 
 - **重启 `com.cherrot.kimi-web`（58627）= 重启当前主控会话宿主**：须延时后台执行（别在工具中途杀自己进程），重启后实测 `/api/v1/meta` 的 `server_version` 与 PID。
-- **合同 `gates` 必须是数组** `["G0","G1"]`（写字符串会逐字符判 `unknown_gate` 转 blocked）；解除后 `Ledger.transition_task(tid,"pending",...)` 需 `L.conn.commit()` 并清 `blocked_reason`。
-- **codex 工人挂起查网关 `auto:codex`**：12-25 起 `auto:codex` 首选的 modelscope/qiniu/nvidia 上游超时 300s 致 turn 挂死，已改 unwalled-api（146 容器 profile_id=16 `profile_models`）把 `custom/k3.2-flash`（id 1549）设 priority=1 首选（实时读表免重启，2.4s 通）。
-- **桥查队列必须带 `?status=queued`**（不带接口硬编码回空！）；重启主控 `com.cherrot.kimi-web`（58627）或 codex 工人桥 9101 前先看 §3 在跑任务。
+- 合同 `gates` 必须数组 `["G0","G1"]`；解除 blocked 用 `transition_task` 后 commit 并清 `blocked_reason`。
+- codex 挂死多因 `auto:codex` 网关上游超时；已将 unwalled-api（146 profile 16）首选改为 `k3.2-flash`。
+- 桥查队列必须带 `?status=queued`；重启 `kimi-web` 或 9101 前先看在跑任务。
 
 - 登 146 一律 `ssh 146`；主机名 **`deck` 指 Steam Deck**（`ssh daiker` 192.168.2.130 / `ssh deck` 100.98.174.38），别混到 146。
 - 客户端与桥的「worktree」是两套东西：Kimi Code 自带 `~/.kimi-code/worktrees/<encodeWorkDirKey(repo)>/`（会话级，managed）；桥的 `$CLAUDE_BRIDGE_WORKTREE_DIR/worktrees/<wsid>`（本机默认 `~/.claude-bridge/worktrees/<wsid>`，任务级，分支 `bridge/<wsid>`）。
