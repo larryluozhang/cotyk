@@ -79,11 +79,11 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 ## 7. 常见陷阱（只写 cotyk 专属、反复踩的）
 
 - **重启 `com.cherrot.kimi-web`（58627）= 重启当前主控会话宿主**：须延时后台执行（别在工具中途杀自己进程），重启后实测 `/api/v1/meta` 的 `server_version` 与 PID。
-- **合同 `gates` 必须是 JSON 数组**（如 `["G0","G1"]`），写字符串 `"G0,G1"` 会被逐字符判 `unknown_gate` 转 blocked。解除 `unknown_gate` blocked：先改合同，再用 `Ledger.transition_task(tid,"pending",...)`（随后清 `blocked_reason`），调度器会自动复用原会话/worktree 重派收尾。修订在途合同用 `json.dumps(c,ensure_ascii=False,sort_keys=True)` 算 `contract_hash` + `register_contract` + `write_event`。
+- **合同 `gates` 必须是 JSON 数组**（`["G0","G1"]`），写字符串会被逐字符判 `unknown_gate` 转 blocked。解除：`Ledger.transition_task(tid,"pending",...)` 后 `L.conn.commit()` 并清 `blocked_reason`，调度器复用原 worktree 重派。改在途合同须同步 `contract_hash`（`json.dumps(c,ensure_ascii=False,sort_keys=True)`）+ `register_contract` + `write_event`。
 
-- 146 上旧入口 `deck`（命令）已废弃，登 146 一律 `ssh 146`；注意 **「deck」作主机名指 Steam Deck**（`ssh daiker` 局域网 192.168.2.130 / `ssh deck` Tailscale 100.98.174.38，用户 `deck`），磁盘/服务问题别混到 146。
+- 登 146 一律 `ssh 146`；主机名 **`deck` 指 Steam Deck**（`ssh daiker` 192.168.2.130 / `ssh deck` 100.98.174.38），别混到 146。
 - 客户端与桥的「worktree」是两套东西：Kimi Code 自带 `~/.kimi-code/worktrees/<encodeWorkDirKey(repo)>/`（会话级，managed）；桥的 `$CLAUDE_BRIDGE_WORKTREE_DIR/worktrees/<wsid>`（本机默认 `~/.claude-bridge/worktrees/<wsid>`，任务级，分支 `bridge/<wsid>`）。
-- **合同严禁写 `push origin main`**（12-21 事故）：工人 ff 直推会绕过 G0/G1/S0/G1.5/G15 全部门禁，`merge_requests` 零行而任务停 `blocked`。交付留在 `bridge/<wsid>` 分支；中央仓已有 `pre-receive` 拦截，放行只认 `-o cotyk-merge-gate`（merge_gate 专用）或人工 `-o cotyk-allow-main=<reason>`。**服务端钩子不继承客户端环境变量**，只能用 push option 传标记；且两仓须 `receive.advertisePushOptions=true`，否则 option 被静默丢弃。
+- **合同严禁写 `push origin main`**（绕过全部门禁直推）。交付留 `bridge/<wsid>` 分支；中央仓 `pre-receive` 只认 push option `-o cotyk-merge-gate`（merge_gate）或 `-o cotyk-allow-main=<理由>`（人工，**钩子不继承客户端环境变量**，两仓须 `receive.advertisePushOptions=true`）。
 - 伞仓 `ledger/` `bridge/` 是只读快照，别直接改；改独立仓再重新同步（脚本见 `scripts/SNAPSHOT-SYNC.txt`）。
 
 ---
