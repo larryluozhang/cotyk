@@ -40,7 +40,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **计划 `plan-compact-p0-20261225`（Rev3 gates 修正，`mac:codex`，`merged` 链）**：`4e64e89b` W1 **已 merged**（`fec2b29`，pyproject=1.7.22，桥运行进程未重启）→ `5c39ab19` W2A **running**（20:46 起，基线 `fec2b29`）→ `a2bf79ff` W2B → 并行 `99b650bc`/`d0f6c869`/`118c1c76`（桌面/安卓/iOS）。规格书 `docs/20261225-compact-context-architecture-spec.md`。要点：版本改 `pyproject.toml`（无 `VERSION`）；业务码 40910 空/40911 不支持/40912 忙/40913 占用/40990 转后台/40991 失败取消/40992 unknown（HTTP 200）；WS 终态看 `item.kind=="compaction"`+`notice`（2s 窗口找 error）+wire。合并后需无 running 任务时重启桥生效。所有 MR 因改 `pyproject.toml` 必被 G1.5 判 high 进批2，主控按 `g15_delegated_approve`（附 diff_text）批。
+- **计划 `plan-compact-p0-20261225`（Rev3 加固，`mac:codex`，`merged` 链）**：`4e64e89b` W1 已 merged（`fec2b29`）→ `5c39ab19` W2A **已 merged**（`cf65768`，pyproject=1.7.23，原生 WS 订阅+context.usage/meta.merge 双推+compact 真实终态；桥进程未重启）→ `a2bf79ff` W2B **running**（22:00 起，基线 `cf65768`，单 reader 红线+`-k clc` 专属测试已 steer）→ 并行 `99b650bc`/`d0f6c869`/`118c1c76`（桌面/安卓/iOS）。要点：版本改 `pyproject.toml`；业务码 40910/40911/40912/40913/40990/40991/40992（HTTP 200）。合并后需无 running 任务时重启桥生效。所有 MR 必被 G1.5 判 high 进批2，主控按 `g15_delegated_approve`（附 diff_text）代审。
 - **stale draft（12-07/08，先判关单或重派；compact 两条与本计划重叠）**：`8476531d`；`d87656c7`/`c8d2d61e`；`2f178437`；`abc7939d`；`bc4fbc70`。
 
 ## 4. 已知问题 / 下一步（按优先级）
