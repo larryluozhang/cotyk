@@ -22,8 +22,8 @@ import kotlin.system.exitProcess
 object AppUpdater {
     private const val MANIFEST_URL =
         "https://github.com/larryluozhang/cotyk/releases/download/app-latest/latest.json"
-    private const val INSTALLED_APP = "/Applications/Kimi Mobile.app"
-    private const val APP_NAME = "Kimi Mobile"
+    private const val BUNDLE_ID = "com.kimi.desktop"
+    private const val LEGACY_INSTALLED_APP = "/Applications/Kimi Mobile.app"
     private const val AUTO_CHECK_INTERVAL_MS = 24L * 3600 * 1000
 
     /** GitHub 直连超时/失败时的镜像回退（按序尝试）；下载完整性由 SHA-256 校验保证，不信任镜像内容 */
@@ -319,37 +319,87 @@ object AppUpdater {
         if (isWindows) installWindowsAndRelaunch(pkgFile) else installMacAndRelaunch(pkgFile)
     }
 
+    /** POSIX 单引号字面量转义（' → '\''），路径含空格/双引号/$ 均不展开 */
+    internal fun shQuote(raw: String): String = "'" + raw.replace("'", "'\\''") + "'"
+
     /**
-     * 写临时 bash 脚本并脱离本进程启动：等本进程退出 → 挂载 DMG → 替换 /Applications/Kimi Mobile.app →
+     * 生成 macOS 安装脚本：
+     * - 目标路径取 DMG 内实际 .app 包名（不再写死旧名 Kimi Mobile.app）；
+     * - 先把新包完整拷进 /Applications 下的独立暂存目录（干净目录，杜绝往旧 Contents/app 合并残留旧 jar），
+     *   校验 Info.plist 后再把旧包 mv 到暂存目录备份、新包 mv 就位；任一步失败回滚旧包，旧包不裸删；
+     * - 成功后清理备份与旧名残留（/Applications/Kimi Mobile.app），用 open 完整路径重新拉起。
+     */
+    internal fun buildMacInstallScript(
+        dmgFile: File,
+        pid: Long,
+        legacyAppPath: String = LEGACY_INSTALLED_APP
+    ): String {
+        val dmgQ = shQuote(dmgFile.absolutePath)
+        val legacyQ = shQuote(legacyAppPath)
+        val dlgDmg = dmgFile.absolutePath.replace("\\", "\\\\").replace("\"", "\\\"")
+        return """
+            |#!/bin/bash
+            |exec >> "${'$'}HOME/.kimi-mobile/update.log" 2>&1
+            |echo "== ${'$'}(date) 开始安装 ${dmgFile.absolutePath} =="
+            |MNT=""
+            |STAGE_DIR=""
+            |cleanup_mount() {
+            |  if [ -n "${'$'}MNT" ] && [ -d "${'$'}MNT" ]; then
+            |    hdiutil detach "${'$'}MNT" -quiet || hdiutil detach "${'$'}MNT" -force -quiet
+            |    rm -rf "${'$'}MNT"
+            |    MNT=""
+            |  fi
+            |}
+            |fail() {
+            |  echo "== ${'$'}(date) 安装失败：${'$'}1 =="
+            |  cleanup_mount
+            |  [ -n "${'$'}STAGE_DIR" ] && [ -d "${'$'}STAGE_DIR" ] && rm -rf "${'$'}STAGE_DIR"
+            |  osascript -e "display dialog \"COTYK 更新失败：${'$'}1\\n安装包已保留在：$dlgDmg\" buttons {\"确定\"} default button 1" >/dev/null 2>&1
+            |  exit 1
+            |}
+            |while kill -0 $pid 2>/dev/null; do sleep 0.5; done
+            |MNT="${'$'}(mktemp -d /tmp/kimi-update-mount.XXXXXX)" || fail "创建挂载点失败"
+            |hdiutil attach -nobrowse -mountpoint "${'$'}MNT" $dmgQ || fail "挂载 DMG 失败"
+            |SRC_APP="${'$'}(find "${'$'}MNT" -maxdepth 1 -name '*.app' -print -quit)"
+            |[ -n "${'$'}SRC_APP" ] || fail "DMG 内未找到 .app"
+            |APP_NAME="${'$'}(basename "${'$'}SRC_APP")"
+            |TARGET_APP="/Applications/${'$'}APP_NAME"
+            |STAGE_DIR="${'$'}(mktemp -d /Applications/.cotyk-stage.XXXXXX)" || fail "无法在 /Applications 创建暂存目录（权限不足？）"
+            |NEW_APP="${'$'}STAGE_DIR/${'$'}APP_NAME"
+            |cp -R "${'$'}SRC_APP" "${'$'}NEW_APP" || fail "拷贝新版本失败（权限不足？）"
+            |[ -f "${'$'}NEW_APP/Contents/Info.plist" ] || fail "新版本包结构不完整"
+            |cleanup_mount
+            |BACKUP_APP=""
+            |if [ -e "${'$'}TARGET_APP" ]; then
+            |  BACKUP_APP="${'$'}STAGE_DIR/.previous.app"
+            |  mv "${'$'}TARGET_APP" "${'$'}BACKUP_APP" || fail "移出旧版本失败（权限不足？）"
+            |fi
+            |if ! mv "${'$'}NEW_APP" "${'$'}TARGET_APP"; then
+            |  [ -n "${'$'}BACKUP_APP" ] && mv "${'$'}BACKUP_APP" "${'$'}TARGET_APP"
+            |  fail "替换应用失败（已回滚旧版本）"
+            |fi
+            |rm -rf "${'$'}STAGE_DIR"
+            |LEGACY_APP=$legacyQ
+            |if [ "${'$'}LEGACY_APP" != "${'$'}TARGET_APP" ] && [ -d "${'$'}LEGACY_APP" ]; then
+            |  rm -rf "${'$'}LEGACY_APP"
+            |fi
+            |rm -f $dmgQ
+            |open "${'$'}TARGET_APP" || open -b $BUNDLE_ID || fail "重装后启动失败，请手动打开 ${'$'}TARGET_APP"
+            |echo "== ${'$'}(date) 安装完成 target=${'$'}TARGET_APP =="
+            |
+        """.trimMargin()
+    }
+
+    /**
+     * 写临时 bash 脚本并脱离本进程启动：等本进程退出 → 挂载 DMG → 暂存拷贝并原子替换 /Applications/<DMG包名>.app →
      * 卸载 → 重新打开；随后本进程立即退出。脚本输出落 ~/.kimi-mobile/update.log 便于排查。
-     * 任一步失败：弹系统对话框告知并保留 DMG（此前失败静默且删除安装包，用户无从排查）。
+     * 任一步失败：弹系统对话框告知并保留 DMG 与旧安装包。
      */
     fun installMacAndRelaunch(dmgFile: File) {
         val pid = ProcessHandle.current().pid()
         val script = File.createTempFile("kimi-update-install-", ".sh")
-        script.writeText(
-            """
-            |#!/bin/bash
-            |exec >> "${'$'}HOME/.kimi-mobile/update.log" 2>&1
-            |echo "== ${'$'}(date) 开始安装 ${dmgFile.absolutePath} =="
-            |fail() {
-            |  echo "== ${'$'}(date) 安装失败：${'$'}1 =="
-            |  osascript -e "display dialog \"COTYK 更新失败：${'$'}1\\n安装包已保留在：${dmgFile.absolutePath}\" buttons {\"确定\"} default button 1" >/dev/null 2>&1
-            |  exit 1
-            |}
-            |while kill -0 $pid 2>/dev/null; do sleep 0.5; done
-            |MNT="${'$'}(mktemp -d /tmp/kimi-update-mount.XXXXXX)"
-            |hdiutil attach -nobrowse -mountpoint "${'$'}MNT" "${dmgFile.absolutePath}" || fail "挂载 DMG 失败"
-            |rm -rf "$INSTALLED_APP" || fail "删除旧版本失败（权限不足？）"
-            |cp -R "${'$'}MNT"/*.app /Applications/ || fail "拷贝到 /Applications 失败（权限不足？）"
-            |hdiutil detach "${'$'}MNT" -quiet || hdiutil detach "${'$'}MNT" -force -quiet
-            |rm -rf "${'$'}MNT"
-            |rm -f "${dmgFile.absolutePath}"
-            |open -a "$APP_NAME" || fail "重装后启动失败，请手动打开 /Applications/Kimi Mobile.app"
-            |echo "== ${'$'}(date) 安装完成 =="
-            |
-            """.trimMargin()
-        )
+        script.writeText(buildMacInstallScript(dmgFile, pid))
+        script.setExecutable(true)
         AppLog.log("UPDATE", "启动安装脚本 ${script.absolutePath}，本进程 $pid 即将退出")
         ProcessBuilder("/bin/bash", script.absolutePath).start()
         exitProcess(0)
