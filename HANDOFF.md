@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-25 15:30 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-25 17:32 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -28,6 +28,8 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.36(79)**（`3e67221`，已发 APK；修新建会话默认模型 502+入口置顶） |
 | 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.22** / bridge **1.7.21** / macos **1.1.31**） |
 
+**本机 Kimi Code CLI**：`~/.kimi-code/bin/kimi` 已升至 **2.11.0**（2.9.0 备份 `kimi.bak-toptype-2.9.0`）；58627 由 launchd `com.cherrot.kimi-web` 托管，重启后生效。
+
 **其他仓索引**：正源 `~/kimi-desktop`、`~/kimi-mobile-app`、`~/kimi-ios`、`~/cotyk-bridge`；服务端部署正源在 **146** `~/task-ledger`；联邦目录 `~/cotyk-registry`（:9400）。伞仓 `macos|android|ios` 仅只读快照。
 
 ## 2. 架构一句话
@@ -38,7 +40,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **计划 `plan-compact-p0-20261225` Rev1（已批准启动，6 任务，`mac:codex`，严格 `merged` 依赖）**：`4e64e89b` W1 桥 Operation/API/WS（已派单）→ `5c39ab19` W2A Kimi native WS+wire → `a2bf79ff` W2B Claude 长驻+Codex → 三端并行 `99b650bc`(桌面)/`d0f6c869`(安卓)/`118c1c76`(iOS)。规格书 `docs/20261225-compact-context-architecture-spec.md`。**注意：各任务要求不得自动重启生产桥，合并后需人工 `cd ~/cotyk-bridge && git pull` + `launchctl kickstart -k gui/$(id -u)/com.cherrot.{claude,codex,kimi}-bridge` 才生效**（本机 9100/9101/9102 的 WorkingDirectory 都是 `~/cotyk-bridge`，而 merge_gate 合并的也是该目录）。
+- **计划 `plan-compact-p0-20261225`（Rev2 合同，`mac:codex`，`merged` 链）**：`4e64e89b` W1(running) → `5c39ab19` W2A → `a2bf79ff` W2B → 并行 `99b650bc`/`d0f6c869`/`118c1c76`（桌面/安卓/iOS）。规格书 `docs/20261225-compact-context-architecture-spec.md`。要点：版本改 `pyproject.toml`（无 `VERSION`）；业务码 40910 空/40911 不支持/40912 忙/40913 占用/40990 转后台/40991 失败取消/40992 unknown（HTTP 200）；WS 终态看 `item.kind=="compaction"`+`notice`（2s 窗口找 error）+wire。合并后需人工重启桥生效，有 running 任务时勿重启 9101。
 - **stale draft（12-07/08，先判关单或重派；compact 两条与本计划重叠）**：`8476531d`；`d87656c7`/`c8d2d61e`；`2f178437`；`abc7939d`；`bc4fbc70`。
 
 ## 4. 已知问题 / 下一步（按优先级）
@@ -52,8 +54,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
 | 3e | 账本 `BridgeClient.send_prompt` 未把合同 `model` 传给桥（仅校验额度，resume 时丢模型）；mac codex 周末/夜间曾盲发已下线 `auto:146codex` | 桥侧已修 v1.7.13 并重启 9101；**账本 `send_prompt` 丢 model 待修** | `task-ledger/ledger/bridge_client.py:73` |
 | 3c | 桥重启致孤儿 turn 静默中断（如 9557653c 在 06:35 随 9102 重启断流）：重启后内存 busy 丢失，无失败提示 | 待修：启动时扫描中断 turn 并补发 `turn.upsert failed`/审计事件。桌面 `WsClient.kt:797-806` 已处理 `llm.failed`/`turn.upsert`；**Android/iOS 的 WsClient 未处理 `llm.failed` op** | `bridge/kimi_sdk_backend.py`；`kimi-mobile-app/WsClient.kt`、`kimi-ios/WSService.swift` |
-| 3h | **`/compact` 假成功、失败不透传**（根因详见规格书） | **P0 已派工**（`plan-compact-p0-20261225`，`4e64e89b`/`5c39ab19`/`a2bf79ff` + Wave3 三端） | `docs/20261225-compact-context-architecture-spec.md` |
-| 3i | **上下文 token 提示时有时无**（连桥不推 Kimi `contextTokens`、REST 恒 0） | **P0 已派工**（同计划 W2A `5c39ab19` 桥推 `meta.merge` 旧端免升级可见 + Wave3 三端解析新 op） | 同 3h 规格书 |
+| 3h/3i | **`/compact` 假成功失败不透传 + 上下文 token 提示时有时无** | **P0 派工中（Rev2 合同）**（`plan-compact-p0-20261225`：W1 `4e64e89b`、W2A `5c39ab19` 桥推 `meta.merge` 旧端免升级可见、W2B `a2bf79ff` + W3 三端） | `docs/20261225-compact-context-architecture-spec.md` |
 | 5 | 伞仓 `ledger/` `bridge/` 快照与此同版（v0.12.22 / 1.7.21） | 已同步（`39b87d86` + `05c85ab2`） | `~/cotyk/scripts/SNAPSHOT-SYNC.txt` |
 | 6 | 146 `cotyk-bridge-t-{key,idem}-heartbeat.service` + 本机 `ai.cotyk.*` 两枚（`/tmp` 测试残留，脚本已不在） | 待确认后清理 | `systemctl --user disable --now`；`launchctl bootout` |
 
@@ -76,6 +77,9 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 6. 本文件 `git -C ~/cotyk add HANDOFF.md && git commit`（仅此文件，顺手带上快照改动一起提交可以，但别提交别人的未跟踪文件）。
 
 ## 7. 常见陷阱（只写 cotyk 专属、反复踩的）
+
+- **重启 `com.cherrot.kimi-web`（58627）= 重启当前主控会话宿主**：须延时后台执行（别在工具中途杀自己进程），重启后实测 `/api/v1/meta` 的 `server_version` 与 PID。
+- **修订在途合同**：门禁实时读 `tasks.contract`，可事务改 `tasks.contract`/`contract_hash` + `register_contract` + `write_event`，再经桥 `POST /prompts` 拿队列 `prompt_id` 调 `/prompts:steer` 注入在跑工人。
 
 - 146 上旧入口 `deck`（命令）已废弃，登 146 一律 `ssh 146`；注意 **「deck」作主机名指 Steam Deck**（`ssh daiker` 局域网 192.168.2.130 / `ssh deck` Tailscale 100.98.174.38，用户 `deck`），磁盘/服务问题别混到 146。
 - 客户端与桥的「worktree」是两套东西：Kimi Code 自带 `~/.kimi-code/worktrees/<encodeWorkDirKey(repo)>/`（会话级，managed）；桥的 `$CLAUDE_BRIDGE_WORKTREE_DIR/worktrees/<wsid>`（本机默认 `~/.claude-bridge/worktrees/<wsid>`，任务级，分支 `bridge/<wsid>`）。
