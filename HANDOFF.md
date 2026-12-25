@@ -40,7 +40,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **计划 `plan-compact-p0-20261225`（Rev2 合同，`mac:codex`，`merged` 链）**：`4e64e89b` W1(running，17:43 主控 abort 网关挂死 turn 后已续跑收尾) → `5c39ab19` W2A → `a2bf79ff` W2B → 并行 `99b650bc`/`d0f6c869`/`118c1c76`（桌面/安卓/iOS）。规格书 `docs/20261225-compact-context-architecture-spec.md`。要点：版本改 `pyproject.toml`（无 `VERSION`）；业务码 40910 空/40911 不支持/40912 忙/40913 占用/40990 转后台/40991 失败取消/40992 unknown（HTTP 200）；WS 终态看 `item.kind=="compaction"`+`notice`（2s 窗口找 error）+wire。合并后需人工重启桥生效，有 running 任务时勿重启 9101。
+- **计划 `plan-compact-p0-20261225`（Rev3 gates 修正，`mac:codex`，`merged` 链）**：`4e64e89b` W1 **已 merged**（`fec2b29`，pyproject=1.7.22，桥运行进程未重启）→ `5c39ab19` W2A **running**（20:46 起，基线 `fec2b29`）→ `a2bf79ff` W2B → 并行 `99b650bc`/`d0f6c869`/`118c1c76`（桌面/安卓/iOS）。规格书 `docs/20261225-compact-context-architecture-spec.md`。要点：版本改 `pyproject.toml`（无 `VERSION`）；业务码 40910 空/40911 不支持/40912 忙/40913 占用/40990 转后台/40991 失败取消/40992 unknown（HTTP 200）；WS 终态看 `item.kind=="compaction"`+`notice`（2s 窗口找 error）+wire。合并后需无 running 任务时重启桥生效。所有 MR 因改 `pyproject.toml` 必被 G1.5 判 high 进批2，主控按 `g15_delegated_approve`（附 diff_text）批。
 - **stale draft（12-07/08，先判关单或重派；compact 两条与本计划重叠）**：`8476531d`；`d87656c7`/`c8d2d61e`；`2f178437`；`abc7939d`；`bc4fbc70`。
 
 ## 4. 已知问题 / 下一步（按优先级）
@@ -79,7 +79,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 ## 7. 常见陷阱（只写 cotyk 专属、反复踩的）
 
 - **重启 `com.cherrot.kimi-web`（58627）= 重启当前主控会话宿主**：须延时后台执行（别在工具中途杀自己进程），重启后实测 `/api/v1/meta` 的 `server_version` 与 PID。
-- **修订在途合同**：门禁实时读 `tasks.contract`，可事务改 `tasks.contract`/`contract_hash` + `register_contract` + `write_event`，再经桥 `POST /prompts` 拿队列 `prompt_id` 调 `/prompts:steer` 注入在跑工人。
+- **合同 `gates` 必须是 JSON 数组**（如 `["G0","G1"]`），写字符串 `"G0,G1"` 会被逐字符判 `unknown_gate` 转 blocked。解除 `unknown_gate` blocked：先改合同，再用 `Ledger.transition_task(tid,"pending",...)`（随后清 `blocked_reason`），调度器会自动复用原会话/worktree 重派收尾。修订在途合同用 `json.dumps(c,ensure_ascii=False,sort_keys=True)` 算 `contract_hash` + `register_contract` + `write_event`。
 
 - 146 上旧入口 `deck`（命令）已废弃，登 146 一律 `ssh 146`；注意 **「deck」作主机名指 Steam Deck**（`ssh daiker` 局域网 192.168.2.130 / `ssh deck` Tailscale 100.98.174.38，用户 `deck`），磁盘/服务问题别混到 146。
 - 客户端与桥的「worktree」是两套东西：Kimi Code 自带 `~/.kimi-code/worktrees/<encodeWorkDirKey(repo)>/`（会话级，managed）；桥的 `$CLAUDE_BRIDGE_WORKTREE_DIR/worktrees/<wsid>`（本机默认 `~/.claude-bridge/worktrees/<wsid>`，任务级，分支 `bridge/<wsid>`）。
