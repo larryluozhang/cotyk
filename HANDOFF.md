@@ -28,7 +28,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.36(79)**（`3e67221`，已发 APK；修新建会话默认模型 502+入口置顶） |
 | 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.22** / bridge **1.7.21** / macos **1.1.31**） |
 
-**其他仓索引**：开发正源 `~/kimi-desktop`（1.1.31）、`~/kimi-mobile-app`（1.1.36）、`~/kimi-ios`（1.1.10）、`~/cotyk-bridge`（1.7.21）。服务端部署正源在 **146** `~/task-ledger`；联邦目录 `~/cotyk-registry`（:9400）；UI 规范 `~/design-system/UI-视觉规范-v1.0.md`。伞仓 `macos|android|ios` 仅发版只读快照，勿当开发源；无关项目（browserd 等）不在此索引。
+**其他仓索引**：正源 `~/kimi-desktop`、`~/kimi-mobile-app`、`~/kimi-ios`、`~/cotyk-bridge`；服务端部署正源在 **146** `~/task-ledger`；联邦目录 `~/cotyk-registry`（:9400）。伞仓 `macos|android|ios` 仅只读快照。
 
 ## 2. 架构一句话
 
@@ -49,13 +49,13 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 0c | **G0 门禁「假红」是 blocked 最大来源**：G0 failed 686 次/59 单，2 单占 82%（`1831755f` 515、`07af196b` 50）。根因 `_ssh_exec` 600s 超时 rc=120 无输出 + pytest INTERNALERROR；均判 environment 却计入失败。`1831755f` 的 g0 指向 146 全量 `pytest tests/` | 未修（待定：超时是否算失败/是否限相关用例） | `ledger/gates.py:_ssh_exec`、`_g0` |
 | 1d | **裸 model_id 发不出去**：catalog 存裸 `model_id`，桥 `check_model_allowed` 拿它比带 `unwalled/` 前缀的 allowed 集 → 被拒。根修：`canonical_model_key` 归一或存真名 | 待修（手工改名绕过） | `bridge/model_pool_cache.py:check_model_allowed`、`ledger/model_pool.py` |
 | 1 | 桌面端新建会话误落到「调度任务区」：客户端「新建到」停留在调度任务态，请求带 `__agent_dispatch__` | **代码未修**（12-17 会话 f47efd1a） | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID` |
-| 1b | **用户消息排最尾部 + 预算耗尽重派 409**：桥剥 `<hook_result>` 前缀/过滤纯注入块（v1.7.16/17 已生效）；桌面 v1.1.31 补 `budget_amendment`（`check` 全绿，未发 DMG） | 待桌面发版/实机核验 | `bridge/{wire_canonical,api_interactions,wire_warmup}.py`；`kimi-desktop/.../{InboxScreen,Api,OwnerInboxState}.kt` |
+| 1b | **用户消息排尾 + 预算耗尽重派 409**：桥剥 `<hook_result>`（v1.7.16/17 已生效）；桌面 v1.1.31 补 `budget_amendment`（未发 DMG） | 待桌面发版核验 | `bridge/{wire_canonical,api_interactions}.py`；`kimi-desktop/.../InboxScreen.kt` |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
 | 3g | **子代理 UI 断层**：仅 Kimi SDK 发 `subagent.*`；原生 Kimi 无 WS 订阅、Claude 当普通工具、Codex 丢 collab 事件 | 在途：桥 `eb3063f6` Rev2 + 桌面 `c78abf45` Rev3，均 `mac:claude` | `bridge/{kimi_native_watcher,translate,codex_translate}.py`；`SubagentSessionStore.kt` |
 | 3e | 账本 `BridgeClient.send_prompt` 未把合同 `model` 传给桥（仅校验额度，resume 时丢模型）；mac codex 周末/夜间曾盲发已下线 `auto:146codex` | 桥侧已修 v1.7.13 并重启 9101；**账本 `send_prompt` 丢 model 待修** | `task-ledger/ledger/bridge_client.py:73` |
 | 3c | 桥重启致孤儿 turn 静默中断（如 9557653c 在 06:35 随 9102 重启断流）：重启后内存 busy 丢失，无失败提示 | 待修：启动时扫描中断 turn 并补发 `turn.upsert failed`/审计事件。桌面 `WsClient.kt:797-806` 已处理 `llm.failed`/`turn.upsert`；**Android/iOS 的 WsClient 未处理 `llm.failed` op** | `bridge/kimi_sdk_backend.py`；`kimi-mobile-app/WsClient.kt`、`kimi-ios/WSService.swift` |
 | 3h | **`/compact` 假成功、失败不透传**：native `:compact` 启动后台压缩即回 `code:0`，后续 `full_compaction.cancel` 无人广播；SDK 入队即回成功；Claude 不看 returncode；Codex 吞 `RuntimeError` 不等完成 → 客户端误弹「已压缩」（详见 MemOS） | 未修（12-25 实测） | `bridge/{api_sessions.py:1577,native_turn_events.py,codex_backend.py:931}` |
-| 3i | **上下文 token 提示时有时无（harness+订阅协议相关）**：连桥时桥不推 Kimi 的 `contextTokens` 且 REST `usage` 恒 0（`sdk_context_usage` 找错 `context.jsonl`）；Android/iOS 写死 `subscribe_v2` 不读 `context` 帧，而 3.x 原生 WS 只认 `subscribe`（详见 MemOS） | 未修（12-25 实测） | `bridge/{ws.py,kimi_sdk_backend.py:1711}`；`ConnectionManager.kt`、`WSService.swift` |
+| 3i | **上下文 token 提示时有时无（harness+订阅协议相关）**：连桥时桥不推 Kimi 的 `contextTokens` 且 REST `usage` 恒 0（`sdk_context_usage` 找错 `context.jsonl`）；Android/iOS 写死 `subscribe_v2` 不读 `context` 帧，而 2.9.0 原生 WS 只认 `subscribe`（详见 MemOS） | 未修（12-25 实测） | `bridge/{ws.py,kimi_sdk_backend.py:1711}`；`ConnectionManager.kt`、`WSService.swift` |
 | 5 | 伞仓 `ledger/` `bridge/` 快照与此同版（v0.12.22 / 1.7.21） | 已同步（`39b87d86` + `05c85ab2`） | `~/cotyk/scripts/SNAPSHOT-SYNC.txt` |
 | 6 | 146 `cotyk-bridge-t-{key,idem}-heartbeat.service` + 本机 `ai.cotyk.*` 两枚（`/tmp` 测试残留，脚本已不在） | 待确认后清理 | `systemctl --user disable --now`；`launchctl bootout` |
 
