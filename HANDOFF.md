@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-25 16:10 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-25 15:30 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -38,9 +38,8 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **blocked 已清零**（12-22）：`dc9c5108`/`fdd09e7e` 走人工核验收尾 → merged。
-- **running**：当前账本核验无 running 任务（`e27b4454` Unwalled 压缩 P2 已 merged，2026-12-25 核验）。
-- **stale draft（12-07/08，入场先判关单或重派）**：`8476531d` 派单悬挂可观测；`d87656c7`/`c8d2d61e` compact UX（半被 3h 覆盖）；`2f178437` 旧 head 复活；`abc7939d` 批2原子性；`bc4fbc70` head 口径统一。
+- **计划 `plan-compact-p0-20261225` Rev1（已批准启动，6 任务，`mac:codex`，严格 `merged` 依赖）**：`4e64e89b` W1 桥 Operation/API/WS（已派单）→ `5c39ab19` W2A Kimi native WS+wire → `a2bf79ff` W2B Claude 长驻+Codex → 三端并行 `99b650bc`(桌面)/`d0f6c869`(安卓)/`118c1c76`(iOS)。规格书 `docs/20261225-compact-context-architecture-spec.md`。**注意：各任务要求不得自动重启生产桥，合并后需人工 `cd ~/cotyk-bridge && git pull` + `launchctl kickstart -k gui/$(id -u)/com.cherrot.{claude,codex,kimi}-bridge` 才生效**（本机 9100/9101/9102 的 WorkingDirectory 都是 `~/cotyk-bridge`，而 merge_gate 合并的也是该目录）。
+- **stale draft（12-07/08，先判关单或重派；compact 两条与本计划重叠）**：`8476531d`；`d87656c7`/`c8d2d61e`；`2f178437`；`abc7939d`；`bc4fbc70`。
 
 ## 4. 已知问题 / 下一步（按优先级）
 
@@ -51,11 +50,10 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 1 | 桌面端新建会话误落到「调度任务区」：客户端「新建到」停留在调度任务态，请求带 `__agent_dispatch__` | **代码未修**（12-17 会话 f47efd1a） | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID` |
 | 1b | **用户消息排尾 + 预算耗尽重派 409**：桥剥 `<hook_result>`（v1.7.16/17 已生效）；桌面 v1.1.31 补 `budget_amendment`（未发 DMG） | 待桌面发版核验 | `bridge/{wire_canonical,api_interactions}.py`；`kimi-desktop/.../InboxScreen.kt` |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
-| 3g | **子代理 UI 断层**：仅 Kimi SDK 发 `subagent.*`；原生 Kimi 无 WS 订阅、Claude 当普通工具、Codex 丢 collab 事件 | 在途：桥 `eb3063f6` Rev2 + 桌面 `c78abf45` Rev3，均 `mac:claude` | `bridge/{kimi_native_watcher,translate,codex_translate}.py`；`SubagentSessionStore.kt` |
 | 3e | 账本 `BridgeClient.send_prompt` 未把合同 `model` 传给桥（仅校验额度，resume 时丢模型）；mac codex 周末/夜间曾盲发已下线 `auto:146codex` | 桥侧已修 v1.7.13 并重启 9101；**账本 `send_prompt` 丢 model 待修** | `task-ledger/ledger/bridge_client.py:73` |
 | 3c | 桥重启致孤儿 turn 静默中断（如 9557653c 在 06:35 随 9102 重启断流）：重启后内存 busy 丢失，无失败提示 | 待修：启动时扫描中断 turn 并补发 `turn.upsert failed`/审计事件。桌面 `WsClient.kt:797-806` 已处理 `llm.failed`/`turn.upsert`；**Android/iOS 的 WsClient 未处理 `llm.failed` op** | `bridge/kimi_sdk_backend.py`；`kimi-mobile-app/WsClient.kt`、`kimi-ios/WSService.swift` |
-| 3h | **`/compact` 假成功、失败不透传**：native 启动后台压缩即回 `code:0` 后续 cancel 无人广播；SDK 入队即回成功；Claude 另起一次性进程压磁盘**不压长驻进程内存**且失败时 `result.is_error=false`；Codex 吞错不等完成 | **方案已定稿待实施**（3 轮 ChatGPT 对抗+真机实测，规格书 `docs/20261225-compact-context-architecture-spec.md`） | `bridge/{api_sessions.py:1577,claude_proc.py,codex_backend.py:931}` |
-| 3i | **上下文 token 提示时有时无**：连桥时桥不推 Kimi 的 `contextTokens` 且 REST `usage` 恒 0（`sdk_context_usage` 找错 `context.jsonl`）；2.9.0 原生 WS 只认 `subscribe`（Android/iOS 写死 `subscribe_v2`） | **方案已定稿待实施**（同 3h 规格书：桥订原生 WS + 同时发 `context.usage` 和旧 `meta.merge`，旧 App 免升级可见） | `bridge/{ws.py,kimi_sdk_backend.py:1711}`；同 3h 规格书 |
+| 3h | **`/compact` 假成功、失败不透传**（根因详见规格书） | **P0 已派工**（`plan-compact-p0-20261225`，`4e64e89b`/`5c39ab19`/`a2bf79ff` + Wave3 三端） | `docs/20261225-compact-context-architecture-spec.md` |
+| 3i | **上下文 token 提示时有时无**（连桥不推 Kimi `contextTokens`、REST 恒 0） | **P0 已派工**（同计划 W2A `5c39ab19` 桥推 `meta.merge` 旧端免升级可见 + Wave3 三端解析新 op） | 同 3h 规格书 |
 | 5 | 伞仓 `ledger/` `bridge/` 快照与此同版（v0.12.22 / 1.7.21） | 已同步（`39b87d86` + `05c85ab2`） | `~/cotyk/scripts/SNAPSHOT-SYNC.txt` |
 | 6 | 146 `cotyk-bridge-t-{key,idem}-heartbeat.service` + 本机 `ai.cotyk.*` 两枚（`/tmp` 测试残留，脚本已不在） | 待确认后清理 | `systemctl --user disable --now`；`launchctl bootout` |
 
