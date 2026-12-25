@@ -39,7 +39,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 ## 3. 此刻在途（账本）
 
 - **blocked 已清零**（12-22）：`dc9c5108`/`fdd09e7e` 走人工核验收尾 → merged。
-- **running**：`e27b4454` Unwalled 压缩 P2（Tool Schema 按需筛选，`mac:codex`，合同 gates 仅 G0/G1 正常）。
+- **running**：当前账本核验无 running 任务（`e27b4454` Unwalled 压缩 P2 已 merged，2026-12-25 核验）。
 - **stale draft（12-07/08，入场先判关单或重派）**：`8476531d` 派单悬挂可观测；`d87656c7` compact 独立 turn；`c8d2d61e` compact 进度提示；`2f178437` 旧 head 复活；`abc7939d` 批2原子性；`bc4fbc70` head 口径统一。
 
 ## 4. 已知问题 / 下一步（按优先级）
@@ -77,7 +77,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 7. 常见陷阱（只写 cotyk 专属、反复踩的）
 
-- 146 上旧入口 `deck` 已废弃，一律 `ssh 146`。
+- 146 上旧入口 `deck`（命令）已废弃，登 146 一律 `ssh 146`；注意 **「deck」作主机名指 Steam Deck**（`ssh daiker` 局域网 192.168.2.130 / `ssh deck` Tailscale 100.98.174.38，用户 `deck`），磁盘/服务问题别混到 146。
 - 客户端与桥的「worktree」是两套东西：Kimi Code 自带 `~/.kimi-code/worktrees/<encodeWorkDirKey(repo)>/`（会话级，managed）；桥的 `$CLAUDE_BRIDGE_WORKTREE_DIR/worktrees/<wsid>`（本机默认 `~/.claude-bridge/worktrees/<wsid>`，任务级，分支 `bridge/<wsid>`）。
 - **合同严禁写 `push origin main`**（12-21 事故）：工人 ff 直推会绕过 G0/G1/S0/G1.5/G15 全部门禁，`merge_requests` 零行而任务停 `blocked`。交付留在 `bridge/<wsid>` 分支；中央仓已有 `pre-receive` 拦截，放行只认 `-o cotyk-merge-gate`（merge_gate 专用）或人工 `-o cotyk-allow-main=<reason>`。**服务端钩子不继承客户端环境变量**，只能用 push option 传标记；且两仓须 `receive.advertisePushOptions=true`，否则 option 被静默丢弃。
 - 伞仓 `ledger/` `bridge/` 是只读快照，别直接改；改独立仓再重新同步（脚本见 `scripts/SNAPSHOT-SYNC.txt`）。
