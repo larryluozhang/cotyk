@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-26 21:41 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-26 23:30 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -22,11 +22,11 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 | 组件 | 独立开发仓 | 本机位置 | 部署机 | 当前版本 |
 |---|---|---|---|---|
-| 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.24**（`57402e8`，已部署 146 并重启 inbox/scheduler） |
-| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 本机三服务运行 **v1.7.25**（main 已合 W1-A，待重启）；146 v1.7.21；零刻 v1.7.7 | main **v1.7.26**（`aaa0fd3`）；运行中 1.7.25 |
+| 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.25**（`3cd8f7d`，已部署 146 并重启 scheduler/inbox，`recover` 接入空交付护栏与活性豁免） |
+| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 本机 9101(codex) 已运行 **v1.7.27**；9100/9102 运行 v1.7.25；146 v1.7.21；零刻 v1.7.7 | main **v1.7.27**（`6607a3d`，修 codex `willRetry` 误终结 turn） |
 | 客户端 桌面（macOS / Windows） | `~/kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop`（MSI 在零刻打包） | 用户 Mac / Windows 装机 | **v1.1.33**（`b2cf186`，DMG/MSI 已发 `app-latest` 且 sha256 回读通过，main 已推） |
 | 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.38(81)**（`3af5b1e` + tmpdir 修复，APK 已发 `app-latest` 且 sha256 实测一致，main 已推） |
-| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.24** / bridge **1.7.25** / macos **1.1.33** / android **1.1.38(81)**） |
+| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.25** / bridge **1.7.27** / macos **1.1.33** / android **1.1.38(81)**） |
 
 **本机 Kimi Code CLI**：`~/.kimi-code/bin/kimi` 与 `:58627` 原生服务均已升至 **2.11.0**（17:30 经 launchd `com.cherrot.kimi-web` 重启生效；2.9.0 备份 `kimi.bak-toptype-2.9.0`）。
 
@@ -40,7 +40,8 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **`plan-driver-core-20261226`**：W1-A merged；W2-A(`9a9ad4bd`) **blocked `attempts_exhausted`**（原 `codex@mac` 响应慢、5min 未落盘被误判 `empty_delivery` 且超次数，Codex 实际仍在干活；**停着等 owner 决策**）；W2-B pending（`codex`）。
+- **`plan-driver-core-20261226`**：W1-A merged；W2-A(`9a9ad4bd`) 经 owner 批准 D1 走官方 redispatch 复用原会话 `01a2b281` 交付（head `62153cc`，版本 `1.7.28`，含 W2-A 改动 + 已合 main 的 v1.7.27 修复），**G0/G1 已过、MR `0c8cb28a` 当前 `open`/`awaiting_merge`**；**主控亲验发现 3 处跨 harness 归属/compact 缺陷（见 §4 新增 1f），未代批、未打回，停在原地等 owner 裁决**。W2-B(`47fa76e1`) 仍 `pending`（`codex`，依赖 W2-A merged）。
+- **网关 unwalled-api**：代码修复 **v1.4.5**（`5014034` 已合 `che` `3351d15` 并推 origin）已构建本地镜像 `ghcr.io/larryluozhang/unwalled-api:1.4.5` 并在 146 compose 上线（healthy，`/app/desktop/package.json` 版本 1.4.5）——修的是 keepalive 预提交后上游超时不触发 failover；**profile 16（codex）配置未改**（owner 已自行清理）。compose 备份在 `/home/larry/unwalledapi/docker-compose.yml.bak-1.4.5-a1-*`，回滚改回 `:1.4.4` 执行 `docker compose up -d` 即可。
 - **`plan-driver-ext-clients-20261226` `materialized` 但 4 任务全为 `draft`**：放行前提为计划一 merged → 0 running 时重启本机三桥冒烟通过 → `start_plan`（须 owner 确认）。客户端不发版，iOS 不动。
 - **二审授权边界**：owner 授权「代审二审」**仅限**对已交付 MR 亲验（G0/G1+diff+合同）后批/驳回报告；**严禁**借此重派 blocked/failed 任务、改合同 `backend/model/max_attempts` 或换 harness。
 
@@ -49,6 +50,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | # | 事项 | 状态 | 入口 |
 |---|---|---|---|
 | 0c | **G0「假红」**：`_ssh_exec` 600s 超时 rc=120 无输出 / pytest INTERNALERROR 均判 environment 却计失败（2 单占 82%）；`1831755f` g0 指 146 全量 pytest | 未修（待定超时/范围口径） | `ledger/gates.py:_ssh_exec`、`_g0` |
+| 1f | **W2-A MR `0c8cb28a`（`62153cc`）亲验发现 3 处缺陷（未合 main、未部署，生产无影响）**：① `api_sessions.py:862` 新建会话硬传 `default_driver_id=CLAUDE_STREAM_JSON`（忽略 `default_create_driver_id` 内的 kimi/acp/native 判断）→ 9102 Kimi 桥新建的 SDK 会话会被错绑为 `claude-stream-json`；② `api_sessions.py:1770-1782` compact 端点对 `KIMI_NATIVE` 走 `driver.compact_action`（旧代理直调 `run_session_action`）绕开 `OperationManager`，改变 compact 同步/异步语义（或致 native compact 行为回退）；③ `default_create_driver_id` 在 body 带任意 `driver` 时直接返回不校验归属；另有 15 条无 backend/origin 的 kimi meta 落入 `claude-stream-json` | 等 owner 裁决：打回复用原会话返工 / 其他 | MR `0c8cb28a`；`bridge/api_sessions.py`、`bridge/driver_router.py` |
 | 1d | **所有 harness 新建 502 / 模型标识不通（严禁按 provider 硬编码）**：① 桥 `check_model_allowed` 裸名/带前缀错位，kimi native 透传裸名报 `not configured`；② claude/codex `POST /sessions` 忽略 `metadata.model`；③ 账本 bridge-proxy 把上游 400 改 502；④ 安卓裸名猜测与 `MODEL_PRESETS` 写死 | 未修。owner 红线：模型池校验保持 harness 无关精确匹配；池 model_id → CLI 原生可执行名由各 Driver 自己的解析（服从 DRIVER-ARCH，不在 `api_sessions` 加 `backend.is_kimi()`） | 桥 `model_pool_cache.py`/`drivers`/`api_misc.py`；账本 `bridge_tokens_api.py`；安卓 `SessionsActivity.kt` |
 | 1 | 桌面端新建会话误落到「调度任务区」：客户端「新建到」停留在调度任务态，请求带 `__agent_dispatch__` | **代码未修**（12-17 会话 f47efd1a） | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID` |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |

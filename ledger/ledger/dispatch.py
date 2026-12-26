@@ -1523,6 +1523,7 @@ class Dispatcher:
         # 调度器租约自声明：recover 可能由 runner 在 tick 外直接调用
         # （启动恢复/手动触发），没有 tick 开头的 guard_scheduler 兜底。
         self.session_allocator._claim_scheduler()
+        dirty_seen = False
         for r in self.L.conn.execute(
                 "SELECT attempt_id, dispatch_id, host_id, lease_until FROM attempts"
                 " WHERE status IN ('launching','running','suspected')"):
@@ -1579,12 +1580,15 @@ class Dispatcher:
                 info = bridge.session_info(sid)
             except Exception:
                 info = {"busy": True}      # 查不到就当还在跑，不猜完成
-            # 完成事件丢失恢复：会话已闲且派单后超过宽限期 → 判 completed。
-            # （busy 翻转可能因 turn 短于 tick 间隔而永远没被见证；
-            # updated_at 不可靠：无 jsonl 的会话（kimi）updated_at=创建时刻。
-            # 质量由门禁兜底，空交付由 merge gate 挡。）
+            # 完成事件丢失恢复：会话已闲且派单后超过宽限期才可考虑收卷，
+            # 但必须与 _watch 共用同一空交付护栏（先补交 nudge 至多 2 次，
+            # 催不动本轮跳过收卷），且近期转录仍活跃（桥 busy 误报 False，
+            # 如 Codex willRetry 内部重试期间）绝不收卷。
+            # updated_at 可能缺省或为创建时刻（无 jsonl 的 kimi 会话），
+            # 缺失/不可解析时跳过活性豁免交给 nudge 护栏兜底。
             import datetime as _dt
             grace = 90
+            now_ts = time.time()
             started_ts = 0.0
             if att["started_at"]:
                 try:
@@ -1592,20 +1596,67 @@ class Dispatcher:
                         att["started_at"]).timestamp()
                 except ValueError:
                     pass
-            idle_past_grace = (not info.get("busy") and started_ts
-                               and time.time() - started_ts > grace)
-            if att["status"] == "launching":
-                # launching 是对账窗口不是终态：会话确证在跑→补回 running
-                # 续监控；已闲过宽限→直接收卷走门禁。
-                if idle_past_grace:
-                    self._sa(aid, "running", actor_type="dispatcher",
-                             payload={"reason": "reattach idle past grace"})
-                    self._complete_attempt(aid)
-                elif info.get("busy"):
+            idle_past_grace = bool(
+                not info.get("busy") and started_ts
+                and now_ts - started_ts > grace)
+            if info.get("busy"):
+                if aid not in self._seen_busy:
+                    self._seen_busy.add(aid)
+                    dirty_seen = True
+                if att["status"] == "launching":
                     self._sa(aid, "running", actor_type="dispatcher",
                              payload={"reason": "reattached"})
-            elif idle_past_grace:
-                self._complete_attempt(aid)
+                continue
+            if not idle_past_grace:
+                continue
+            activity_window = 300.0
+            try:
+                activity_window = float(
+                    (json.loads(self.L.get_task(att["task_id"])["contract"]) or {})
+                    .get("recover_idle_activity_window_s", 300))
+            except Exception:
+                activity_window = 300.0
+            upd_ts = None
+            raw_upd = info.get("updated_at")
+            if raw_upd:
+                try:
+                    if isinstance(raw_upd, (int, float)):
+                        upd_ts = float(raw_upd)
+                    else:
+                        upd_ts = _dt.datetime.fromisoformat(
+                            str(raw_upd).replace("Z", "+00:00")).timestamp()
+                except (ValueError, TypeError, OSError):
+                    upd_ts = None
+            # 容差未来偏移 120s（跨机时钟差）；超出 120s 的未来时间视为异常不豁免
+            recently_active = (upd_ts is not None
+                               and -120.0 <= (now_ts - upd_ts) <= activity_window)
+            if att["status"] == "launching":
+                self._sa(aid, "running", actor_type="dispatcher",
+                         payload={"reason": "reattach idle past grace"})
+            if recently_active:
+                if aid not in self._seen_busy:
+                    self._seen_busy.add(aid)
+                    dirty_seen = True
+                continue
+            # 与 _watch 同款：先结清上一轮未闭 session_turn，否则
+            # ensure_session(inspect) 报 TURN_RESULT_UNCONFIRMED 致 nudge 永远发不出
+            self.session_allocator.finish_attempt_turn(aid)
+            att = self.L.get_attempt(aid)
+            nudged = self.L.conn.execute(
+                "SELECT COUNT(*) c FROM events WHERE aggregate_id=?"
+                " AND event_type='attempt.continue_nudge'", (aid,)).fetchone()["c"]
+            if (att["status"] == "running" and nudged < 2
+                    and not self._has_commits(att)):
+                if self._nudge_continue(att, nudged):
+                    self._seen_busy.add(aid)
+                    dirty_seen = True
+                # 无论 nudge 是否发出，本轮均不收卷（发不出下 tick 再试）
+                continue
+            if self.L.get_attempt(aid)["status"] != "running":
+                continue
+            self._complete_attempt(aid)
+        if dirty_seen:
+            self._persist_seen_busy()
         # G15-LLM-A stale-delivery：调度器重启窗口内工人照常交付（attempt 分支
         # 出现新提交），但 attempt 已被标 stale（人工清障/会话回收），recover()
         # 不扫 stale、监控不扫非 running——交付事实永远无人收卷，任务永久

@@ -119,10 +119,10 @@ class BridgeClient:
         return response["data"]
 
     def busy(self, sid: str) -> bool:
-        for session in self.sessions():
-            if session["id"] == sid:
-                return bool(session.get("busy"))
-        return False
+        info = self.session_info(sid)
+        if "busy" not in info:
+            raise LedgerError(f"bridge session {sid} 未返回 busy 字段，状态未知")
+        return bool(info.get("busy"))
 
     def devices(self) -> dict:
         """CP-AUTHZ-SRV：桥侧设备表（REALM-P2 已输出 role/allowed_hosts）。"""

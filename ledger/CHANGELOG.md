@@ -2,6 +2,33 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.12.25] - 2026-12-26
+
+**FIX-RECOVER-IDLE-GUARD：修复 recover() 绕过空交付护栏误收卷（W2-A attempt #7 事故）。**
+
+背景：2026-12-26 W2-A（`9a9ad4bd`）attempt #7 中，Codex 上游网关超时进入 `willRetry=True`
+内部重试，桥误报会话 `busy=False`；账本 `tick()` 每轮调用 `recover()`，`recover()` 见
+`busy=False` 且超过 90s 宽限便**直接调 `_complete_attempt`**，绕过 `_watch()` 的「无提交
+先发最多 2 次 continue_nudge」护栏，在工人尚未改任何文件时判 `empty_delivery`，触发
+`task.failed` → `attempts_exhausted` 耗尽预算。
+
+变更：
+
+- `ledger/dispatch.py` `recover()`：
+  - `session_info.updated_at` 在近 300s 内（容差未来时钟偏移 120s，合同可用
+    `recover_idle_activity_window_s` 覆盖窗口）仍有更新 → 视为会话仍活跃，不收卷。
+  - 确过宽限期且无近期活跃后，无分支提交（`_has_commits` 为 False）且
+    `continue_nudge < 2` 时与 `_watch()` 同一纪律先补交 nudge（`launching` 先转
+    `running` 再催），本轮绝不 `_complete_attempt`；nudge 未发出/被策略拦下同样跳过本轮。
+  - 见过桥侧 `busy=True` 时同步写入 `_seen_busy` 并持久化，重启后 `_watch` 不失明；
+    每轮仅在有变更时持久化一次，对正常在跑 attempt 零额外 ssh 探测。
+- `ledger/bridge_client.py` `BridgeClient.busy()`：由遍历分页列表 `GET /sessions`（找不到
+  误当 `busy=False`）改为直查单会话 `GET /sessions/{sid}`；查不到或返回缺 `busy` 字段时抛
+  `LedgerError`，由 `_watch` / `recover` / `monitor` 既有异常分支保守处理（不猜空闲）。
+- 新增 `tests/test_recover_idle_guard.py` 覆盖：桥误报 idle 但转录仍活跃不收卷、过活跃期
+  无提交先 nudge 不误杀、nudge 发出失败不收卷、nudge 满 2 次后才允许收卷、有提交过活跃期正常
+  收卷、`BridgeClient.busy` 单会话查询与异常语义。
+
 ## [v0.12.24] - 2026-12-26
 
 **FIX-PROBE-BATCHMODE：`plan_gate._ssh_probe_repo` 修复 `-o BatchMode` 缺 `=yes` 导致 H2/H3 误报主机不可达。**
