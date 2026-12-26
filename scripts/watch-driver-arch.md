@@ -45,3 +45,7 @@
 5. 冒烟通过 → 在 146 调 `plan_ops.start_plan("plan-driver-ext-clients-20261226", actor="agent:main", db=..., notify=lambda *_: None)`（先 `cd ~/task-ledger` 并确认函数签名 `inspect.signature`）放行计划二的 4 个 `draft` 任务（`start_plan` 后仍需确认任务从 `draft` 变为 `pending`，必要时按 `plan_ops` 实际接口放行）。
 6. 继续用同一套一审/二审 SOP 审计划二的 MR（W5 客户端 MR 无 pyproject 变更，多半只走一审；客户端**不 bump 不发版，iOS 不动**）。
 7. 全部计划 merged 且无需再巡检时：`CronDelete` 删除本巡检任务，更新 `HANDOFF.md` §3/§4 并推送。
+
+## 补充经验（2026-12-26 二审实测）
+1. **二审亲验不能只看 G0/G1 绿**：W2-A 曾 G0/G1 全绿但 `resolve_driver_id` 把 15 个无标旧 Kimi 会话兜底成 `claude-stream-json` 造成串台。审 Driver/路由类 MR 时，用 `git archive <head_sha> bridge | tar -x -C /tmp/review-tree` 导出代码，设 `CLAUDE_BRIDGE_DIR` + `BRIDGE_BACKEND` 对本机真实 `sessions/*.json` 只读跑一遍 `resolve_driver_id` 分布，对比旧行为防串台。
+2. **打回与 attempts_exhausted 联动坑**：任务 `awaiting_merge` 打回需在同一事务里 `UPDATE merge_requests SET status='revoked'` + 插 `merge_decisions(decision='owner_reject', evidence含完整 reason)` + `transition_task('changes_requested', payload={'reason': 完整返工意见, ...})`（`request_changes` 的 `evidence` 需三源或 forced，跨库 `collect_evidence` 缺源键时可手动构造带 `collected_at` 的 dict 走 `request_changes(..., forced=True)` 或同事务 SQL+`insert_event`）。注意 `changes_requested` 若已有 attempts 数 ≥ `max_attempts`（默认 3）会被 `retry.py` 立刻判 `attempts_exhausted` 转 `blocked`！处理：用官方合同修订把 `max_attempts` 调大（如 5）后 `ledger.transition_task(tid,'pending',...)` 并清 `blocked_reason`，调度器会复用 active binding（同会话、同 worktree、HEAD 保留）并自动把 `rework_feedback` 全文注入 prompt。
