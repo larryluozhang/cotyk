@@ -43,7 +43,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 - **多 Harness 接入已建两个 `manual` 计划，`awaiting_approval` 待 owner 审批启动（0 任务、inbox 可见）**：规格书 `cotyk-bridge/docs/20261226-driver-capability-extension-spec.md`（`0c4b258`）。
   1. `plan-driver-core-20261226`：W1-A（冻结 `session_meta.driver`+`driver_router`）→ W2-A（5 Driver 收编+写端点与 compact 切 `get_driver`）→ W2-B（`capabilities.py`+三态 `session.status`+新建绑 driver+读端点收口）。**先只启动这个**。
   2. `plan-driver-ext-clients-20261226`：W3-A（未知事件 SQLite 归档）→ W4-A（Native Extension+权限复核）桥内串行，跨仓并行 W5-Desktop / W5-Android（按能力控 `/compact` 等；**不 bump 不发版，iOS 不动**）。**须在计划一全 merged 且主控重启三桥冒烟通过后再启动**。
-- **stale draft（12-07/08，先判关单或重派；compact 进度提示已被本次计划覆盖，剩 `d87656c7` compact 独立 turn 语义未做）**：`8476531d`；`d87656c7`/`c8d2d61e`；`2f178437`；`abc7939d`；`bc4fbc70`。
+- **stale draft（12-07/08，先判关单或重派；compact 两条部分重叠）**：`8476531d`；`d87656c7`/`c8d2d61e`；`2f178437`；`abc7939d`；`bc4fbc70`。
 
 ## 4. 已知问题 / 下一步（按优先级）
 
@@ -56,7 +56,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 3e | 账本 `BridgeClient.send_prompt` 未把合同 `model` 传给桥（仅校验额度，resume 时丢模型）；mac codex 周末/夜间曾盲发已下线 `auto:146codex` | 桥侧已修 v1.7.13 并重启 9101；**账本 `send_prompt` 丢 model 待修** | `task-ledger/ledger/bridge_client.py:73` |
 | 3c | 桥重启致孤儿 turn 静默中断（重启后内存 busy 丢失）：桌面与 iOS 已处理 `llm.failed`；**Android `WsClient.kt` 未处理 `llm.failed`**，桥启动扫孤儿 turn 补发事件也未做 | 待修 | `bridge/kimi_sdk_backend.py`；`kimi-mobile-app/WsClient.kt` |
 | 1e | Mac 自更新写死 `Kimi Mobile` 致报「启动失败」：已修（按 DMG 包名暂存+原子替换+回滚，已推桌面 `main` `e5b2554`），本机已清残留旧 jar（运行已是 1.1.33） | **owner 定暂不发版，累积到下次大更新**；旧版自更新若报拉起失败，手动重开 App 即可 | `kimi-desktop/.../AppUpdater.kt` |
-| 3j | **146 桥未升 compact 修复**：本机三桥 v1.7.25 与桌面/Windows 1.1.33、安卓 1.1.38 均已发；146 `/mnt/存储/cotyk-bridge` 三服务仍 v1.7.21；iOS 按 owner 要求暂不动 | 待 146 桥升级窗口 | 146 `/mnt/存储/cotyk-bridge` |
+| 3j | **146 桥未升 compact 修复**：本机三桥已 v1.7.25；146 `/mnt/存储/cotyk-bridge` 三服务仍 v1.7.21；iOS 不动 | 待 146 升级窗口 | 146 `/mnt/存储/cotyk-bridge` |
 | 6 | 146 `cotyk-bridge-t-{key,idem}-heartbeat.service` + 本机 `ai.cotyk.*` 两枚（`/tmp` 测试残留，脚本已不在） | 待确认后清理 | `systemctl --user disable --now`；`launchctl bootout` |
 
 ## 5. 工作规矩（must-know）
