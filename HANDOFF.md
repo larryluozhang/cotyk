@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 01:47 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 02:26 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -23,7 +23,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 组件 | 独立开发仓 | 本机位置 | 部署机 | 当前版本 |
 |---|---|---|---|---|
 | 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.25**（`3cd8f7d`，已部署 146 并重启 scheduler/inbox） |
-| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 本机 9101(codex) 已运行 **v1.7.27**；9100/9102 运行 v1.7.25；146 v1.7.21；零刻 v1.7.7 | main **v1.7.27**（`6607a3d`） |
+| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 本机 9101(codex) 已运行 **v1.7.27**；9100/9102 运行 v1.7.25；146 v1.7.21；零刻 v1.7.7 | main **v1.7.30**（`1680ab7`，origin/github 均已推） |
 | 客户端 桌面（macOS / Windows） | `~/kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop`（MSI 在零刻打包） | 用户 Mac / Windows 装机 | **v1.1.33**（`b2cf186`，DMG/MSI 已发 `app-latest` 且 sha256 回读通过，main 已推） |
 | 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.38(81)**（`3af5b1e` + tmpdir 修复，APK 已发 `app-latest` 且 sha256 实测一致，main 已推） |
 | 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.25** / bridge **1.7.27** / macos **1.1.33** / android **1.1.38(81)**） |
@@ -40,17 +40,9 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **`plan-driver-core-20261226`**：W1-A merged；W2-A(`9a9ad4bd`) 前次 MR `0c8cb28a` 与返工 MR `f4bb26c0` 均因亲验缺陷经 owner 批准打回 `revoked`（合同预算已放宽至 12 未再改，哈希不变）。**Attempt #10(`cc2a89a6`) 正在复用原会话 `01a2b281` 与原分支 `bridge/a28b1dfd`（HEAD `429348a`）返工 §4-1f 的 4 处缺陷（目标版本 1.7.30）**。W2-B(`47fa76e1`) `pending`（`codex`，依赖 W2-A）。
-- **网关 unwalled-api**：**v1.4.5**（`5014034` 合 `che` `3351d15` 已推 origin）已构建本地镜像并在 146 compose 上线（healthy）——修 keepalive 预提交后上游超时不 failover；**profile 16 配置未改**。回滚：`docker-compose.yml` 指回 `:1.4.4`（备份 `docker-compose.yml.bak-1.4.5-a1-*`）后 `docker compose up -d`。
-- **`plan-driver-ext-clients-20261226` 4 任务全为 `draft`**：计划一 merged → 0 running 重启三桥冒烟通过 → `start_plan`（须 owner 确认）。客户端不发版，iOS 不动。
-- **二审授权边界**：仅限对已交付 MR 亲验后批/报，**严禁**借此重派 blocked/failed、改合同 `backend/model/max_attempts` 或换 harness。
-
-## 4. 已知问题 / 下一步（按优先级）
-
-| # | 事项 | 状态 | 入口 |
-|---|---|---|---|
-| 0c | **G0「假红」**：`_ssh_exec` 超时/INTERNALERROR 判 environment 却计失败；`1831755f` g0 指全量 pytest | 未修 | `ledger/gates.py:_ssh_exec`、`_g0` |
-| 1f | **W2-A MR `f4bb26c0`（`429348a`）亲验出的 4 缺陷（已二次打回，Attempt #10 返工中）**：① `_turn_result` 漏读 `JSONResponse.body` 致池拒模型回 `code:0` 假成功信封；② 显式 `driver:"kimi-native"` 带 `dispatch_id`/`worktree` 时 SDK 会话错绑 `kimi-native`；③ 未注册 `body["driver"]` 未回 40001；④ Claude/Codex `steer` 误传 `queued_hint=True` | **已打回（MR `f4bb26c0` revoked，合同未改），Attempt #10(`cc2a89a6`) 在原会话 `01a2b281` 返工中（非 stale attempts 将到 10/12）**；交付后须亲验新 MR | `bridge/api_sessions.py`、`bridge/driver_router.py`、`bridge/drivers/` |
+- **`plan-driver-core-20261226`**：W1-A(`1be21f71`)、W2-A(`9a9ad4bd`) **均已 merged**（W2-A 二次返工 MR `fed2e9ec` head `09c13ac` v1.7.30，owner app 批一审 + agent 代批二审后已合入 `origin/main` 与 `github/main`，merge commit `1680ab7`）；**W2-B(`47fa76e1`) `running`**（`codex@mac`，会话 `01a2b393...`，桥目标版本递增，依赖 W2-A 已满足自动拉起）。
+- **网关 unwalled-api**：**v1.4.5**（`5014034` 合 `che`）已在 146 compose 上线（healthy）——修 keepalive 后上游超时不 failover；profile 16 未改。回滚：`docker-compose.yml` 指回 `:1.4.4`（备份 `docker-compose.yml.bak-1.4.5-a1-*`）后 `docker compose up -d`。
+- **`plan-driver-ext-clients-20261226`**：owner 已于 **02:08:37** 在 app 亲手 `start_plan`（事件 `plan_started actor_type='human'`）。因 DAG 未声明对计划一的依赖边，W3-A(`1fc56fb4`)、W5-Desktop(`23d4deca`)、W5-Android(`dd148db3`) 已 `running`（均原合同 `codex@mac`，基于 W2-B 前的 `6607a3d` 基线）；W4-A(`5d5f899d`) `pending`（依赖 W3-A merged）。**W3-A 与 W2-B 同改 `bridge/kimi_native_ws.py` 且抢版本/CHANGELOG，已报 owner 建议选项 A（退回 `draft` 停 W3-A/W4-A、保留两客户端任务跑完，W2-B merged+冒烟后再放行桥侧任务）或 B（全停退回 `draft`），等 owner 选 A/B 后执行**。客户端| 1f | ~~W2-A MR 缺陷~~（已解决：二次返工 MR `fed2e9ec` 4 项实测全过、已 merged 为 v1.7.30，main `1680ab7`） | 已合 main；**桥重启升级生效待 W2-B merged 后统一窗口（须 owner 确认）** | — |esponse.body` 致池拒模型回 `code:0` 假成功信封；② 显式 `driver:"kimi-native"` 带 `dispatch_id`/`worktree` 时 SDK 会话错绑 `kimi-native`；③ 未注册 `body["driver"]` 未回 40001；④ Claude/Codex `steer` 误传 `queued_hint=True` | **已打回（MR `f4bb26c0` revoked，合同未改），Attempt #10(`cc2a89a6`) 在原会话 `01a2b281` 返工中（非 stale attempts 将到 10/12）**；交付后须亲验新 MR | `bridge/api_sessions.py`、`bridge/driver_router.py`、`bridge/drivers/` |
 | 1d | **所有 harness 新建 502 / 模型标识不通**：`check_model_allowed` 裸名/前缀错位、claude/codex `POST /sessions` 忽略 `metadata.model`、bridge-proxy 把 400 改 502、安卓裸名猜测写死 | 未修（红线：校验层精确匹配；model_id→CLI 原生名由各 Driver 解析，不在 `api_sessions` 加 `backend.is_kimi()`） | 桥 `model_pool_cache.py`/`drivers`；账本 `bridge_tokens_api.py`；安卓 `SessionsActivity.kt` |
 | 1 | 桌面端新建会话误落到「调度任务区」（请求带 `__agent_dispatch__`） | 未修 | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID` |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
