@@ -50,7 +50,13 @@
 1. **二审亲验不能只看 G0/G1 绿**：W2-A 曾 G0/G1 全绿但 `resolve_driver_id` 把 15 个无标旧 Kimi 会话兜底成 `claude-stream-json` 造成串台。审 Driver/路由类 MR 时，用 `git archive <head_sha> bridge | tar -x -C /tmp/review-tree` 导出代码，设 `CLAUDE_BRIDGE_DIR` + `BRIDGE_BACKEND` 对本机真实 `sessions/*.json` 只读跑一遍 `resolve_driver_id` 分布，对比旧行为防串台。
 2. **打回与 attempts_exhausted 联动坑**：任务 `awaiting_merge` 打回需在同一事务里 `UPDATE merge_requests SET status='revoked'` + 插 `merge_decisions(decision='owner_reject', evidence含完整 reason)` + `transition_task('changes_requested', payload={'reason': 完整返工意见, ...})`（`request_changes` 的 `evidence` 需三源或 forced，跨库 `collect_evidence` 缺源键时可手动构造带 `collected_at` 的 dict 走 `request_changes(..., forced=True)` 或同事务 SQL+`insert_event`）。注意 `changes_requested` 若已有 attempts 数 ≥ `max_attempts`（默认 3）会被 `retry.py` 立刻判 `attempts_exhausted` 转 `blocked`！处理：用官方合同修订把 `max_attempts` 调大（如 5）后 `ledger.transition_task(tid,'pending',...)` 并清 `blocked_reason`，调度器会复用 active binding（同会话、同 worktree、HEAD 保留）并自动把 `rework_feedback` 全文注入 prompt。
 
-## 补充经验 2（2026-12-26 20:50 Codex 上下文撑满致 stale_head_redelivery）
+## 绝对红线（owner 2026-12-26 严令，违反即撤回）
+- **严禁主控或自动巡检擅自更改任务的 `backend`（harness，如 codex 改 kimi/claude）、模型（`model` / 指定模型名），或改动网关/回退链中的模型配置。**
+- **遇任务卡死、模型超时/断流、attempt 耗尽、`stale_head_redelivery` 等阻塞时：先排查清楚原因并如实报给 owner，由 owner 决定换后端/换模型/重派/修网关，绝不自行更换或绕过。**
+- 之前 2026-12-26 主控私换 W2-A 到 `kimi@mac` 已被 owner 严令撤回（MR `2743b0af` 已 revoked，合同已恢复 `codex@mac`）。
+
+## 历史排查记录（仅供参考诊断，不得擅自据此换 harness/模型）
+### 补充经验 2（2026-12-26 20:50 Codex 上下文撑满致 stale_head_redelivery）
 - **现象与根因**：Codex 同会话反复跑全量 57KB prompt 后，上下文涨到 24 万 tokens 占满窗口 → 收到返工指令后立即触发 Codex 自动 `ContextCompaction`（耗时数分钟，期间零工具调用、HEAD 不变）→ 账本监控看到 HEAD 未变判 `stale_head_redelivery`（或 `stale`）提前把 attempt 关掉、任务转 `blocked`，导致压缩完也没法继续写代码，worktree 零改动。
 - **诊断方法**：Mac 上查 `~/.codex/sessions/YYYY/MM/DD/rollout-*-<session_id>.jsonl` 末尾是否有 `ContextCompaction` 或 `Another language model started...` 压缩摘要，对比 `attempts.finished_at` / `events` 的 `task.blocked` 时间戳。
 - **正确处理（不要再用同会话重派）**：换新干净会话 + 精简合同 `prompt`（4~5KB，去掉 54KB 全文规格书，改为让工人用 grep/sed 分段读 worktree 内 `docs/...spec.md` 对应小节；只写本轮要改的 2~3 个文件，指明 `git cherry-pick <已验证基线commit>` 取回上轮成果）。换会话步骤：Mac 本地 curl 停删旧会话（`POST http://127.0.0.1:9101/api/v1/sessions/<sid>:delete`，token 在 `~/.claude-bridge/token`；注意 146 `data/runner.json` 里 `token_file` 是 Mac 本地路径，在 146 直接读会 401）→ `sa.repository.transition(bid,'TERMINATING',...)` → `sa.repository.release(bid, expected_version=..., terminal_reason_code='OWNER_RESET', evidence={'worker_confirmed_stopped': True})` → 更新合同 `prompt`/`max_attempts` → `transition_task('pending')` + 清 `blocked_reason`。新派单会以 `create_reason_code=OWNER_RESET` 新建会话和全新 worktree。
