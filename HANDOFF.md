@@ -22,7 +22,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 | 组件 | 独立开发仓 | 本机位置 | 部署机 | 当前版本 |
 |---|---|---|---|---|
-| 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.24**（`57402e8`，已部署 146 并重启 inbox/scheduler；**已移除 `codex_zcode` 免费窗与 `free_window` 别名，仅保留显式 ISO `run_at` 定时**；修 `submit_plan` 漏写 `run_mode` 列与探针 `BatchMode=yes`） |
+| 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.24**（`57402e8`，已部署 146 并重启 inbox/scheduler；已删 `codex_zcode` 免费窗与 `free_window` 别名，仅留 ISO `run_at`；修 `run_mode` 落库与探针 `BatchMode=yes`） |
 | 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（uvicorn :9100/9101/9102） | 本机 launchd 三服务（**v1.7.25** 均已重启生效）；146 `/mnt/存储/cotyk-bridge` 三服务（**v1.7.21**，尚未拉取 compact 修复）；零刻 `C:\Users\15689\cotyk-bridge`（v1.7.7） | 本机 **v1.7.25**（`072b362`）；146 仍 v1.7.21 |
 | 客户端 桌面（macOS / Windows） | `~/kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop`（MSI 在零刻打包） | 用户 Mac / Windows 装机 | **v1.1.33**（`b2cf186`，DMG 与 MSI 均已发 `app-latest`，`latest.json` 回读 sha256 通过；远端源码 main 已推） |
 | 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.38(81)**（`3af5b1e` + 发版脚本 tmpdir 修复，APK 已发 `app-latest` 并实测下载 sha256 一致；远端源码 main 已推） |
@@ -40,9 +40,9 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **多 Harness 接入已建两个 `manual` 计划，均 `awaiting_approval` 待 owner 审批启动（0 任务物化、inbox 可见）**：规格书 `cotyk-bridge/docs/20261226-driver-capability-extension-spec.md`（`0c4b258` Rev1.1）。
+- **多 Harness 接入已建两个 `manual` 计划，`awaiting_approval` 待 owner 审批启动（0 任务、inbox 可见）**：规格书 `cotyk-bridge/docs/20261226-driver-capability-extension-spec.md`（`0c4b258`）。
   1. `plan-driver-core-20261226`：W1-A（冻结 `session_meta.driver`+`driver_router`）→ W2-A（5 Driver 收编+写端点与 compact 切 `get_driver`）→ W2-B（`capabilities.py`+三态 `session.status`+新建绑 driver+读端点收口）。**先只启动这个**。
-  2. `plan-driver-ext-clients-20261226`：W3-A（未知原生事件 SQLite 归档）→ W4-A（受控 Native Extension+四道权限复核）桥内串行，跨仓并行 W5-Desktop / W5-Android（按能力控 `/compact`，桌面限流渲染 `provider.event`；**不 bump 不发版，iOS 完全不动**）。**须在计划一全 merged 且主控重启 9100/9101/9102 真机冒烟通过后再启动**。
+  2. `plan-driver-ext-clients-20261226`：W3-A（未知事件 SQLite 归档）→ W4-A（Native Extension+权限复核）桥内串行，跨仓并行 W5-Desktop / W5-Android（按能力控 `/compact` 等；**不 bump 不发版，iOS 不动**）。**须在计划一全 merged 且主控重启三桥冒烟通过后再启动**。
 - **stale draft（12-07/08，先判关单或重派；compact 进度提示已被本次计划覆盖，剩 `d87656c7` compact 独立 turn 语义未做）**：`8476531d`；`d87656c7`/`c8d2d61e`；`2f178437`；`abc7939d`；`bc4fbc70`。
 
 ## 4. 已知问题 / 下一步（按优先级）
