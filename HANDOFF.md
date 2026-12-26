@@ -53,7 +53,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
 | 3e | 账本 `BridgeClient.send_prompt` 未把合同 `model` 传给桥（仅校验额度，resume 时丢模型）；mac codex 周末/夜间曾盲发已下线 `auto:146codex` | 桥侧已修 v1.7.13 并重启 9101；**账本 `send_prompt` 丢 model 待修** | `task-ledger/ledger/bridge_client.py:73` |
 | 3c | 桥重启致孤儿 turn 静默中断（重启后内存 busy 丢失）：桌面与 iOS 已处理 `llm.failed`；**Android `WsClient.kt` 未处理 `llm.failed`**，桥启动扫孤儿 turn 补发事件也未做 | 待修 | `bridge/kimi_sdk_backend.py`；`kimi-mobile-app/WsClient.kt` |
-| 1e | **Mac 自更新脚本已修未发版**：原写死 `open -a "Kimi Mobile"` + `rm` 旧名导致报「更新失败」、旧 `COTYK.app` 合并残留多代 jar。已改按 DMG 包名暂存拷贝+`mv` 原子替换+失败回滚（沙盒两路验证过）；本机 `/Applications/COTYK.app` 已手动清掉 16 个旧 jar 并 codesign 通过（运行已是 1.1.33） | **owner 决定暂不发版，累积到下次大更新一起发**（代码已在 `main` `e5b2554`）；下次 1.1.33 自更新仍会用旧脚本报拉起失败，手动重开 App 即可 | `~/kimi-desktop/.../AppUpdater.kt` |
+| 1e | Mac 自更新写死 `Kimi Mobile` 致报「启动失败」：已修（按 DMG 包名暂存+原子替换+回滚，已推桌面 `main` `e5b2554`），本机已清残留旧 jar（运行已是 1.1.33） | **owner 定暂不发版，累积到下次大更新**；旧版自更新若报拉起失败，手动重开 App 即可 | `kimi-desktop/.../AppUpdater.kt` |
 | 3j | **146 桥未升 compact 修复**：本机三桥 v1.7.25 与桌面/Windows 1.1.33、安卓 1.1.38 均已发；146 `/mnt/存储/cotyk-bridge` 三服务仍 v1.7.21；iOS 按 owner 要求暂不动 | 待 146 桥升级窗口 | 146 `/mnt/存储/cotyk-bridge` |
 | 6 | 146 `cotyk-bridge-t-{key,idem}-heartbeat.service` + 本机 `ai.cotyk.*` 两枚（`/tmp` 测试残留，脚本已不在） | 待确认后清理 | `systemctl --user disable --now`；`launchctl bootout` |
 
