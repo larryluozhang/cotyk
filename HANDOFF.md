@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 04:12 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 04:35 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -23,7 +23,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 组件 | 独立开发仓 | 本机位置 | 部署机 | 当前版本 |
 |---|---|---|---|---|
 | 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.25**（`3cd8f7d`，已部署 146 并重启 scheduler/inbox） |
-| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 本机 9101(codex) 已运行 **v1.7.27**；9100/9102 运行 v1.7.25；146 v1.7.21；零刻 v1.7.7 | main **v1.7.30**（`1680ab7`，origin/github 均已推） |
+| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 本机 9100/9101 已运行 **v1.7.31**；**9102 仍 v1.7.25（有 busy 会话，owner 定稍后重启）**；146 v1.7.21；零刻 v1.7.7 | main **v1.7.31**（`eb5d5c0`，origin 已推；github 未推） |
 | 客户端 桌面（macOS / Windows） | `~/kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop`（MSI 在零刻打包） | 用户 Mac / Windows 装机 | **v1.1.33**（`b2cf186`，DMG/MSI 已发 `app-latest` 且 sha256 回读通过，main 已推） |
 | 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.38(81)**（`3af5b1e` + tmpdir 修复，APK 已发 `app-latest` 且 sha256 实测一致，main 已推） |
 | 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.25** / bridge **1.7.27** / macos **1.1.33** / android **1.1.38(81)**） |
@@ -44,6 +44,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 - **网关 unwalled-api**：**v1.4.5** 已在 146 上线（healthy，修 keepalive 后不 failover）；profile 16 未改。回滚：compose 指回 `:1.4.4` 后 `up -d`。
 - **`plan-driver-ext-clients-20261226`**：owner 批准**选项 A** 精细暂停桥侧任务：W3-A(`1fc56fb4`)、W4-A(`5d5f899d`) 均 `cancelled` 挂起（W3-A 未提交文件在原 worktree `7c26a376...` 及 `/tmp/w3a-hold-backup-023521`；恢复须 owner 确认计划一 merged+冒烟后走 `redispatch` 并在 note 写死新目标版本）。**W5-Android(`dd148db3`) 已 merged**（MR `001cdde8` 经 canary:auto+candidate 管道合入安卓 `origin/main` `ac152e0`，未发版/bump；worktree 自放 gitignored `local.properties` 过 G0，方案 1 不再执行）。**W5-Desktop(`23d4deca`) 也已 merged**（MR `46e916f8` G0/G1 过后经 canary+candidate 合入桌面 `main`，未发版/bump）。**仅剩 W2-B(`47fa76e1`) `blocked(contract_violation)`**（G1 越界白名单漏列的 `driver_router.py`+`test_endpoints_contract.py`，未重派，**等 owner 裁决**）；W3-A/W4-A `cancelled` 挂起。
 - **二审授权边界**：仅限对已交付 MR 亲验后批/报，**严禁**擅自重派 blocked/failed、改合同 `backend/model` 或换 harness；计划一全 merged 后重启三桥/冒烟仍须先报 owner 确认。
+- **v1.7.31 工作区修复已上线部分**：`/workspaces` 曾把任务 worktree 当独立工作区（mac:kimi 下拉框几十个 32 位 hex）；代码已推 `eb5d5c0`，9100/9101 已重启生效，**9102 待重启**。数据已清（见 §4 末行）。
 
 ## 4. 已知问题 / 下一步（按优先级）
 
@@ -59,6 +60,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 1e | Mac 自更新写死 `Kimi Mobile` 致启动失败：已修并推 `main` `e5b2554`（本机已 1.1.33） | **owner 定暂不发版**；旧版拉起失败手动重开 | `kimi-desktop/.../AppUpdater.kt` |
 | 3j | **146 桥未升 compact 修复**：本机三桥已 v1.7.25；146 `/mnt/存储/cotyk-bridge` 三服务仍 v1.7.21；iOS 不动 | 待 146 升级窗口 | 146 `/mnt/存储/cotyk-bridge` |
 | 6 | 146 `cotyk-bridge-t-{key,idem}-heartbeat.service` + 本机 `ai.cotyk.*` 两枚（`/tmp` 测试残留，脚本已不在） | 待确认后清理 | `systemctl --user disable --now`；`launchctl bootout` |
+| 7 | **9102（mac:kimi）未重启到 v1.7.31**：仍有 5 个 busy 会话（店小虾客服/pdf 翻译/桌面告警排查/讲章资料/本对话），owner 定稍后重启 | 待重启 | `launchctl kickstart -k gui/$(id -u)/com.cherrot.kimi-bridge`；重启前查 `:9102/api/v1/sessions` 的 busy |
 
 ## 5. 工作规矩（must-know）
 
