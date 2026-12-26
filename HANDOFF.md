@@ -40,7 +40,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **`plan-driver-core-20261226`**：W1-A **merged**（`aaa0fd3`）；W2-A(`9a9ad4bd`) **running**（已撤回私换 kimi 违规操作，恢复原 `codex@mac` 重派 attempt#7；Kimi MR `2743b0af` 已撤）→ W2-B(`47fa76e1`) pending（`codex`）。**红线：严禁擅自更换 harness/backend、模型、网关回退链；遇卡死/失败一律停下报 owner 决策。**
+- **`plan-driver-core-20261226`**：W1-A **merged**（`aaa0fd3`）；W2-A(`9a9ad4bd`) **blocked `attempts_exhausted`**（原 `codex@mac` attempt#7 响应慢 5min 未落盘被账本判 `empty_delivery` 收卷而 Codex 实际仍在干活，等 owner 决策）；W2-B pending（`codex`）。**红线：严禁擅自更换 harness/backend、模型、网关回退链；遇卡死/失败一律停下报 owner 决策。**
 - **`plan-driver-ext-clients-20261226` 已 `materialized`，4 任务全为 `draft`**：W3-A(`1fc56fb4`)→W4-A(`5d5f899d`)、W5-Desktop(`23d4deca`)、W5-Android(`dd148db3`)。**放行前提**：计划一全 merged → 0 running 时重启本机三桥冒烟通过 → `start_plan`。客户端不 bump 不发版，iOS 不动。
 - **二审代批（owner 12-26 授权）**：桥 MR 进批2 按 `scripts/watch-driver-arch.md` 亲验后代批（cron 15min 巡检）。
 - **stale draft（12-07/08）**：`8476531d`；`d87656c7`/`c8d2d61e`；`2f178437`；`abc7939d`；`bc4fbc70`。
