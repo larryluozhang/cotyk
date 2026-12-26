@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 04:35 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 05:38 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -23,7 +23,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 组件 | 独立开发仓 | 本机位置 | 部署机 | 当前版本 |
 |---|---|---|---|---|
 | 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.25**（`3cd8f7d`，已部署 146 并重启 scheduler/inbox） |
-| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 本机 9100/9101 已运行 **v1.7.31**；**9102 仍 v1.7.25（有 busy 会话，owner 定稍后重启）**；146 v1.7.21；零刻 v1.7.7 | main **v1.7.31**（`eb5d5c0`，origin 已推；github 未推） |
+| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 9100/9101 运行 v1.7.31（main 已 1.7.32 未重启）；**9102 仍 v1.7.25（busy 会话未清）**；146 v1.7.21；零刻 v1.7.7 | main **v1.7.32**（`6913041`，origin/github 已推） |
 | 客户端 桌面（macOS / Windows） | `~/kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop`（MSI 在零刻打包） | 用户 Mac / Windows 装机 | **v1.1.33**（`b2cf186`，DMG/MSI 已发 `app-latest` 且 sha256 回读通过，main 已推） |
 | 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.38(81)**（`3af5b1e` + tmpdir 修复，APK 已发 `app-latest` 且 sha256 实测一致，main 已推） |
 | 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.25** / bridge **1.7.27** / macos **1.1.33** / android **1.1.38(81)**） |
@@ -40,10 +40,10 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **`plan-driver-core-20261226`**：W1-A(`1be21f71`)、W2-A(`9a9ad4bd`) **均已 merged**（W2-A 二次返工 MR `fed2e9ec` head `09c13ac` v1.7.30，owner app 批一审 + agent 代批二审后已合入 `origin/main` 与 `github/main`，merge commit `1680ab7`）；**W2-B(`47fa76e1`) `running`**（`codex@mac`，会话 `01a2b393...`，桥目标版本递增，依赖 W2-A 已满足自动拉起）。
+- **`plan-driver-core-20261226` 全 merged**：W1-A/W2-A 早已 merged；**W2-B(`47fa76e1`) 已 merged**（owner 批方案 A：merge `eb5d5c0` 解 CHANGELOG 冲突升 **v1.7.32** `062d6a6` + `allowed_paths` 补漏列 2 文件，原 Attempt #1 重跑 G0/G1 过、零 Codex 重派；MR `87d54c13` 代批合入 `origin/github` `6913041`）。账本**无 running/pending/blocked/reviewing 任务**。下一步：owner 许可后重启三桥+冒烟（注意 **9102 有 5 个 owner 会话 busy**）。
 - **网关 unwalled-api**：**v1.4.5** 已在 146 上线（healthy，修 keepalive 后不 failover）；profile 16 未改。回滚：compose 指回 `:1.4.4` 后 `up -d`。
-- **`plan-driver-ext-clients-20261226`**：owner 批准**选项 A** 精细暂停桥侧任务：W3-A(`1fc56fb4`)、W4-A(`5d5f899d`) 均 `cancelled` 挂起（W3-A 未提交文件在原 worktree `7c26a376...` 及 `/tmp/w3a-hold-backup-023521`；恢复须 owner 确认计划一 merged+冒烟后走 `redispatch` 并在 note 写死新目标版本）。**W5-Android(`dd148db3`) 已 merged**（MR `001cdde8` 经 canary:auto+candidate 管道合入安卓 `origin/main` `ac152e0`，未发版/bump；worktree 自放 gitignored `local.properties` 过 G0，方案 1 不再执行）。**W5-Desktop(`23d4deca`) 也已 merged**（MR `46e916f8` G0/G1 过后经 canary+candidate 合入桌面 `main`，未发版/bump）。**仅剩 W2-B(`47fa76e1`) `blocked(contract_violation)`**（G1 越界白名单漏列的 `driver_router.py`+`test_endpoints_contract.py`，未重派，**等 owner 裁决**）；W3-A/W4-A `cancelled` 挂起。
-- **二审授权边界**：仅限对已交付 MR 亲验后批/报，**严禁**擅自重派 blocked/failed、改合同 `backend/model` 或换 harness；计划一全 merged 后重启三桥/冒烟仍须先报 owner 确认。
+- **`plan-driver-ext-clients-20261226`**：W3-A(`1fc56fb4`)、W4-A(`5d5f899d`) `cancelled` 挂起（W3-A 现场备份 `/tmp/w3a-hold-backup-023521` 与原 worktree `7c26a376...`；恢复须 owner 确认走 `redispatch` 并在 note 写死目标版本，W4-A 须在 W3-A merged 后）。W5-Android(`dd148db3`)、W5-Desktop(`23d4deca`) 均已 merged（均未 bump/发版）。
+- **二审授权边界**：仅限已交付 MR 亲验后批/报，严禁擅改 harness/模型/网关；三桥重启/冒烟与 W3-A/W4-A 恢复均须 owner 确认。
 - **v1.7.31 工作区修复已上线部分**：`/workspaces` 曾把任务 worktree 当独立工作区（mac:kimi 下拉框几十个 32 位 hex）；代码已推 `eb5d5c0`，9100/9101 已重启生效，**9102 待重启**。数据已清（见 §4 末行）。
 
 ## 4. 已知问题 / 下一步（按优先级）
