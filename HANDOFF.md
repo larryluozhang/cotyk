@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 02:42 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 02:48 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -22,6 +22,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 | 组件 | 独立开发仓 | 本机位置 | 部署机 | 当前版本 |
 |---|---|---|---|---|
+| 1g | **W5-Android(`dd148db3`) G0 缺 `ANDROID_HOME`**：合同 G0 只带 `JAVA_HOME`，主仓靠 gitignored `local.properties` 找 SDK，worktree 没有它导致 G0 必报 `SDK location not found`（判 environment 免 `max_attempts` 但计 `max_reworks` 默认 2） | **未修（未擅改合同）**，等 owner 批是否给 G0 加 `ANDROID_HOME=/Users/cherrot/Library/Android/sdk` | `dd148db3` `g0_command` |
 | 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.25**（`3cd8f7d`，已部署 146 并重启 scheduler/inbox） |
 | 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 本机 9101(codex) 已运行 **v1.7.27**；9100/9102 运行 v1.7.25；146 v1.7.21；零刻 v1.7.7 | main **v1.7.30**（`1680ab7`，origin/github 均已推） |
 | 客户端 桌面（macOS / Windows） | `~/kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop`（MSI 在零刻打包） | 用户 Mac / Windows 装机 | **v1.1.33**（`b2cf186`，DMG/MSI 已发 `app-latest` 且 sha256 回读通过，main 已推） |
@@ -41,8 +42,8 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 ## 3. 此刻在途（账本）
 
 - **`plan-driver-core-20261226`**：W1-A(`1be21f71`)、W2-A(`9a9ad4bd`) **均已 merged**（W2-A 二次返工 MR `fed2e9ec` head `09c13ac` v1.7.30，owner app 批一审 + agent 代批二审后已合入 `origin/main` 与 `github/main`，merge commit `1680ab7`）；**W2-B(`47fa76e1`) `running`**（`codex@mac`，会话 `01a2b393...`，桥目标版本递增，依赖 W2-A 已满足自动拉起）。
-- **网关 unwalled-api**：**v1.4.5**（`5014034` 合 `che`）已在 146 compose 上线（healthy）——修 keepalive 后上游超时不 failover；profile 16 未改。回滚：`docker-compose.yml` 指回 `:1.4.4`（备份 `docker-compose.yml.bak-1.4.5-a1-*`）后 `docker compose up -d`。
-- **`plan-driver-ext-clients-20261226`**：owner 02:08 在 app 启动后，经 owner 批准**选项 A 精细暂停桥侧任务**：W3-A(`1fc56fb4`) 已单会话 steer 停手（Codex `task_complete`，attempt/task 均落 `cancelled`，未提交的 `native_event_log.py`/`api_native_events.py` 保留在原 worktree `7c26a376...` 并备份于 `/tmp/w3a-hold-backup-023521`）；W4-A(`5d5f899d`) 也已落 `cancelled` 挂起（防 W3-A 不在时误派）。**恢复方式（须 owner 确认计划一全 merged+三桥冒烟后）**：官方 `POST /api/v1/tasks/{prefix}/action` `action="redispatch"`（`cancelled→pending` 法定，W3-A 复用 ACTIVE binding 续现场；**注意检查合同 `prompt` 指定的目标版本号需大于届时 `origin/main` 版本，且先核依赖**）。**保留在跑**：W5-Desktop(`23d4deca`)、W5-Android(`dd148db3`) 独立仓继续跑，均 `codex@mac`，不发版/bump。
+- **网关 unwalled-api**：**v1.4.5** 已在 146 上线（healthy，修 keepalive 后不 failover）；profile 16 未改。回滚：compose 指回 `:1.4.4` 后 `up -d`。
+- **`plan-driver-ext-clients-20261226`**：owner 02:08 在 app 启动后，经 owner 批准**选项 A 精细暂停桥侧任务**：W3-A(`1fc56fb4`) 已单会话 steer 停手（Codex `task_complete`，attempt/task 均落 `cancelled`，未提交的 `native_event_log.py`/`api_native_events.py` 保留在原 worktree `7c26a376...` 并备份于 `/tmp/w3a-hold-backup-023521`）；W4-A(`5d5f899d`) 也已落 `cancelled` 挂起（防 W3-A 不在时误派）。**恢复须 owner 确认计划一 merged+冒烟后**走官方 `redispatch`（`cancelled→pending` 法定；注意合同目标版本需大于届时 `main`）。**保留在跑**：W5-Desktop(`23d4deca`)、W5-Android(`dd148db3`) 独立仓继续跑，均 `codex@mac`，不发版/bump。
 - **二审授权边界**：仅限对已交付 MR 亲验后批/报，**严禁**擅自重派 blocked/failed、改合同 `backend/model` 或换 harness；计划一全 merged 后重启三桥/冒烟仍须先报 owner 确认。
 
 ## 4. 已知问题 / 下一步（按优先级）
@@ -88,7 +89,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 - 登 146 一律 `ssh 146`；主机名 **`deck` 指 Steam Deck**（`ssh daiker` 192.168.2.130 / `ssh deck` 100.98.174.38），别混到 146。
 - 客户端与桥的「worktree」是两套东西：Kimi Code 自带 `~/.kimi-code/worktrees/<encodeWorkDirKey(repo)>/`（会话级，managed）；桥的 `$CLAUDE_BRIDGE_WORKTREE_DIR/worktrees/<wsid>`（本机默认 `~/.claude-bridge/worktrees/<wsid>`，任务级，分支 `bridge/<wsid>`）。
-- **合同严禁写 `push origin main`**（绕过全部门禁直推）。交付留 `bridge/<wsid>` 分支；中央仓 `pre-receive` 只认 push option `-o cotyk-merge-gate`（merge_gate）或 `-o cotyk-allow-main=<理由>`（人工，**钩子不继承客户端环境变量**，两仓须 `receive.advertisePushOptions=true`）。
+- **合同严禁写 `push origin main`**。交付留 `bridge/<wsid>` 分支；中央仓 `pre-receive` 只认 push option `-o cotyk-merge-gate` 或 `-o cotyk-allow-main=<理由>`（须开 `receive.advertisePushOptions=true`）。
 - 伞仓 `ledger/` `bridge/` 是只读快照，别直接改；改独立仓再重新同步（脚本见 `scripts/SNAPSHOT-SYNC.txt`）。
 
 ---
