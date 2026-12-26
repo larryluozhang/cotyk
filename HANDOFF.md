@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 02:26 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 02:42 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -42,7 +42,13 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 - **`plan-driver-core-20261226`**：W1-A(`1be21f71`)、W2-A(`9a9ad4bd`) **均已 merged**（W2-A 二次返工 MR `fed2e9ec` head `09c13ac` v1.7.30，owner app 批一审 + agent 代批二审后已合入 `origin/main` 与 `github/main`，merge commit `1680ab7`）；**W2-B(`47fa76e1`) `running`**（`codex@mac`，会话 `01a2b393...`，桥目标版本递增，依赖 W2-A 已满足自动拉起）。
 - **网关 unwalled-api**：**v1.4.5**（`5014034` 合 `che`）已在 146 compose 上线（healthy）——修 keepalive 后上游超时不 failover；profile 16 未改。回滚：`docker-compose.yml` 指回 `:1.4.4`（备份 `docker-compose.yml.bak-1.4.5-a1-*`）后 `docker compose up -d`。
-- **`plan-driver-ext-clients-20261226`**：owner 已于 **02:08:37** 在 app 亲手 `start_plan`（事件 `plan_started actor_type='human'`）。因 DAG 未声明对计划一的依赖边，W3-A(`1fc56fb4`)、W5-Desktop(`23d4deca`)、W5-Android(`dd148db3`) 已 `running`（均原合同 `codex@mac`，基于 W2-B 前的 `6607a3d` 基线）；W4-A(`5d5f899d`) `pending`（依赖 W3-A merged）。**W3-A 与 W2-B 同改 `bridge/kimi_native_ws.py` 且抢版本/CHANGELOG，已报 owner 建议选项 A（退回 `draft` 停 W3-A/W4-A、保留两客户端任务跑完，W2-B merged+冒烟后再放行桥侧任务）或 B（全停退回 `draft`），等 owner 选 A/B 后执行**。客户端| 1f | ~~W2-A MR 缺陷~~（已解决：二次返工 MR `fed2e9ec` 4 项实测全过、已 merged 为 v1.7.30，main `1680ab7`） | 已合 main；**桥重启升级生效待 W2-B merged 后统一窗口（须 owner 确认）** | — |esponse.body` 致池拒模型回 `code:0` 假成功信封；② 显式 `driver:"kimi-native"` 带 `dispatch_id`/`worktree` 时 SDK 会话错绑 `kimi-native`；③ 未注册 `body["driver"]` 未回 40001；④ Claude/Codex `steer` 误传 `queued_hint=True` | **已打回（MR `f4bb26c0` revoked，合同未改），Attempt #10(`cc2a89a6`) 在原会话 `01a2b281` 返工中（非 stale attempts 将到 10/12）**；交付后须亲验新 MR | `bridge/api_sessions.py`、`bridge/driver_router.py`、`bridge/drivers/` |
+- **`plan-driver-ext-clients-20261226`**：owner 02:08 在 app 启动后，经 owner 批准**选项 A 精细暂停桥侧任务**：W3-A(`1fc56fb4`) 已单会话 steer 停手（Codex `task_complete`，attempt/task 均落 `cancelled`，未提交的 `native_event_log.py`/`api_native_events.py` 保留在原 worktree `7c26a376...` 并备份于 `/tmp/w3a-hold-backup-023521`）；W4-A(`5d5f899d`) 也已落 `cancelled` 挂起（防 W3-A 不在时误派）。**恢复方式（须 owner 确认计划一全 merged+三桥冒烟后）**：官方 `POST /api/v1/tasks/{prefix}/action` `action="redispatch"`（`cancelled→pending` 法定，W3-A 复用 ACTIVE binding 续现场；**注意检查合同 `prompt` 指定的目标版本号需大于届时 `origin/main` 版本，且先核依赖**）。**保留在跑**：W5-Desktop(`23d4deca`)、W5-Android(`dd148db3`) 独立仓继续跑，均 `codex@mac`，不发版/bump。
+- **二审授权边界**：仅限对已交付 MR 亲验后批/报，**严禁**擅自重派 blocked/failed、改合同 `backend/model` 或换 harness；计划一全 merged 后重启三桥/冒烟仍须先报 owner 确认。
+
+## 4. 已知问题 / 下一步（按优先级）
+
+| # | 事项 | 状态 | 入口 |
+|---|---|---|---|
 | 1d | **所有 harness 新建 502 / 模型标识不通**：`check_model_allowed` 裸名/前缀错位、claude/codex `POST /sessions` 忽略 `metadata.model`、bridge-proxy 把 400 改 502、安卓裸名猜测写死 | 未修（红线：校验层精确匹配；model_id→CLI 原生名由各 Driver 解析，不在 `api_sessions` 加 `backend.is_kimi()`） | 桥 `model_pool_cache.py`/`drivers`；账本 `bridge_tokens_api.py`；安卓 `SessionsActivity.kt` |
 | 1 | 桌面端新建会话误落到「调度任务区」（请求带 `__agent_dispatch__`） | 未修 | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID` |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
@@ -52,38 +58,4 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 3j | **146 桥未升 compact 修复**：本机三桥已 v1.7.25；146 `/mnt/存储/cotyk-bridge` 三服务仍 v1.7.21；iOS 不动 | 待 146 升级窗口 | 146 `/mnt/存储/cotyk-bridge` |
 | 6 | 146 `cotyk-bridge-t-{key,idem}-heartbeat.service` + 本机 `ai.cotyk.*` 两枚（`/tmp` 测试残留，脚本已不在） | 待确认后清理 | `systemctl --user disable --now`；`launchctl bootout` |
 
-## 5. 工作规矩（must-know）
 
-- **派工**：`ssh 146 "cd ~/task-ledger && python3 scripts/dispatch_nl.py '一句话'"`（`--host --backend --title --dry-run --deps`）。派前查同仓在途，**并行上限 2**，有依赖必须 `--deps`。
-- **服务端变更纪律**（改 task-ledger / cotyk-bridge 必做）：① 升 `VERSION` + `CHANGELOG.md`；② `git push origin main`（146 中央仓=部署源，须带 `-o cotyk-allow-main=<理由>` 或 `-o cotyk-merge-gate`），**GitHub 只能从 mac 推**；③ 146 `git pull` + **重启 systemd --user 服务**；④ 伞仓快照 + `.snapshot-versions`。
-- **发版（客户端）**：必走 `scripts/release-upload.sh`（本地版本须严格大于远端 latest）；三处版本号齐跳；UI 改动先读 `ui-design-system` skill（§10 九阶段清单是发版门槛）。
-- **修复写完不重启服务 ≠ 生效**；版本号/哈希必须实测回读。
-- **产品化意识**：默认代码路径必须通用，严禁写死个人网关地址、别名（如 `auto:146codex`）、促销时段、本机绝对路径；环境差异走显式配置+能力协商+清晰报错。
-- **不可擅改铁律（owner 12-26 立，凌驾一切）**：严禁未经人类当次确定性许可改 harness/backend、模型、网关配置/回退链（排障只读）；严禁私改合同门禁/语义或为跑通而反复重派烧 token；遇阻塞「只读排查→报方案与成本→停下等许可→执行→回读」。模糊授权（如代审二审）绝不外推为可换 harness/改网关；cron/子代理同受此约束（详见 `~/AGENTS.md` §0）。
-- **文件字段分工**：交接文档=现在，memos=经验，账本=待办，git=过去。
-
-## 6. 交班仪式（会话结束前）
-
-1. 改了 §1-§4 任何事实（版本、在途、问题状态）→ 当场改本文件。
-2. **条目解决即删行**：§3/§4 已完成/已修的条目直接从表里删掉或改状态，**不要留历史**——历史归 git log 和账本，不归本文件。
-3. 有新教训/方法论 → `add_memory` 进 MemOS，带日期 +「北京时间」+ 路径/命令/验证；通用工具知识只进 MemOS 或全局 AGENTS.md，**不进本文件**。
-4. 有新的待办 → 进账本（或先写 §4 表）。
-5. 未提交/未推送的改动在 §4 写明（仓 + 分支 + 一句话），别只留在对话里。
-6. 本文件 `git -C ~/cotyk add HANDOFF.md && git commit`（仅此文件，顺手带上快照改动一起提交可以，但别提交别人的未跟踪文件）。
-
-## 7. 常见陷阱（只写 cotyk 专属、反复踩的）
-
-- **重启 `com.cherrot.kimi-web`（58627）= 重启当前主控会话宿主**：须延时后台执行（别在工具中途杀自己进程），重启后实测 `/api/v1/meta` 的 `server_version` 与 PID。
-- 合同 `gates` 必须数组 `["G0","G1"]`；解除 blocked 用 `transition_task` 后 commit 并清 `blocked_reason`。
-- **网关（unwalled-api 等）配置未经 owner 明示许可不得改动**（owner 2026-12-26 明确指示）。
-- 零刻打 MSI 用 `C:\gradle-8.14.4\bin\gradle.bat packageMsi --no-daemon`；`release-upload.sh` 走代理需 `HTTPS_PROXY`+`https_proxy` 同带。
-- 桥查队列必须带 `?status=queued`；重启 `kimi-web` 或 9101 前先看在跑任务。
-
-- 登 146 一律 `ssh 146`；主机名 **`deck` 指 Steam Deck**（`ssh daiker` 192.168.2.130 / `ssh deck` 100.98.174.38），别混到 146。
-- 客户端与桥的「worktree」是两套东西：Kimi Code 自带 `~/.kimi-code/worktrees/<encodeWorkDirKey(repo)>/`（会话级，managed）；桥的 `$CLAUDE_BRIDGE_WORKTREE_DIR/worktrees/<wsid>`（本机默认 `~/.claude-bridge/worktrees/<wsid>`，任务级，分支 `bridge/<wsid>`）。
-- **合同严禁写 `push origin main`**（绕过全部门禁直推）。交付留 `bridge/<wsid>` 分支；中央仓 `pre-receive` 只认 push option `-o cotyk-merge-gate`（merge_gate）或 `-o cotyk-allow-main=<理由>`（人工，**钩子不继承客户端环境变量**，两仓须 `receive.advertisePushOptions=true`）。
-- 伞仓 `ledger/` `bridge/` 是只读快照，别直接改；改独立仓再重新同步（脚本见 `scripts/SNAPSHOT-SYNC.txt`）。
-
----
-
-**什么不该放进本文件**：全局工具知识（MemOS 查询/写入、kimi-code hook、/tmp 下的环境坑、服务地址与 token 路径）、已完成任务的历史、大段结论/methodology。这些放 MemOS 或全局 AGENTS.md。本文件上限：≤150 行、≤12KB（hook 超限会警告，并按「先保头」§0/§1/§3/§4 + 其余降级成目录的方式截断）。
