@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 06:10 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 06:25 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -40,16 +40,16 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **`plan-driver-core-20261226` 全 merged 且 9100/9101 已上线 v1.7.32**：W1-A/W2-A/W2-B 全 merged（W2-B MR `87d54c13` head `062d6a6` v1.7.32 合入 main `6913041`）。owner 05:50 许可后已重启 **9100/9101 → v1.7.32 并冒烟通过**（详情 `driver+capabilities`、WS v2/v3 各单发 1 次 `session.status` 无 `unknown`）；**9102 保持 v1.7.25 未重启**（有 busy 会话），`:58627` 未动。
+- **`plan-driver-core-20261226` 全 merged 且 9100/9101 已上线 v1.7.32**：W2-B MR `87d54c13` 合入 main `6913041`；owner 许可后已重启 9100/9101 → v1.7.32 并冒烟通过；9102 仍 v1.7.25 未重启（有 busy 会话），`:58627` 未动。
 - **网关 unwalled-api**：**v1.4.5** 已在 146 上线（healthy，修 keepalive 后不 failover）；profile 16 未改。回滚：compose 指回 `:1.4.4` 后 `up -d`。
-- **`plan-driver-ext-clients-20261226`**：W3-A(`1fc56fb4`)、W4-A(`5d5f899d`) 经 owner 05:50 授权已走官方 `redispatch` 回 `pending`（note 写死递增版本规则覆盖合同旧版本号）。**W3-A 已 `running`**（Attempt #2 `479883ae`，原会话 `01a2b390-98c1...` 原 worktree `7c26a376...`，草稿已 checkpoint `a73481e` 并 merge `6913041`，目标版本 **`1.7.33`**）；**W4-A 因 DAG 依赖 W3-A `merged` 停在 `pending` 排队**（W3-A merged 后自动派出，目标版本届时基线+1patch 预计 **`1.7.34`**）。W5-Android/W5-Desktop 已 merged（未 bump/发版）。
+- **`plan-driver-ext-clients-20261226`**：**W3-A(`1fc56fb4`) 已交付 MR `a2b75656`**（`37de0024` v1.7.33，G0/G1 过，`awaiting_merge`），**主控亲验发现 Codex 探针高频误归档缺陷，未批未打回（`open`），等 owner 裁决**（见 §4 1i）。W4-A(`5d5f899d`) `pending` 等 W3-A `merged`。W5 两客户端已 merged。
 - **二审授权边界**：仅限已交付 MR 亲验后批/报，严禁擅改 harness/模型/网关；三桥重启/冒烟与 W3-A/W4-A 恢复均须 owner 确认。
-- **工作区修复**：`/workspaces` 误把任务 worktree 当独立工作区已修（`eb5d5c0` 已含在 v1.7.32），9100/9101 已生效，9102 待重启。
 
 ## 4. 已知问题 / 下一步（按优先级）
 
 | # | 事项 | 状态 | 入口 |
 |---|---|---|---|
+| 1i | **W3-A MR `a2b75656` Codex 探针误归档高频增量帧**：`codex_backend.py:893` 白名单只列 7 项，`item/commandExecution/outputDelta`、`item/reasoning/*Delta`、`turn/diff/updated` 等 `handle` 返回 `[]` 的高频帧被当未知事件归档，刷爆每会话 500 条上限 | **未批未打回，等 owner 裁决** | MR `a2b75656` |
 | 1h | 安卓新 worktree 无 `local.properties` 时 G0 需带 `ANDROID_HOME` | 后续派单注意 | `g0_command` |
 | 0c | **G0「假红」**：`_ssh_exec` 超时/INTERNALERROR 判 environment 却计失败；`1831755f` g0 指全量 pytest | 未修 | `ledger/gates.py:_ssh_exec`、`_g0` |
 | 1d | **所有 harness 新建 502 / 模型标识不通**：`check_model_allowed` 裸名/前缀错位、claude/codex `POST /sessions` 忽略 `metadata.model`、bridge-proxy 把 400 改 502、安卓裸名猜测写死 | 未修（红线：校验层精确匹配；model_id→CLI 原生名由各 Driver 解析，不在 `api_sessions` 加 `backend.is_kimi()`） | 桥 `model_pool_cache.py`/`drivers`；账本 `bridge_tokens_api.py`；安卓 `SessionsActivity.kt` |
