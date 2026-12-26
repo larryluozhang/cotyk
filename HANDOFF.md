@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 02:48 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 03:00 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -22,7 +22,6 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 | 组件 | 独立开发仓 | 本机位置 | 部署机 | 当前版本 |
 |---|---|---|---|---|
-| 1g | **W5-Android(`dd148db3`) G0 缺 `ANDROID_HOME`**：合同 G0 只带 `JAVA_HOME`，主仓靠 gitignored `local.properties` 找 SDK，worktree 没有它导致 G0 必报 `SDK location not found`（判 environment 免 `max_attempts` 但计 `max_reworks` 默认 2） | **未修（未擅改合同）**，等 owner 批是否给 G0 加 `ANDROID_HOME=/Users/cherrot/Library/Android/sdk` | `dd148db3` `g0_command` |
 | 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.25**（`3cd8f7d`，已部署 146 并重启 scheduler/inbox） |
 | 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 本机 9101(codex) 已运行 **v1.7.27**；9100/9102 运行 v1.7.25；146 v1.7.21；零刻 v1.7.7 | main **v1.7.30**（`1680ab7`，origin/github 均已推） |
 | 客户端 桌面（macOS / Windows） | `~/kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop`（MSI 在零刻打包） | 用户 Mac / Windows 装机 | **v1.1.33**（`b2cf186`，DMG/MSI 已发 `app-latest` 且 sha256 回读通过，main 已推） |
@@ -43,13 +42,14 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 - **`plan-driver-core-20261226`**：W1-A(`1be21f71`)、W2-A(`9a9ad4bd`) **均已 merged**（W2-A 二次返工 MR `fed2e9ec` head `09c13ac` v1.7.30，owner app 批一审 + agent 代批二审后已合入 `origin/main` 与 `github/main`，merge commit `1680ab7`）；**W2-B(`47fa76e1`) `running`**（`codex@mac`，会话 `01a2b393...`，桥目标版本递增，依赖 W2-A 已满足自动拉起）。
 - **网关 unwalled-api**：**v1.4.5** 已在 146 上线（healthy，修 keepalive 后不 failover）；profile 16 未改。回滚：compose 指回 `:1.4.4` 后 `up -d`。
-- **`plan-driver-ext-clients-20261226`**：owner 02:08 在 app 启动后，经 owner 批准**选项 A 精细暂停桥侧任务**：W3-A(`1fc56fb4`) 已单会话 steer 停手（Codex `task_complete`，attempt/task 均落 `cancelled`，未提交的 `native_event_log.py`/`api_native_events.py` 保留在原 worktree `7c26a376...` 并备份于 `/tmp/w3a-hold-backup-023521`）；W4-A(`5d5f899d`) 也已落 `cancelled` 挂起（防 W3-A 不在时误派）。**恢复须 owner 确认计划一 merged+冒烟后**走官方 `redispatch`（`cancelled→pending` 法定；注意合同目标版本需大于届时 `main`）。**保留在跑**：W5-Desktop(`23d4deca`)、W5-Android(`dd148db3`) 独立仓继续跑，均 `codex@mac`，不发版/bump。
+- **`plan-driver-ext-clients-20261226`**：owner 批准**选项 A** 精细暂停桥侧任务：W3-A(`1fc56fb4`)、W4-A(`5d5f899d`) 均 `cancelled` 挂起（W3-A 未提交文件在原 worktree `7c26a376...` 及 `/tmp/w3a-hold-backup-023521`；恢复须 owner 确认计划一 merged+冒烟后走 `redispatch` 并在 note 写死新目标版本）。**W5-Android(`dd148db3`) 已 merged**（MR `001cdde8` 经 canary:auto+candidate 管道合入安卓 `origin/main` `ac152e0`，未发版/bump；worktree 自放 gitignored `local.properties` 过 G0，方案 1 不再执行）。**仅剩 W5-Desktop(`23d4deca`) `running`**（`codex@mac`，不发版/bump）。
 - **二审授权边界**：仅限对已交付 MR 亲验后批/报，**严禁**擅自重派 blocked/failed、改合同 `backend/model` 或换 harness；计划一全 merged 后重启三桥/冒烟仍须先报 owner 确认。
 
 ## 4. 已知问题 / 下一步（按优先级）
 
 | # | 事项 | 状态 | 入口 |
 |---|---|---|---|
+| 1h | **安卓 worktree 跑 G0 缺 `ANDROID_HOME`**：合同 G0 只带 `JAVA_HOME` 时新 worktree 无 `local.properties` 必报 `SDK location not found`；W5-Android 靠工人自放 gitignored `local.properties` 过关。后续安卓任务派单前宜在 G0 显式带 `ANDROID_HOME`（须派单时确认） | 已知未改模板 | 后续安卓任务合同 `g0_command` |
 | 0c | **G0「假红」**：`_ssh_exec` 超时/INTERNALERROR 判 environment 却计失败；`1831755f` g0 指全量 pytest | 未修 | `ledger/gates.py:_ssh_exec`、`_g0` |
 | 1d | **所有 harness 新建 502 / 模型标识不通**：`check_model_allowed` 裸名/前缀错位、claude/codex `POST /sessions` 忽略 `metadata.model`、bridge-proxy 把 400 改 502、安卓裸名猜测写死 | 未修（红线：校验层精确匹配；model_id→CLI 原生名由各 Driver 解析，不在 `api_sessions` 加 `backend.is_kimi()`） | 桥 `model_pool_cache.py`/`drivers`；账本 `bridge_tokens_api.py`；安卓 `SessionsActivity.kt` |
 | 1 | 桌面端新建会话误落到「调度任务区」（请求带 `__agent_dispatch__`） | 未修 | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID` |
