@@ -316,7 +316,7 @@ def gate_h2_repo(plan, registry, probed=None):
 
 def _ssh_probe_repo(host, host_cfg, repo):
     ssh_target = host_cfg.get("ssh", host)
-    cmd = ["ssh", "-o", "BatchMode", "-o", "ConnectTimeout", "5", ssh_target,
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ssh_target,
            "git -C %s rev-parse --is-inside-work-tree" % json.dumps(repo)]
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=15)
@@ -483,87 +483,6 @@ def gate_h5_dag(plan):
     return _gate("H5", checks)
 
 
-def _parse_hhmm(text):
-    hour, minute = text.split(":")
-    return datetime.time(int(hour), int(minute))
-
-
-def _window_config(registry, backend):
-    windows = registry.get("windows") or {}
-    cfg = windows.get("codex_zcode")
-    if backend != "codex" or cfg is None:
-        return None
-    return cfg
-
-
-def _in_nightly(now_time, nightly):
-    start = _parse_hhmm(nightly["start"])
-    end = _parse_hhmm(nightly["end"])
-    if start <= end:
-        return start <= now_time <= end
-    return now_time >= start or now_time <= end
-
-
-def _next_window_start(now, nightly):
-    start = _parse_hhmm(nightly["start"])
-    candidate = now.replace(hour=start.hour, minute=start.minute,
-                            second=0, microsecond=0)
-    if candidate <= now:
-        candidate += datetime.timedelta(days=1)
-    return candidate.isoformat()
-
-
-def gate_h6_window(plan, registry, now=None):
-    checks = []
-    shanghai = datetime.timezone(datetime.timedelta(hours=8))
-    if now is None:
-        now = datetime.datetime.now(shanghai)
-    elif now.tzinfo is None:
-        now = now.replace(tzinfo=shanghai)
-    else:
-        now = now.astimezone(shanghai)
-
-    for stage in _stages(plan):
-        sid = _stage_id(stage)
-        backend = stage.get("backend")
-        cfg = _window_config(registry, backend)
-        if cfg is None:
-            checks.append(_check("h6.no_window", "pass",
-                                 "stage %s: no window constraint for backend %r" % (sid, backend)))
-            continue
-        nightly = cfg.get("nightly") or {}
-        weekend_extended = bool(cfg.get("weekend_extended"))
-        is_weekend = now.weekday() >= 5
-        in_window = _in_nightly(now.time(), nightly) or (weekend_extended and is_weekend)
-        if in_window:
-            checks.append(_check("h6.window_open", "pass",
-                                 "stage %s: codex window open at %s" % (sid, now.isoformat())))
-        else:
-            checks.append(_check("h6.quota_window_closed", "warning",
-                                 "stage %s: quota_window_closed, not_before=%s"
-                                 % (sid, _next_window_start(now, nightly))))
-
-    deadline = plan.get("deadline")
-    if deadline and isinstance(deadline, str):
-        try:
-            dl = datetime.datetime.fromisoformat(deadline)
-        except ValueError:
-            checks.append(_check("h6.bad_deadline", "warning",
-                                 "plan deadline %r not ISO-parseable" % deadline))
-        else:
-            if dl.tzinfo is None:
-                dl = dl.replace(tzinfo=shanghai)
-            else:
-                dl = dl.astimezone(shanghai)
-            dl_cfg = _window_config(registry, "codex")
-            if dl_cfg is not None:
-                nightly = dl_cfg.get("nightly") or {}
-                if not _in_nightly(dl.time(), nightly) and not (dl_cfg.get("weekend_extended") and dl.weekday() >= 5):
-                    checks.append(_check("h6.deadline_conflict", "warning",
-                                         "plan deadline %s falls outside codex window" % dl.isoformat()))
-    return _gate("H6", checks)
-
-
 def gate_h7_duplicate(plan, conn=None, force_dup=False):
     """Reject new submissions duplicating an open plan; never migrate old rows."""
     if force_dup:
@@ -638,7 +557,6 @@ def evaluate_plan(plan, registry_path=None, now=None, conn=None, force_dup=False
         gate_h3_backend_host(plan, registry, reachability=reachability),
         gate_h4_paths(plan),
         gate_h5_dag(plan),
-        gate_h6_window(plan, registry, now=now),
         gate_h7_duplicate(plan, conn=conn, force_dup=force_dup),
     ]
     if any(g["status"] == "reject" for g in gates):

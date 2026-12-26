@@ -39,9 +39,6 @@ BASE_REGISTRY = {
     "backends": ["claude", "codex", "kimi"],
     "valid_pairs": [["mac", "claude"], ["mac", "codex"], ["mac", "kimi"]],
     "repos": {"mac": ["/tmp/fake-repo"]},
-    "windows": {"codex_zcode": {"timezone": "Asia/Shanghai",
-                                "nightly": {"start": "23:00", "end": "09:00"},
-                                "weekend_extended": True}},
 }
 
 PLAN = {
@@ -385,7 +382,7 @@ def d4_no_unwalled():
 
 
 def d5_no_zcode():
-    """D5 拔 zcode：注册表无 codex_zcode 窗口配置时门禁与闭环不崩。"""
+    """D5 拔时段窗：注册表无论有无 windows 配置，门禁均不含窗口判断且闭环不崩。"""
     ev = []
     try:
         reg = {k: v for k, v in BASE_REGISTRY.items() if k != "windows"}

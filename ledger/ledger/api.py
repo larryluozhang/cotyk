@@ -2639,7 +2639,7 @@ def plan_start(prefix: str,
 
 class PlanRunBody(BaseModel):
     run_mode: Optional[str] = None       # auto | manual | scheduled
-    run_at: Optional[str] = None         # ISO 或 "free_window"
+    run_at: Optional[str] = None         # ISO 时间
     assigned_route: Optional[str] = None  # host:backend
 
     def __init__(self, **kw):

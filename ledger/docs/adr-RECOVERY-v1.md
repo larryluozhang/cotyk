@@ -31,8 +31,7 @@ Recovery Controller = **调度器内的受约束故障处置决策器**（不是
 ## 2. 模型配置（recovery-policy.yaml 独立配置文件）
 
 - 规则可判定不调 LLM；Flash(glm-5.3-flash)默认；复杂/高风险升级 Sol；Kimi fallback；全不可用→PENDING
-- 免费窗=时间策略进配置（23-09+周末延长，时区显式），不写业务逻辑
-- 免费窗外降级链：Flash→Kimi→(预算允许)Sol→PENDING；调度器不等待模型窗口
+- 降级链与 429 退避（hold_until）按真实上游限额信号驱动；调度器不内置固定钟点窗口
 - 配置三分离：模型路由=recovery-policy.yaml / 恢复策略=Scheduler Policy / 任务约束=合同
 - 不信 LLM 自报置信度；规则过滤+证据完整性+历史校准+动作风险等级
 
@@ -73,5 +72,5 @@ UNRESOLVED:
 
 1. **提取层确定性优先**：COTYK_DELIVERY_REPORT_V1 为机器解析设计——正则/标记解析器为一选（零成本零抖动），LLM 提取仅在 PARTIAL/NOT_FOUND 自然语言残余出场。Flash 的 429 史是此修正的实证。
 2. **RECOVER_EXISTING_DELIVERY 检测零 LLM 先行**：`git rev-list --count base..attempt-branch > 0` 单条确定性检查即可覆盖约 80% 假空交付（2026-11-21 实战比例）；LLM 层只处理复杂残余。价值排序在 LLM 诊断之前。
-3. **复用不重建**：模型路由复用网关 auto:codex + plan_ops.in_free_window + resource_registry 免费窗策略；RC-07 只补 Recovery 专用配置与降级测试，不重写路由。
+3. **复用不重建**：模型路由复用网关配置；不依赖固定钟点免费窗函数（in_free_window / windows.codex_zcode 已于 v0.12.23 移除），配额退避按上游真实重置时间计算 hold_until。
 4. **进程内隔离线程**：LLM 调用走独立恢复队列消费，绝不在调度 tick 内联——调度器历史事故中 3/9 是"单个慢/坏调用拖死全循环"同构病。

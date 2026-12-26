@@ -7,13 +7,11 @@
         [--gates G0,G1] [--g0 "命令"] [--judge kimi] \
         [--deps 任务前缀,前缀（仅 --direct）] [--prompt-file 合同文件] \
         [--direct 显式直派（缺省走计划审批：批计划即执行）] \
-        [--run-at ISO|free_window] [--run-mode auto|manual|scheduled]
+        [--run-at ISO] [--run-mode auto|manual|scheduled]
 
 定时派工（FIX-34，治"批准后 auto 秒启动"时序坑）：
     # 到点启动（ISO，建议东八区带偏移）：
     python3 scripts/dispatch_cli.py ... --run-at 2026-11-19T23:00:00+08:00
-    # 下一免费窗起点（读 data/resource_registry.json windows.nightly，东八区）：
-    python3 scripts/dispatch_cli.py ... --run-at free_window
     # 显式模式：--run-mode scheduled|manual|auto（缺省 auto 兼容旧行为；
     # 给了 --run-at 未给 --run-mode 时自动取 scheduled）。
     # 原理：run_mode 随 plan JSON 物化落库；run_at 由库内触发器在批准
@@ -36,7 +34,6 @@ import sqlite3
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -47,7 +44,6 @@ BACKENDS = ("claude", "codex", "kimi")
 HOSTS = ("mac", "146")
 ALL_GATES = ("G0", "G1", "G2")
 RUN_MODES = ("auto", "manual", "scheduled")
-REGISTRY_PATH = REPO_ROOT / "data" / "resource_registry.json"
 
 
 def default_db() -> Path:
@@ -91,9 +87,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="显式直派（绕过计划审批，AUTO 通道兼容）；默认改道计划层："
                         "wrap 成单 stage plan 停在 awaiting_approval，批计划即执行")
     p.add_argument("--run-at",
-                   help="定时启动时间：ISO 时间（如 2026-11-19T23:00:00+08:00）"
-                        "或 free_window（读 resource_registry.json windows 配置"
-                        "算下一免费窗起点）；设置后自动 --run-mode scheduled")
+                   help="定时启动时间：ISO 时间（如 2026-11-19T23:00:00+08:00，"
+                        "须显式指定钟点，不支持预设免费窗别名）；"
+                        "设置后自动 --run-mode scheduled")
     p.add_argument("--run-mode", choices=RUN_MODES, default=None,
                    help="启动模式：auto=批准后调度器自动启动（缺省，旧行为）；"
                         "manual=等待手动启动；scheduled=到 run_at 才启动")
@@ -108,7 +104,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--quota-max-tokens", type=int, default=None,
                    help="Provider 额度预算：最大 token 数")
     p.add_argument("--self-test", action="store_true",
-                   help="运行内嵌单测（free_window/ISO 两路径 + token 闸），不派工")
+                   help="运行内嵌单测（ISO 定时与别名拒绝 + token 闸），不派工")
     return p
 
 
@@ -163,27 +159,6 @@ def resolve_dep(ledger: Ledger, prefix: str) -> str:
     raise LedgerError(f"依赖前缀不唯一（{len(ids)} 个匹配）: {prefix}")
 
 
-def resolve_free_window(registry_path: Path = REGISTRY_PATH) -> str:
-    """读 resource_registry.json windows.nightly，算下一个免费窗起点（ISO）。"""
-    try:
-        cfg = json.loads(registry_path.read_text(encoding="utf-8"))
-    except OSError as e:
-        raise LedgerError(f"读不到 resource_registry.json: {e}") from None
-    for _name, w in (cfg.get("windows") or {}).items():
-        nightly = w.get("nightly")
-        if not nightly or not nightly.get("start"):
-            continue
-        hh, mm = (int(x) for x in nightly["start"].split(":"))
-        tz = ZoneInfo(w.get("timezone") or "Asia/Shanghai")
-        now = datetime.now(tz)
-        cand = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-        if cand <= now:
-            cand += timedelta(days=1)
-        return cand.isoformat()
-    raise LedgerError("resource_registry.json 无 windows.nightly 配置，"
-                      "无法解析 free_window")
-
-
 def ensure_carry_run_at_trigger(db: Path) -> None:
     """物化同事务内把 plan_json.run_at 带到 plans.run_at 列。
 
@@ -193,7 +168,7 @@ def ensure_carry_run_at_trigger(db: Path) -> None:
     "批准后同事务内 configure"，调度器第一次看到该计划时 run_at 已就位。
     """
     from ledger import db as _db
-    conn = _db.connect(str(db), read_only=True)
+    conn = _db.connect(str(db), read_only=False)
     try:
         conn.execute(
             "CREATE TRIGGER IF NOT EXISTS tl_dispatch_carry_run_at "
@@ -247,8 +222,9 @@ def submit_plan_layer(title: str, contract: dict, run_mode: str,
 
 
 def self_test() -> None:
-    """内嵌单测：free_window 与 ISO 两路径，断言 run_mode/run_at 与任务未启动。"""
+    """内嵌单测：free_window 别名拒绝、ISO 定时路径与 token 闸。"""
     import shutil
+    import subprocess as sp
     import tempfile
     from ledger import plan_flow
     from ledger.plan_scheduler import _due
@@ -264,39 +240,18 @@ def self_test() -> None:
         print(f"  ✓ {name}")
 
     def contract_for(tag):
-        return {"repo": "/Users/cherrot/task-ledger", "prompt": f"selftest {tag}",
+        return {"repo": str(REPO_ROOT), "prompt": f"selftest {tag}",
                 "backend": "codex", "host": "mac", "gates": ["G1"]}
 
-    print("路径 1: --run-at free_window")
-    tmp1 = Path(tempfile.mkdtemp(prefix="fix34-selftest-a-")) / "a.db"
-    Ledger(tmp1).close()
-    fw = resolve_free_window()
-    print(f"[run] 定时启动: run_mode=scheduled run_at={fw}（free_window 解析）")
-    r1 = submit_plan_layer("FIX-34 自测A", contract_for("A"), "scheduled", fw, tmp1)
-    assert r1["status"] == "awaiting_approval" and r1["approval_token"], r1
-    ok("提交后停在 awaiting_approval（未批准不会物化/启动）")
-    plan_flow.approve_plan(r1["plan_id"], r1["approval_token"], actor="selftest",
-                           db=tmp1, notify=lambda *_: None)
-    from ledger import db as _db
-    conn = _db.connect(str(tmp1), read_only=True)
-    conn.row_factory = sqlite3.Row
-    row = conn.execute("SELECT * FROM plans").fetchone()
-    tasks = [t["status"] for t in
-             conn.execute("SELECT status FROM tasks WHERE plan_id=?",
-                          (row["plan_id"],)).fetchall()]
-    conn.close()
-    assert row["status"] == "materialized", dict(row)
-    ok("批准后物化：materialized")
-    assert row["run_mode"] == "scheduled", dict(row)
-    assert row["run_at"] == fw, dict(row)
-    ok(f"run_mode=scheduled run_at={row['run_at']}（触发器同事务带到列）")
-    assert tasks and all(t == "draft" for t in tasks), tasks
-    ok("任务未启动（draft）")
-    due_dt = datetime.fromisoformat(row["run_at"])
-    assert _due(row, due_dt - timedelta(hours=1)) is False
-    ok("调度器 _due(到点前)=False（不会秒启动）")
-    assert _due(row, due_dt + timedelta(hours=1)) is True
-    ok("调度器 _due(到点后)=True")
+    print("路径 1: --run-at free_window 别名已移除（拒绝预设时段别名）")
+    p_alias = sp.run(
+        [sys.executable, str(Path(__file__).resolve()),
+         "--title", "selftest alias reject", "--backend", "codex", "--host", "mac",
+         "--repo", str(REPO_ROOT), "--prompt", "x",
+         "--run-at", "free_window", "--token", "dummy"],
+        capture_output=True, text=True)
+    assert p_alias.returncode == 2, (p_alias.returncode, p_alias.stderr)
+    ok(f"--run-at free_window 返回退出码 2 拒绝（stderr: {p_alias.stderr.strip().splitlines()[-1] if p_alias.stderr.strip() else ''}）")
 
     print("路径 2: --run-at ISO")
     tmp2 = Path(tempfile.mkdtemp(prefix="fix34-selftest-b-")) / "b.db"
@@ -308,7 +263,7 @@ def self_test() -> None:
     plan_flow.approve_plan(r2["plan_id"], r2["approval_token"], actor="selftest",
                            db=tmp2, notify=lambda *_: None)
     from ledger import db as _db
-    conn = _db.connect(str(tmp2), read_only=True)
+    conn = _db.connect(str(tmp2), read_only=False)
     conn.row_factory = sqlite3.Row
     row2 = conn.execute("SELECT * FROM plans").fetchone()
     tasks2 = [t["status"] for t in
@@ -325,7 +280,6 @@ def self_test() -> None:
     ok("调度器 _due 与到点一致")
 
     print("路径 3: token 闸（CP-AUTH-01）")
-    import subprocess as sp
     tmp3 = Path(tempfile.mkdtemp(prefix="cpauth01-selftest-c-"))
     db3 = tmp3 / "c.db"
     Ledger(db3).close()
@@ -339,7 +293,7 @@ def self_test() -> None:
     ok("无 token 拒派（exit 3）")
     from ledger import auth as ledger_auth
     from ledger import db as _db
-    conn = _db.connect(str(db3), read_only=True)
+    conn = _db.connect(str(db3), read_only=False)
     issued = ledger_auth.ensure_dispatcher_token(tmp3, conn)
     conn.close()
     os.environ["LEDGER_DISPATCH_TOKEN_FILE"] = str(tmp3 / "none.token")
@@ -357,7 +311,7 @@ def self_test() -> None:
     assert p.returncode == 3, (p.returncode, p.stderr)
     ok("无效 token 拒派（exit 3）")
     from ledger import db as _db
-    conn = _db.connect(str(db3), read_only=True)
+    conn = _db.connect(str(db3), read_only=False)
     ledger_auth.revoke_grant(conn, issued["grant_id"])
     conn.close()
     try:
@@ -367,7 +321,7 @@ def self_test() -> None:
         ok("撤销 grant 后 token 立即失效")
     os.environ.pop("LEDGER_DISPATCH_TOKEN_FILE", None)
 
-    for tmp in (tmp1.parent, tmp2.parent, tmp3):
+    for tmp in (tmp2.parent, tmp3):
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"通过 {len(passed)} 项断言 ✓")
 
@@ -378,6 +332,12 @@ def main() -> None:
         return
     parser = build_parser()
     args = parser.parse_args()
+
+    if args.run_at:
+        try:
+            datetime.fromisoformat(args.run_at)
+        except ValueError:
+            fail_usage("--run-at 须为 ISO 时间（如 2026-11-19T23:00:00+08:00）", parser)
 
     # CP-AUTH-01 P0 第一刀：切断"SSH 即派工"——无有效 token 一律拒派
     token = load_dispatch_token(args)
@@ -423,21 +383,12 @@ def main() -> None:
         fail_usage(f"--judge 必须是 {'/'.join(BACKENDS)}，收到 {args.judge!r}", parser)
     run_mode = args.run_mode or ("scheduled" if args.run_at else "auto")
     run_at = args.run_at
-    if args.run_at == "free_window":
-        run_at = resolve_free_window()
-    elif args.run_at:
-        try:
-            datetime.fromisoformat(args.run_at)
-        except ValueError:
-            fail_usage("--run-at 须为 ISO 时间（如 2026-11-19T23:00:00+08:00）"
-                       "或 free_window", parser)
     if run_mode == "scheduled" and not run_at:
-        fail_usage("--run-mode scheduled 必须搭配 --run-at（ISO 或 free_window）", parser)
+        fail_usage("--run-mode scheduled 必须搭配 --run-at（ISO 时间）", parser)
     if (args.run_at or run_mode != "auto") and args.direct:
         fail_usage("--run-at/--run-mode 与 --direct 互斥（直派无计划层调度）", parser)
-    if args.run_at == "free_window" or (args.run_at and run_mode != "auto"):
-        print(f"[run] 定时启动: run_mode={run_mode} run_at={run_at}"
-              + ("（free_window 解析）" if args.run_at == "free_window" else ""))
+    if args.run_at and run_mode != "auto":
+        print(f"[run] 定时启动: run_mode={run_mode} run_at={run_at}")
 
     contract = {
         "repo": args.repo,

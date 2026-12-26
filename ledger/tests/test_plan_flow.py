@@ -97,6 +97,20 @@ class PlanFlowTest(unittest.TestCase):
             conn.close()
 
     # ---------- 提交 → awaiting_approval ----------
+    def test_submit_persists_run_mode_column(self):
+        for mode in ("manual", "scheduled", "auto"):
+            plan = _valid_plan(plan_id=f"P-RM-{mode}", revision=1)
+            plan["run_mode"] = mode
+            if mode == "scheduled":
+                plan["run_at"] = "2026-12-27T10:00:00+08:00"
+            self._submit(plan)
+            row = self._plan_row(plan_id=f"P-RM-{mode}")
+            self.assertEqual(row["run_mode"], mode)
+        plan = _valid_plan(plan_id="P-RM-DEFAULT", revision=1)
+        plan["run_mode"] = "bogus"
+        self._submit(plan)
+        self.assertEqual(self._plan_row(plan_id="P-RM-DEFAULT")["run_mode"], "manual")
+
     def test_submit_valid_m2_reaches_awaiting_approval(self):
         r = self._submit()
         self.assertEqual(r["status"], "awaiting_approval")

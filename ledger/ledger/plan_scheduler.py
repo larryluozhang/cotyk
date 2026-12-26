@@ -6,15 +6,13 @@ FIX-32：tick 末尾执行 close_completed_plans——materialized+已启动 且
 /plans 惰性计算：闭环是写路径副作用，放只读 API 会在每次列表刷新
 产生隐式写与事件噪音；tick 既有周期语义天然承载。
 
-- run_at='free_window' → 进入免费窗（23-09 Asia/Shanghai）即启动；
-- run_at=ISO → 到点启动；
+- run_at=ISO → 到用户指定的 ISO 时间启动；
 - run_mode='auto' → 立即尝试启动；
 - 到点但依赖未满足 → 保持等待，每 30 分钟通知一次（sched_last_notify 节流），
   原因写入 plans.start_blocked_reason（inbox plan_item 可见）。
 
-免费窗判定：本模块定义 in_free_window（东八区 23:00-次日 09:00），
-与 recovery 的挂起窗口（quota hold_until）互不复用——前者是时段窗，
-后者是绝对到期时间；语义不同，各自维护。
+定时启动只认用户显式给出的 run_at（ISO 时间）；配额退避使用绝对到期
+时间（recovery 的 hold_until），不内置任何固定钟点窗口。
 """
 from __future__ import annotations
 
@@ -24,16 +22,7 @@ import os
 
 from ledger import plan_ops
 
-BJT = timezone(timedelta(hours=8))
-
 NOTIFY_INTERVAL_MINUTES = 30
-
-
-def in_free_window(now: datetime | None = None) -> bool:
-    """免费窗判定：北京时间 23:00-次日 09:00（含 23 点，不含 9 点）。"""
-    now = now or datetime.now(timezone.utc)
-    hour = now.astimezone(BJT).hour
-    return hour >= 23 or hour < 9
 
 
 def _due(row, now: datetime) -> bool:
@@ -45,8 +34,6 @@ def _due(row, now: datetime) -> bool:
     run_at = row["run_at"]
     if not run_at:
         return False
-    if run_at == "free_window":
-        return in_free_window(now)
     try:
         due = datetime.fromisoformat(run_at)
     except ValueError:

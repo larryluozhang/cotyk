@@ -24,12 +24,5 @@
       "/home/larry/kimi-mobile-app/bridge",
       "/mnt/存储/projects/kimi-mobile-app"
     ]
-  },
-  "windows": {
-    "codex_zcode": {
-      "timezone": "Asia/Shanghai",
-      "nightly": {"start": "23:00", "end": "09:00"},
-      "weekend_extended": true
-    }
   }
 }

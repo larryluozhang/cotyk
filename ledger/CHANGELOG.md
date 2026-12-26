@@ -2,6 +2,35 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.12.24] - 2026-12-26
+
+**FIX-PROBE-BATCHMODE：`plan_gate._ssh_probe_repo` 修复 `-o BatchMode` 缺 `=yes` 导致 H2/H3 误报主机不可达。**
+
+- OpenSSH 对 `-o BatchMode`（无 `=yes`）报 `no argument after keyword "batchmode"` 退出 255，
+  使 `_ssh_probe_repo` 永远返回 `(False, False)`，所有计划 H2/H3 均带误报 warning。
+- 改为 `BatchMode=yes`、`ConnectTimeout=5`，Mac/Linux OpenSSH 实测探测返回 `true`、退出码 0。
+
+## [v0.12.23] - 2026-12-26
+
+**REMOVE-PERSONAL-WINDOW：移除个性化固定时段免费窗，保留通用 ISO 定时启动。**
+
+背景（owner 2026-12-26 指示）：`codex_zcode`（23:00–09:00 + 周末延长）与写死的
+`run_at="free_window"`（北京 23–09）属于个人套餐时段定制，不应留在产品化结构里。
+
+变更：
+
+- 计划提交硬门禁删除 `gate_h6_window`（H6 固定时段窗口告警）及其辅助函数；
+  `resource_registry.json` 不再含 `windows.codex_zcode`（即便外部传入残留 `windows` 字段也忽略）。
+- `plan_scheduler` 删除写死北京 23:00–09:00 的 `in_free_window()` 与 `run_at == "free_window"` 分支；
+  `plan_ops.configure_run` 与 `/plans/{prefix}/schedule` 只接受 ISO 时间 `run_at`。
+- `scripts/dispatch_cli.py` 删除 `--run-at free_window` 别名与 `resolve_free_window()`；
+  `--run-at <ISO>` 通用定时启动保留（格式非法在鉴权前直接返回用法错误 exit 2）。
+- 顺带根治 `plan_flow.submit_plan` 未把 `plan_json.run_mode` 写入 `plans.run_mode` 列的缺陷
+  （原 INSERT 漏列导致传 `run_mode=scheduled`/`auto` 落库均为 `manual`，定时计划永不到点）。
+- 修复 `scripts/dispatch_cli.py --self-test` 内 `read_only=True` 连接建 trigger/签发/撤销 token
+  报 `attempt to write a readonly database` 的历史缺陷，自测 8 项断言全部通过。
+- 不受影响：撞 429 配额墙按上游重置时间设置 `hold_until` 的通用退避机制保留不变。
+
 ## [v0.12.22] - 2026-12-24
 
 **MODEL-POOL-UNKNOWN-CAP：目录新增模型在客户端选择器里被误滤。**

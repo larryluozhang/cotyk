@@ -9,7 +9,7 @@
   completed_at + plan_completed 事件（幂等，completed 无出边）；
 - ensure_plan_nodes：启动时从 plan_json stages 物化 plan_nodes 子表
   （node_id/plan_id/seq/title/assigned_route/depends_on/acceptance/status）；
-- configure_run：run_mode(auto|manual|scheduled) / run_at(ISO 或 "free_window")
+- configure_run：run_mode(auto|manual|scheduled) / run_at(ISO 时间)
   / assigned_route(host:backend，合法枚举校验)；
 - reassign_node：未启动节点的 assigned_route 可改（started_at 为空且节点
   非 running/completed）；
@@ -19,7 +19,6 @@
 依赖语义：plans.dependency_snapshot 与 task_dependencies 里的前序任务，
 跨计划前序（predecessor.plan_id != 本计划）要求 status='merged' 才算
 completed；本计划内部 stage 依赖由节点调度在运行期管理，不拦启动。
-免费窗（23-09 Asia/Shanghai）判定见 plan_scheduler.in_free_window。
 """
 from __future__ import annotations
 
@@ -533,12 +532,12 @@ def configure_run(prefix: str, run_mode: str | None = None,
     if run_mode is not None and run_mode not in plan_layer.RUN_MODES:
         raise PlanOpsError(
             f"run_mode 非法: {run_mode!r}（合法：{plan_layer.RUN_MODES}）", 400)
-    if run_at is not None and run_at != "free_window":
+    if run_at is not None:
         try:
             datetime.fromisoformat(run_at)
         except ValueError:
             raise PlanOpsError(
-                'run_at 须为 ISO 时间或 "free_window"', 400) from None
+                'run_at 须为 ISO 时间', 400) from None
     if assigned_route is not None:
         raise PlanOpsError(
             "/schedule 不接受 assigned_route（plans.assigned_route 仅作展示"

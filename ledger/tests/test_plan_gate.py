@@ -24,13 +24,6 @@ BASE_REGISTRY = {
     "backends": ["claude", "codex", "kimi"],
     "valid_pairs": [["mac", "claude"], ["mac", "codex"], ["mac", "kimi"], ["146", "claude"]],
     "repos": {"mac": ["/tmp/fake-repo"], "146": ["/home/x/repo"]},
-    "windows": {
-        "codex_zcode": {
-            "timezone": "Asia/Shanghai",
-            "nightly": {"start": "23:00", "end": "09:00"},
-            "weekend_extended": True,
-        }
-    },
 }
 
 DEFAULTS = {
@@ -139,15 +132,24 @@ class TestPlanGate(unittest.TestCase):
         self.assertEqual(verdict["overall"], "reject")
         self.assertEqual(self._gate(verdict, "H2")["status"], "reject")
 
-    def test_codex_window_closed_warning_h6(self):
-        plan = copy.deepcopy(VALID_PLAN)
-        plan["stages"]["s1"]["backend"] = "codex"
-        now = datetime.datetime(2026, 11, 16, 12, 0, tzinfo=SHANGHAI)
-        verdict = evaluate_plan(plan, registry_path=self.registry_path, now=now)
-        self.assertNotEqual(verdict["overall"], "reject")
-        gate = self._gate(verdict, "H6")
-        self.assertEqual(gate["status"], "warning")
-        self.assertTrue(any("quota_window_closed" in c["id"] for c in gate["checks"]))
+    def test_no_personalized_time_window_gate(self):
+        # 固定钟点窗口门禁已移除：白天/夜间提交 codex 均无 H6 窗口告警，
+        # 即便 registry 残留旧 windows 字段也一律忽略。
+        import json as _json
+        with open(self.registry_path, encoding="utf-8") as f:
+            reg = _json.load(f)
+        reg["windows"] = {"codex_zcode": {"timezone": "Asia/Shanghai",
+                                           "nightly": {"start": "23:00", "end": "09:00"},
+                                           "weekend_extended": True}}
+        with open(self.registry_path, "w", encoding="utf-8") as f:
+            _json.dump(reg, f)
+        for hour in (12, 23, 3):
+            plan = copy.deepcopy(VALID_PLAN)
+            plan["stages"]["s1"]["backend"] = "codex"
+            now = datetime.datetime(2026, 11, 16, hour, 0, tzinfo=SHANGHAI)
+            verdict = evaluate_plan(plan, registry_path=self.registry_path, now=now)
+            self.assertNotEqual(verdict["overall"], "reject")
+            self.assertFalse(any(g["gate"] == "H6" for g in verdict["gates"]))
 
     def test_missing_registry_reject(self):
         verdict = evaluate_plan(VALID_PLAN, registry_path="/nonexistent/registry.json")

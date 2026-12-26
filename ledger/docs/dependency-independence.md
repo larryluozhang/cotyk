@@ -11,7 +11,7 @@
 | D2 | 拔飞书（FEISHU-RETIRE 退役验证） | PASS | ledger 核心模块零 feishu import（飞书通道已退役，无入口层残留） |
 | D3 | 拔 memos（记忆系统） | PASS | ledger/ 与 scripts/ 零 memos 引用（memos 仅是 agent 侧上下文增强层） |
 | D4 | 拔 unwalled（OpenAI 兼容端点跑 G2）★最高优先 | PASS | G2 评审经 OpenAI 兼容 /v1/responses 端点（http://127.0.0.1:61498，非 unwalled）全链路 PASS：verdict=pass recommendation=proceed |
-| D5 | 拔 zcode（窗口/免费窗配置） | PASS | 无 codex_zcode 窗口配置 evaluate_plan 正常：verdict=warning |
+| D5 | 拔 zcode（窗口/免费窗配置） | PASS | v0.12.23 起固定时段窗口门禁已移除，registry 无 windows 配置时 evaluate_plan 正常、闭环正常 |
 | D6 | 单 CLI（唯一后端） | PASS | 单后端注册表 evaluate_plan：verdict={'overall': 'warning', 'gates': [{'gate': 'H0', 'status': 'pass', 'checks': []}, {'gate': 'H1', 'status': 'pass', 'checks': []}, {'gate': 'H2', 'status': 'warning', 'checks': [{'id': 'h2.probe_skipped', 'status': 'warning', 'detail': "stage s1: host 'mac' unreachable via ssh, git probe skipped"}]}, {'gate': 'H3', 'status': 'warning', 'checks': [{'id': 'h3.pair_unreachable', 'status': 'warning', 'detail': "stage s1: pair ('mac', 'claude') configured but host temporarily unreachable"}]}, {'gate': 'H4', 'status': 'pass', 'checks': []}, {'gate': 'H5', 'status': 'pass', 'checks': [{'id': 'h5.dag_ok', 'status': 'pass', 'detail': 'dependency graph is a DAG (1 stages)'}]}, {'gate': 'H6', 'status': 'pass', 'checks': [{'id': 'h6.no_window', 'status': 'pass', 'detail': "stage s1: no window constraint for backend 'claude'"}]}]} |
 | D7 | 单桥实例（唯一执行面） | PASS | 单桥双 dispatch：dispatch_id 互异=['6307d67e75f74837beff891c03bc10b5:a1', 'ef0c90f61b2a43c1a5dd836eaddee254:a1']，session_key 不串，先后完成各自聚合 awaiting_merge |
 | D8 | CLI 版本升级（执行中变更） | PASS | 执行中 CLI 1.0.0→2.0.0：attempt 不重建、不重复 spawn、闭环照常聚合 |

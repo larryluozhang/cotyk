@@ -34,7 +34,7 @@ DEFAULT_DB = ROOT / "data" / "task-ledger.db"
 
 # 硬门禁结果 → 计划级 gate（P0-P5）映射（定稿）
 GATE_TO_P = {"H0": "P4", "H1": "P4", "H4": "P4", "H7": "P0",
-             "H2": "P3", "H3": "P3", "H6": "P3", "H5": "P2"}
+             "H2": "P3", "H3": "P3", "H5": "P2"}
 
 
 class PlanFlowError(Exception):
@@ -213,15 +213,18 @@ def submit_plan(plan_json: dict | str, actor: str = "app",
                                  strict_depends_on=True,
                                  probed_hosts=probed_hosts,
                                  reachability=reachability)
+            run_mode = (plan.get("run_mode")
+                        if plan.get("run_mode") in plan_layer.RUN_MODES
+                        else "manual")
             conn.execute(
                 "INSERT INTO plans (plan_id, revision, schema_version,"
                 " objective, mode, risk, status, plan_json, plan_hash,"
-                " created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                " created_by, created_at, run_mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (plan_id, revision, plan_layer.PLAN_SCHEMA_VERSION,
                  plan.get("objective", ""), plan.get("mode", "M1"),
                  plan.get("risk", "low"), "proposed",
                  json.dumps(plan, ensure_ascii=False),
-                 plan_layer.plan_hash(plan), actor, now))
+                 plan_layer.plan_hash(plan), actor, now, run_mode))
             conn.execute("COMMIT")
         except BaseException:
             conn.execute("ROLLBACK")

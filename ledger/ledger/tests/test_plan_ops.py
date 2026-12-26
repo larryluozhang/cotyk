@@ -153,26 +153,25 @@ class SchedulerTest(unittest.TestCase):
     def _notify(self, text):
         self.notices.append(text)
 
-    def test_free_window_auto_start(self):
+    def test_free_window_alias_rejected(self):
         db, _ = make_materialized(self.tmp, plan_id="PFREE")
-        plan_ops.configure_run("PFREE", run_mode="scheduled",
-                               run_at="free_window", db=db)
-        # 免费窗内（北京 23:30）→ 启动
-        now = datetime(2026, 11, 19, 23, 30,
-                       tzinfo=timezone(timedelta(hours=8)))
-        r = plan_scheduler.tick(db, notify=self._notify, now=now)
-        self.assertEqual(len(r["started"]), 1)
-        self.assertEqual(r["started"][0]["plan_id"], "PFREE")
+        with self.assertRaises(plan_ops.PlanOpsError):
+            plan_ops.configure_run("PFREE", run_mode="scheduled",
+                                   run_at="free_window", db=db)
 
-    def test_free_window_outside_waits(self):
+    def test_scheduled_iso_time_start(self):
         db, _ = make_materialized(self.tmp, plan_id="PDAY")
         plan_ops.configure_run("PDAY", run_mode="scheduled",
-                               run_at="free_window", db=db)
-        now = datetime(2026, 11, 19, 14, 0,
+                               run_at="2026-11-19T14:00:00+08:00", db=db)
+        now = datetime(2026, 11, 19, 13, 59,
                        tzinfo=timezone(timedelta(hours=8)))
         r = plan_scheduler.tick(db, notify=self._notify, now=now)
         self.assertEqual(r["started"], [])
         self.assertEqual(r["skipped"], 1)
+        now2 = datetime(2026, 11, 19, 14, 0,
+                        tzinfo=timezone(timedelta(hours=8)))
+        r2 = plan_scheduler.tick(db, notify=self._notify, now=now2)
+        self.assertEqual(len(r2["started"]), 1)
 
     def test_due_but_deps_unmet_waits_30min_throttle(self):
         db, result = make_materialized(self.tmp, plan_id="PWAIT")
@@ -212,16 +211,12 @@ class SchedulerTest(unittest.TestCase):
         r = plan_scheduler.tick(db, notify=self._notify)
         self.assertEqual(len(r["started"]), 1)
 
-    def test_in_free_window_boundaries(self):
-        f = plan_scheduler.in_free_window
-        self.assertTrue(f(datetime(2026, 11, 19, 23, 0,
-                                   tzinfo=timezone(timedelta(hours=8)))))
-        self.assertTrue(f(datetime(2026, 11, 19, 8, 59,
-                                   tzinfo=timezone(timedelta(hours=8)))))
-        self.assertFalse(f(datetime(2026, 11, 19, 9, 0,
-                                    tzinfo=timezone(timedelta(hours=8)))))
-        self.assertFalse(f(datetime(2026, 11, 19, 22, 59,
-                                    tzinfo=timezone(timedelta(hours=8)))))
+    def test_scheduled_rejects_non_iso_run_at(self):
+        db, _ = make_materialized(self.tmp, plan_id="PISOCHK")
+        for bad in ("free_window", "tomorrow", "23:00"):
+            with self.assertRaises(plan_ops.PlanOpsError):
+                plan_ops.configure_run("PISOCHK", run_mode="scheduled",
+                                       run_at=bad, db=db)
 
 
 class ReassignTest(unittest.TestCase):
@@ -280,8 +275,8 @@ class ConfigureRunTest(unittest.TestCase):
                                        db=db)
             self.assertEqual(ctx.exception.code, 400)
         r = plan_ops.configure_run("PCFG", run_mode="scheduled",
-                                   run_at="free_window", db=db)
-        self.assertEqual(r["run_at"], "free_window")
+                                   run_at="2026-11-19T23:00:00+08:00", db=db)
+        self.assertEqual(r["run_at"], "2026-11-19T23:00:00+08:00")
 
     def test_migration_idempotent(self):
         db, _ = make_materialized(self.tmp, plan_id="PMIG")
