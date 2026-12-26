@@ -40,7 +40,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **`plan-driver-core-20261226` 已启动**：W1-A **merged**（`aaa0fd3`）；W2-A(`9a9ad4bd`) **running**（attempt#3；G1 越界 `_compat.py` 已修 `allowed_paths` 并指示 cherry-pick `6a74fe7b`）→ W2-B(`47fa76e1`) pending（串行）。
+- **`plan-driver-core-20261226`**：W1-A **merged**（`aaa0fd3`）；W2-A(`9a9ad4bd`) **running**（attempt#3，已修 `allowed_paths` 指示 cherry-pick `6a74fe7b`）→ W2-B(`47fa76e1`) pending（串行）。
 - **`plan-driver-ext-clients-20261226` 已 `materialized`，4 任务全为 `draft`**：W3-A(`1fc56fb4`)→W4-A(`5d5f899d`)、W5-Desktop(`23d4deca`)、W5-Android(`dd148db3`)。**放行前提**：计划一全 merged → 0 running 时重启本机三桥冒烟通过 → `start_plan`。客户端不 bump 不发版，iOS 不动。
 - **二审代批（owner 12-26 授权）**：桥 MR 因 `pyproject.toml` 必进批2，自动二审常 ABSTAIN；按 `scripts/watch-driver-arch.md` SOP 亲验 G0/G1+diff+合同后 `g15_delegated_approve` 代批（cron 每 15 分钟巡检）。
 - **stale draft（12-07/08）**：`8476531d`；`d87656c7`/`c8d2d61e`；`2f178437`；`abc7939d`；`bc4fbc70`。
@@ -50,7 +50,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | # | 事项 | 状态 | 入口 |
 |---|---|---|---|
 | 0c | **G0「假红」**：`_ssh_exec` 600s 超时 rc=120 无输出 / pytest INTERNALERROR 均判 environment 却计失败（2 单占 82%）；`1831755f` g0 指 146 全量 pytest | 未修（待定超时/范围口径） | `ledger/gates.py:_ssh_exec`、`_g0` |
-| 1d | **所有 harness 新建 502 / 模型标识不通（严禁单 harness 硬编码补丁）**：① 桥 `check_model_allowed` 精确匹配 `model_id`（裸 `kimi-for-coding` 与 `kimi-code/kimi-for-coding` 错位），且 kimi native 把裸名原样透传给 CLI 报 `not configured`；② claude/codex `POST /sessions` 忽略 `metadata.model` 且不预检池；③ 账本 bridge-proxy 把上游 400 改 502（`bridge_tokens_api.py`）；④ Android `SessionsActivity` 用 `substringAfter` 裸名猜测、全局 `defaultModel` 跨 harness 串值、`MODEL_PRESETS` 写死 `kimi-code/...`（所有 harness 通用预置同样有此问题） | 未修。owner 12-26 红线：**所有 cotyk 管理的 harness（kimi/claude/codex）统一通用规则，严禁按 provider 写死前缀/字符串切割**。约束：模型池校验层保持 harness 无关精确匹配；「池 model_id → CLI 原生可执行模型名」必须走各 harness 驱动自己的解析，且服从 DRIVER-ARCH（`api_sessions` 禁止新增 `backend.is_kimi()/is_codex()`）。临时绕过：默认模型改选 `/models` 内精确存在的项（如 `unwalled/kimi-for-coding`） | 桥 `model_pool_cache.py` / `drivers`（待 DRIVER-ARCH 落地）/ `api_misc.py`；账本 `bridge_tokens_api.py`；安卓 `SessionsActivity.kt` / `SettingsActivity.kt` |
+| 1d | **所有 harness 新建 502 / 模型标识不通（严禁单 harness 硬编码补丁）**：① 桥 `check_model_allowed` 精确匹配 `model_id`（裸 `kimi-for-coding` 与 `kimi-code/kimi-for-coding` 错位），且 kimi native 把裸名原样透传给 CLI 报 `not configured`；② claude/codex `POST /sessions` 忽略 `metadata.model` 且不预检池；③ 账本 bridge-proxy 把上游 400 改 502（`bridge_tokens_api.py`）；④ Android `SessionsActivity` 用 `substringAfter` 裸名猜测、全局 `defaultModel` 跨 harness 串值、`MODEL_PRESETS` 写死 `kimi-code/...`（所有 harness 通用预置同样有此问题） | 未修。owner 12-26 红线：**所有 cotyk 管理的 harness（kimi/claude/codex）统一通用规则，严禁按 provider 写死前缀/字符串切割**。约束：模型池校验层保持 harness 无关精确匹配；「池 model_id → CLI 原生可执行模型名」必须走各 harness 驱动自己的解析，且服从 DRIVER-ARCH（`api_sessions` 禁止新增 `backend.is_kimi()/is_codex()`）。| 桥 `model_pool_cache.py` / `drivers`（待 DRIVER-ARCH 落地）/ `api_misc.py`；账本 `bridge_tokens_api.py`；安卓 `SessionsActivity.kt` / `SettingsActivity.kt` |
 | 1 | 桌面端新建会话误落到「调度任务区」：客户端「新建到」停留在调度任务态，请求带 `__agent_dispatch__` | **代码未修**（12-17 会话 f47efd1a） | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID` |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
 | 3e | 账本 `BridgeClient.send_prompt` 未把合同 `model` 传给桥（仅校验额度，resume 时丢模型）；mac codex 周末/夜间曾盲发已下线 `auto:146codex` | 桥侧已修 v1.7.13 并重启 9101；**账本 `send_prompt` 丢 model 待修** | `task-ledger/ledger/bridge_client.py:73` |
