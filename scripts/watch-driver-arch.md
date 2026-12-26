@@ -2,7 +2,7 @@
 
 ## 目标
 1. 跟进 `plan-driver-core-20261226`（W1-A 已 merged → W2-A `9a9ad4bd` → W2-B `47fa76e1`，全部 `codex@mac`，仓 `/Users/cherrot/cotyk-bridge`，串行）。
-2. 每 4 分钟检查：
+2. 每 15 分钟检查：
    - `plan-driver-core-20261226` / `plan-driver-ext-clients-20261226` 下任务状态；
    - inbox 中与本计划相关的审批卡（`merge_approval`、`g15_approval`）；
    - `blocked` / `failed` / `cancelled` 任务。
