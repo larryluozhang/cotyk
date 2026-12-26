@@ -40,7 +40,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **`plan-driver-core-20261226`**：W1-A **merged**（`aaa0fd3`）；W2-A(`9a9ad4bd`) **running**（attempt#4 二审打回增量返工：15 个无标旧 Kimi 会话兜底成 `claude-stream-json` 串台，`max_attempts` 已升 5；原 MR `40cbcdb2` 已 revoked）→ W2-B(`47fa76e1`) pending（串行）。
+- **`plan-driver-core-20261226`**：W1-A **merged**（`aaa0fd3`）；W2-A(`9a9ad4bd`) **running**（attempt#5 **全新会话** `01a2b26c`：修无标旧会话串 `claude-stream-json` 问题，cherry-pick `6a74fe7b` 增量改；旧 MR `40cbcdb2` revoked）→ W2-B(`47fa76e1`) pending（串行）。
 - **`plan-driver-ext-clients-20261226` 已 `materialized`，4 任务全为 `draft`**：W3-A(`1fc56fb4`)→W4-A(`5d5f899d`)、W5-Desktop(`23d4deca`)、W5-Android(`dd148db3`)。**放行前提**：计划一全 merged → 0 running 时重启本机三桥冒烟通过 → `start_plan`。客户端不 bump 不发版，iOS 不动。
 - **二审代批（owner 12-26 授权）**：桥 MR 因 `pyproject.toml` 必进批2，自动二审常 ABSTAIN；按 `scripts/watch-driver-arch.md` SOP 亲验 G0/G1+diff+合同后 `g15_delegated_approve` 代批（cron 每 15 分钟巡检）。
 - **stale draft（12-07/08）**：`8476531d`；`d87656c7`/`c8d2d61e`；`2f178437`；`abc7939d`；`bc4fbc70`。
