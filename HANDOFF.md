@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 06:25 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 06:45 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -42,14 +42,14 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 - **`plan-driver-core-20261226` 全 merged 且 9100/9101 已上线 v1.7.32**：W2-B MR `87d54c13` 合入 main `6913041`；owner 许可后已重启 9100/9101 → v1.7.32 并冒烟通过；9102 仍 v1.7.25 未重启（有 busy 会话），`:58627` 未动。
 - **网关 unwalled-api**：**v1.4.5** 已在 146 上线（healthy，修 keepalive 后不 failover）；profile 16 未改。回滚：compose 指回 `:1.4.4` 后 `up -d`。
-- **`plan-driver-ext-clients-20261226`**：**W3-A(`1fc56fb4`) 已交付 MR `a2b75656`**（`37de0024` v1.7.33，G0/G1 过，`awaiting_merge`），**主控亲验发现 Codex 探针高频误归档缺陷，未批未打回（`open`），等 owner 裁决**（见 §4 1i）。W4-A(`5d5f899d`) `pending` 等 W3-A `merged`。W5 两客户端已 merged。
+- **`plan-driver-ext-clients-20261226`**：W3-A(`1fc56fb4`) MR `a2b75656`（`37de0024` v1.7.33）已被 app 批一审，`g15=blocked` **未合并**（`origin/main` 仍 `6913041`），因 §4-1i 两处实锤缺陷**主控未批二审、未打回**，等 owner 裁决。W4-A(`5d5f899d`) `pending` 等 W3-A `merged`。
 - **二审授权边界**：仅限已交付 MR 亲验后批/报，严禁擅改 harness/模型/网关；三桥重启/冒烟与 W3-A/W4-A 恢复均须 owner 确认。
 
 ## 4. 已知问题 / 下一步（按优先级）
 
 | # | 事项 | 状态 | 入口 |
 |---|---|---|---|
-| 1i | **W3-A MR `a2b75656` Codex 探针误归档高频增量帧**：`codex_backend.py:893` 白名单只列 7 项，`item/commandExecution/outputDelta`、`item/reasoning/*Delta`、`turn/diff/updated` 等 `handle` 返回 `[]` 的高频帧被当未知事件归档，刷爆每会话 500 条上限 | **未批未打回，等 owner 裁决** | MR `a2b75656` |
+| 1i | **W3-A MR `a2b75656` 两处实锤缺陷（主控已隔离复现）**：① `native_event_log.py:310` `_drain_pending` 把 `_flush_event` 控制帧混进 `pending`，`_write_records` 报 `KeyError: session_id` 后整批 `clear()` 丢弃（实测 10 条全丢、flush Event 永不被 set）；② `codex_backend.py:893` 白名单只 7 项，而 Codex 官方 schema 有 86 个通知 method（79 个不在白名单），`commandExecution/outputDelta`、`reasoning/textDelta` 等全被误归档。现 MR 已被 app 批一审（`approved`）但 `g15=blocked` 未合并 | **未合并，等 owner 裁决方案 1/2/3** | MR `a2b75656` |
 | 1h | 安卓新 worktree 无 `local.properties` 时 G0 需带 `ANDROID_HOME` | 后续派单注意 | `g0_command` |
 | 0c | **G0「假红」**：`_ssh_exec` 超时/INTERNALERROR 判 environment 却计失败；`1831755f` g0 指全量 pytest | 未修 | `ledger/gates.py:_ssh_exec`、`_g0` |
 | 1d | **所有 harness 新建 502 / 模型标识不通**：`check_model_allowed` 裸名/前缀错位、claude/codex `POST /sessions` 忽略 `metadata.model`、bridge-proxy 把 400 改 502、安卓裸名猜测写死 | 未修（红线：校验层精确匹配；model_id→CLI 原生名由各 Driver 解析，不在 `api_sessions` 加 `backend.is_kimi()`） | 桥 `model_pool_cache.py`/`drivers`；账本 `bridge_tokens_api.py`；安卓 `SessionsActivity.kt` |
