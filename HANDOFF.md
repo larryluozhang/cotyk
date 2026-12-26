@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-26 07:02 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-26 19:20 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -23,7 +23,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 组件 | 独立开发仓 | 本机位置 | 部署机 | 当前版本 |
 |---|---|---|---|---|
 | 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.24**（`57402e8`，已部署 146 并重启 inbox/scheduler） |
-| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 本机 launchd 三服务 **v1.7.25** 已生效；146 `/mnt/存储/cotyk-bridge` **v1.7.21**；零刻 v1.7.7 | 本机 **v1.7.25**（`072b362`）；146 v1.7.21 |
+| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 本机三服务运行 **v1.7.25**（main 已合 W1-A，待重启）；146 v1.7.21；零刻 v1.7.7 | main **v1.7.26**（`aaa0fd3`）；运行中 1.7.25 |
 | 客户端 桌面（macOS / Windows） | `~/kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop`（MSI 在零刻打包） | 用户 Mac / Windows 装机 | **v1.1.33**（`b2cf186`，DMG/MSI 已发 `app-latest` 且 sha256 回读通过，main 已推） |
 | 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.38(81)**（`3af5b1e` + tmpdir 修复，APK 已发 `app-latest` 且 sha256 实测一致，main 已推） |
 | 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.24** / bridge **1.7.25** / macos **1.1.33** / android **1.1.38(81)**） |
@@ -40,10 +40,10 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **多 Harness 接入两个 `manual` 计划 `awaiting_approval`（0 任务，规格 `cotyk-bridge/docs/20261226-driver-capability-extension-spec.md` `0c4b258`）**：
-  1. `plan-driver-core-20261226`：W1-A（冻结 `session_meta.driver`+`driver_router`）→ W2-A（5 Driver 收编+写端点与 compact 切 `get_driver`）→ W2-B（`capabilities.py`+三态 `session.status`+新建绑 driver+读端点收口）。**先只启动这个**。
-  2. `plan-driver-ext-clients-20261226`：W3-A（未知事件 SQLite 归档）→ W4-A（Native Extension+权限复核）桥内串行，跨仓并行 W5-Desktop / W5-Android（按能力控 `/compact` 等；**不 bump 不发版，iOS 不动**）。**须在计划一全 merged 且主控重启三桥冒烟通过后再启动**。
-- **stale draft（12-07/08，先判关单或重派；compact 两条部分重叠）**：`8476531d`；`d87656c7`/`c8d2d61e`；`2f178437`；`abc7939d`；`bc4fbc70`。
+- **`plan-driver-core-20261226` 已启动**：W1-A(`1be21f71`) 已 **merged**（merge `aaa0fd3`，桥代码 v1.7.26）；W2-A(`9a9ad4bd`) **running** → W2-B(`47fa76e1`) pending（均 `codex@mac` 串行）。
+- **`plan-driver-ext-clients-20261226` 已 `materialized`，4 任务全为 `draft`**：W3-A(`1fc56fb4`)→W4-A(`5d5f899d`)、W5-Desktop(`23d4deca`)、W5-Android(`dd148db3`)。**放行前提**：计划一全 merged → 0 running 时重启本机三桥冒烟通过 → `start_plan`。客户端不 bump 不发版，iOS 不动。
+- **二审代批（owner 12-26 授权）**：桥 MR 因 `pyproject.toml` 必进批2，自动二审常 ABSTAIN；按 `scripts/watch-driver-arch.md` SOP 亲验 G0/G1+diff+合同后 `g15_delegated_approve` 代批（cron 每 4 分钟巡检）。
+- **stale draft（12-07/08）**：`8476531d`；`d87656c7`/`c8d2d61e`；`2f178437`；`abc7939d`；`bc4fbc70`。
 
 ## 4. 已知问题 / 下一步（按优先级）
 

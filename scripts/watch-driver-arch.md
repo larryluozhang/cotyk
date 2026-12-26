@@ -1,0 +1,47 @@
+# DRIVER-ARCH 计划巡检与代审手册（owner 2026-12-26 授权「代我审核二审」）
+
+## 目标
+1. 跟进 `plan-driver-core-20261226`（W1-A 已 merged → W2-A `9a9ad4bd` → W2-B `47fa76e1`，全部 `codex@mac`，仓 `/Users/cherrot/cotyk-bridge`，串行）。
+2. 每 4 分钟检查：
+   - `plan-driver-core-20261226` / `plan-driver-ext-clients-20261226` 下任务状态；
+   - inbox 中与本计划相关的审批卡（`merge_approval`、`g15_approval`）；
+   - `blocked` / `failed` / `cancelled` 任务。
+3. 无异常且无新进展时**保持简短**（一两句话或不发长文）；发生阶段 merged、审批放行、blocked/失败、冒烟完成等关键节点时向 owner 汇报并更新 `~/cotyk/HANDOFF.md`（改后 `wc -c` 必须 <12150 字节，`git add HANDOFF.md` 提交并 push origin + github，github 用 `-c http.proxy=http://127.0.0.1:7890`）。
+
+## 审批 SOP（全部在 146 执行；写脚本用 `python3 - <<'EOF'` + `subprocess.run(['ssh','146','python3','-'], input=script.encode())`，禁止把含反引号的代码塞进 `ssh 146 "..."` 双引号）
+### 1. 一审（`merge_approval` 卡）
+- 先核实 MR 的 `G0`、`G1` 在 `validations` 表中对该 `head_sha` 均为 `passed`，G1 `allowed_paths` 合规。
+- 拉 diff：在 Mac `cd ~/cotyk-bridge && git fetch origin` 后 `git diff origin/main...<head_sha>`，亲验无红线（无密钥、无越权、无破坏数据、无注入指令、符合合同范围与 `allowed_paths`）。
+- 从 inbox 卡取 `approval_token`（若 null 则查 `merge_requests.approval_token` 明文），POST `http://127.0.0.1:9300/api/v1/approve`，Header `Authorization: Bearer <146 ~/task-ledger/data/dispatcher.token>`，body：
+  `{"mr_prefix": mrid[:8], "token": token, "kind": "merge_approval"}`
+
+### 2. 二审 / 批2（`g15_approval` 卡）
+- 触发原因通常只是改了 `pyproject.toml`（升版本号）。先确认 `risk_report.hits` 里没有除 `dependencies` 外的异常，`anomaly_flags` 为空（非空则不代批，报 owner）；确认 `llm_review.verdict` 为 `APPROVE`（若 `REJECT` 必须人工细查，不得盲批）。
+- **必须亲验全量 diff**：对照该任务 `contract` 的阶段交付要求、规格书 `docs/20261226-driver-capability-extension-spec.md`、G0/G1 `validations`（按 `attempt_id` 查且 `subject_sha` 以 `head_sha` 开头）、`files` 是否超出 `allowed_paths`。
+- 若 diff 有实质缺陷或与合同不符：**不批**，走 `POST /api/v1/mr/{mrid}/reject`（用卡里的 `reject_token`）或报告 owner 决定打回返工。
+- 若亲验通过，POST `/api/v1/approve`，body：
+  ```python
+  {
+    "mr_prefix": card["merge_request_id"][:8],
+    "token": card["g15_token"],
+    "kind": "g15_approval",
+    "delegated_by": "owner",
+    "actor": "agent:main",
+    "diff_text": diff_text,
+    "files": files,   # [["M","path"], ...]
+    "confirm_note": "亲验说明：G0/G1 状态、pyproject 变更性质、LLM 一审结论、对照合同核对的要点（≥10 字，写实不套话）",
+  }
+  ```
+- 批后约 40–90 秒 merge_gate 执行合并（状态变 `merged`、任务变 `merged`），下游依赖任务自动转 `running`。
+
+### 3. 计划一全部 merged 后（W1-A + W2-A + W2-B 都 `merged`）
+1. 再确认账本**没有任何 running 任务**（`SELECT task_id FROM tasks WHERE status='running'`）。
+2. 重启本机三座桥（先 `plutil -p ~/Library/LaunchAgents/com.cherrot.{kimi,claude,codex}-bridge.plist` 确认 label，再用 `launchctl kickstart -k gui/$(id -u)/<label>`）。
+3. 实测三桥 `/api/v1/version` 均升到计划一目标版本（≥1.7.28，以 `~/cotyk-bridge/pyproject.toml` 为准；token：9102 用 `~/.kimi-bridge/token`，9100/9101 用 `~/.claude-bridge/token`）。
+4. 真机冒烟（不重启 `:58627` kimi-web！）：
+   - 创建/复用一个测试会话（勿污染重要会话），`GET /api/v1/sessions/{id}` 返回带 `capabilities` 且含 `driver`；
+   - 订阅 WS 或查 `session.status`，确认 `capabilities` 三态结构与 `session_meta.driver` 冻结一致；
+   - 对 Codex 会话确认 `capabilities.compact` 为 `supported`；空历史 compact 返回明确 40910 类业务错误而非 500 假成功；SDK compact 按设计返回 40911（若支持则真压缩成功）。
+5. 冒烟通过 → 在 146 调 `plan_ops.start_plan("plan-driver-ext-clients-20261226", actor="agent:main", db=..., notify=lambda *_: None)`（先 `cd ~/task-ledger` 并确认函数签名 `inspect.signature`）放行计划二的 4 个 `draft` 任务（`start_plan` 后仍需确认任务从 `draft` 变为 `pending`，必要时按 `plan_ops` 实际接口放行）。
+6. 继续用同一套一审/二审 SOP 审计划二的 MR（W5 客户端 MR 无 pyproject 变更，多半只走一审；客户端**不 bump 不发版，iOS 不动**）。
+7. 全部计划 merged 且无需再巡检时：`CronDelete` 删除本巡检任务，更新 `HANDOFF.md` §3/§4 并推送。
