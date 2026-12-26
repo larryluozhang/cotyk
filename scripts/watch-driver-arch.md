@@ -1,5 +1,11 @@
 # DRIVER-ARCH 计划巡检与代审手册（owner 2026-12-26 授权「代我审核二审」）
 
+## ⚠️ 最高红线（置顶，每次执行前必读，owner 2026-12-26 严令，见 `~/AGENTS.md` §0）
+1. 未经 owner 当次明确、点名许可，严禁改任何任务的 harness/backend（如 codex↔kimi/claude）、host、模型（model 参数或指定模型）、网关配置/回退链/超时（排障只读允许，写配置绝对禁止）。
+2. 任务卡死/失败/blocked（含 attempts_exhausted、empty_delivery、stale_head_redelivery、模型超时）时：**禁止自动重派 blocked/failed 任务、禁止调大 max_attempts 放行重派**，只能只读排查原因并如实报给 owner 等待许可。
+3. 「代我审核二审」授权仅限对已完成交付的 MR 做审批（approve；不批则报告 owner 由 owner 决定打回）；**不包含**重派任务、修改合同 backend/model/max_attempts 或放宽验收门禁。
+
+
 ## 目标
 1. 跟进 `plan-driver-core-20261226`（W1-A 已 merged → W2-A `9a9ad4bd` → W2-B `47fa76e1`，全部 `codex@mac`，仓 `/Users/cherrot/cotyk-bridge`，串行）。
 2. 每 15 分钟检查：

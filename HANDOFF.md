@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-26 19:20 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-26 22:05 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -40,17 +40,16 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **`plan-driver-core-20261226`**：W1-A **merged**（`aaa0fd3`）；W2-A(`9a9ad4bd`) **blocked `attempts_exhausted`**（原 `codex@mac` attempt#7 响应慢 5min 未落盘被账本判 `empty_delivery` 收卷而 Codex 实际仍在干活，等 owner 决策）；W2-B pending（`codex`）。**红线：严禁擅自更换 harness/backend、模型、网关回退链；遇卡死/失败一律停下报 owner 决策。**
-- **`plan-driver-ext-clients-20261226` 已 `materialized`，4 任务全为 `draft`**：W3-A(`1fc56fb4`)→W4-A(`5d5f899d`)、W5-Desktop(`23d4deca`)、W5-Android(`dd148db3`)。**放行前提**：计划一全 merged → 0 running 时重启本机三桥冒烟通过 → `start_plan`。客户端不 bump 不发版，iOS 不动。
-- **二审代批（owner 12-26 授权）**：桥 MR 进批2 按 `scripts/watch-driver-arch.md` 亲验后代批（cron 15min 巡检）。
-- **stale draft（12-07/08）**：`8476531d`；`d87656c7`/`c8d2d61e`；`2f178437`；`abc7939d`；`bc4fbc70`。
+- **`plan-driver-core-20261226`**：W1-A merged；W2-A(`9a9ad4bd`) **blocked `attempts_exhausted`**（原 `codex@mac` 响应慢、5min 未落盘被误判 `empty_delivery` 且超次数，Codex 实际仍在干活；**停着等 owner 决策**）；W2-B pending（`codex`）。
+- **`plan-driver-ext-clients-20261226` `materialized` 但 4 任务全为 `draft`**：放行前提为计划一 merged → 0 running 时重启本机三桥冒烟通过 → `start_plan`（须 owner 确认）。客户端不发版，iOS 不动。
+- **二审授权边界**：owner 授权「代审二审」**仅限**对已交付 MR 亲验（G0/G1+diff+合同）后批/驳回报告；**严禁**借此重派 blocked/failed 任务、改合同 `backend/model/max_attempts` 或换 harness。
 
 ## 4. 已知问题 / 下一步（按优先级）
 
 | # | 事项 | 状态 | 入口 |
 |---|---|---|---|
 | 0c | **G0「假红」**：`_ssh_exec` 600s 超时 rc=120 无输出 / pytest INTERNALERROR 均判 environment 却计失败（2 单占 82%）；`1831755f` g0 指 146 全量 pytest | 未修（待定超时/范围口径） | `ledger/gates.py:_ssh_exec`、`_g0` |
-| 1d | **所有 harness 新建 502 / 模型标识不通（严禁单 harness 硬编码补丁）**：① 桥 `check_model_allowed` 精确匹配 `model_id`（裸 `kimi-for-coding` 与 `kimi-code/kimi-for-coding` 错位），且 kimi native 把裸名原样透传给 CLI 报 `not configured`；② claude/codex `POST /sessions` 忽略 `metadata.model` 且不预检池；③ 账本 bridge-proxy 把上游 400 改 502（`bridge_tokens_api.py`）；④ Android `SessionsActivity` 用 `substringAfter` 裸名猜测、全局 `defaultModel` 跨 harness 串值、`MODEL_PRESETS` 写死 `kimi-code/...`（所有 harness 通用预置同样有此问题） | 未修。owner 12-26 红线：**所有 cotyk 管理的 harness（kimi/claude/codex）统一通用规则，严禁按 provider 写死前缀/字符串切割**。约束：模型池校验层保持 harness 无关精确匹配；「池 model_id → CLI 原生可执行模型名」必须走各 harness 驱动自己的解析，且服从 DRIVER-ARCH（`api_sessions` 禁止新增 `backend.is_kimi()/is_codex()`）。| 桥 `model_pool_cache.py` / `drivers`（待 DRIVER-ARCH 落地）/ `api_misc.py`；账本 `bridge_tokens_api.py`；安卓 `SessionsActivity.kt` / `SettingsActivity.kt` |
+| 1d | **所有 harness 新建 502 / 模型标识不通（严禁按 provider 硬编码）**：① 桥 `check_model_allowed` 裸名/带前缀错位，kimi native 透传裸名报 `not configured`；② claude/codex `POST /sessions` 忽略 `metadata.model`；③ 账本 bridge-proxy 把上游 400 改 502；④ 安卓裸名猜测与 `MODEL_PRESETS` 写死 | 未修。owner 红线：模型池校验保持 harness 无关精确匹配；池 model_id → CLI 原生可执行名由各 Driver 自己的解析（服从 DRIVER-ARCH，不在 `api_sessions` 加 `backend.is_kimi()`） | 桥 `model_pool_cache.py`/`drivers`/`api_misc.py`；账本 `bridge_tokens_api.py`；安卓 `SessionsActivity.kt` |
 | 1 | 桌面端新建会话误落到「调度任务区」：客户端「新建到」停留在调度任务态，请求带 `__agent_dispatch__` | **代码未修**（12-17 会话 f47efd1a） | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID` |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
 | 3e | 账本 `BridgeClient.send_prompt` 未把合同 `model` 传给桥（仅校验额度，resume 时丢模型）；mac codex 周末/夜间曾盲发已下线 `auto:146codex` | 桥侧已修 v1.7.13 并重启 9101；**账本 `send_prompt` 丢 model 待修** | `task-ledger/ledger/bridge_client.py:73` |
@@ -66,6 +65,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 - **发版（客户端）**：必走 `scripts/release-upload.sh`（本地版本须严格大于远端 latest）；三处版本号齐跳；UI 改动先读 `ui-design-system` skill（§10 九阶段清单是发版门槛）。
 - **修复写完不重启服务 ≠ 生效**；版本号/哈希必须实测回读。
 - **产品化意识**：默认代码路径必须通用，严禁写死个人网关地址、别名（如 `auto:146codex`）、促销时段、本机绝对路径；环境差异走显式配置+能力协商+清晰报错。
+- **不可擅改铁律（owner 12-26 立，凌驾一切）**：严禁未经人类当次确定性许可改 harness/backend、模型、网关配置/回退链（排障只读）；严禁私改合同门禁/语义或为跑通而反复重派烧 token；遇阻塞「只读排查→报方案与成本→停下等许可→执行→回读」。模糊授权（如代审二审）绝不外推为可换 harness/改网关；cron/子代理同受此约束（详见 `~/AGENTS.md` §0）。
 - **文件字段分工**：交接文档=现在，memos=经验，账本=待办，git=过去。
 
 ## 6. 交班仪式（会话结束前）
