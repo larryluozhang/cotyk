@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 07:00 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 07:08 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -23,7 +23,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 组件 | 独立开发仓 | 本机位置 | 部署机 | 当前版本 |
 |---|---|---|---|---|
 | 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.25**（`3cd8f7d`，已部署 146 并重启 scheduler/inbox） |
-| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | **9100/9101 已重启运行 v1.7.32**（冒烟通过）；**9102 仍 v1.7.25（busy 会话未清，owner 定等空闲再重启）**；146 v1.7.21；零刻 v1.7.7 | main **v1.7.32**（`6913041`，origin/github 已推） |
+| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | **9100/9101 已重启运行 v1.7.32**（冒烟通过）；**9102 仍 v1.7.25（busy 会话未清，owner 定等空闲再重启）**；146 v1.7.21；零刻 v1.7.7 | main **v1.7.33**（`2be714b`，origin/github 已推） |
 | 客户端 桌面（macOS / Windows） | `~/kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop`（MSI 在零刻打包） | 用户 Mac / Windows 装机 | **v1.1.33**（`b2cf186`，DMG/MSI 已发 `app-latest` 且 sha256 回读通过，main 已推） |
 | 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.38(81)**（`3af5b1e` + tmpdir 修复，APK 已发 `app-latest` 且 sha256 实测一致，main 已推） |
 | 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.25** / bridge **1.7.27** / macos **1.1.33** / android **1.1.38(81)**） |
@@ -42,14 +42,13 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 - **`plan-driver-core-20261226` 全 merged 且 9100/9101 已上线 v1.7.32**：W2-B MR `87d54c13` 合入 main `6913041`；owner 许可后已重启 9100/9101 → v1.7.32 并冒烟通过；9102 仍 v1.7.25 未重启（有 busy 会话），`:58627` 未动。
 - **网关 unwalled-api**：**v1.4.5** 已在 146 上线（healthy，修 keepalive 后不 failover）；profile 16 未改。回滚：compose 指回 `:1.4.4` 后 `up -d`。
-- **`plan-driver-ext-clients-20261226`**：W3-A(`1fc56fb4`) MR `a2b75656`（`37de0024` v1.7.33）经 owner 选方案 1 **已打回**（`revoked`），Attempt 3(`34a6bc6c`) **复用原会话 `01a2b390...` 与原 worktree `7c26a376...` 返工中**（任务 `running`，沿用 `1.7.33` 不 bump）。W4-A(`5d5f899d`) `pending` 等 W3-A `merged`。
+- **`plan-driver-ext-clients-20261226`**：**W3-A(`1fc56fb4`) 已 merged**（打回后原会话返工 Attempt 3 交付 MR `c63fef1c` head `c4b1a7ef` v1.7.33，主控亲验缺陷修复+隔离 G0 72 passed 后代批一审/二审合入，`origin/github` `2be714b`）。**W4-A(`5d5f899d`) 已自动拉起 `running`**（`codex@mac`，Attempt 1 `aaa0e95a`，会话 `01a2b4a1-4366-7510-aafc-b290aa2bf0f5`，worktree `6768efbafd5d42c680270826f953b8d4`）。W5 两客户端已 merged。
 - **二审授权边界**：仅限已交付 MR 亲验后批/报，严禁擅改 harness/模型/网关/打回（已获当次授权者除外）；重启 9102 须 owner 当次确认空闲。
 
 ## 4. 已知问题 / 下一步（按优先级）
 
 | # | 事项 | 状态 | 入口 |
 |---|---|---|---|
-| 1i | **W3-A 两处实锤缺陷（owner 选方案 1 打回原会话返工）**：① `native_event_log.py` `_drain_pending` 混入 `_flush_event` 哨兵致 `KeyError` 整批丢数据+flush 死锁；② `codex_backend.py` 探针白名单仅 7 项（官方 86 项中 79 项含 outputDelta 被误归档）。MR `a2b75656` 已 `revoked`，返工理由全文（修 2 缺陷+在 `test_native_event_log.py` 补 2 测试+沿用 1.7.33）已投递 Attempt 3(`34a6bc6c`)，会话 `01a2b390` busy | **返工中，待新 MR 亲验** | 会话 `01a2b390` / Attempt `34a6bc6c` |
 | 1h | 安卓新 worktree 无 `local.properties` 时 G0 需带 `ANDROID_HOME` | 后续派单注意 | `g0_command` |
 | 0c | **G0「假红」**：`_ssh_exec` 超时/INTERNALERROR 判 environment 却计失败；`1831755f` g0 指全量 pytest | 未修 | `ledger/gates.py:_ssh_exec`、`_g0` |
 | 1d | **所有 harness 新建 502 / 模型标识不通**：`check_model_allowed` 裸名/前缀错位、claude/codex `POST /sessions` 忽略 `metadata.model`、bridge-proxy 把 400 改 502、安卓裸名猜测写死 | 未修（红线：校验层精确匹配；model_id→CLI 原生名由各 Driver 解析，不在 `api_sessions` 加 `backend.is_kimi()`） | 桥 `model_pool_cache.py`/`drivers`；账本 `bridge_tokens_api.py`；安卓 `SessionsActivity.kt` |
