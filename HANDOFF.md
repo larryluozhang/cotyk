@@ -50,7 +50,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | # | 事项 | 状态 | 入口 |
 |---|---|---|---|
 | 0c | **G0 门禁「假红」是 blocked 最大来源**：G0 failed 686 次/59 单，2 单占 82%（`1831755f` 515、`07af196b` 50）。根因 `_ssh_exec` 600s 超时 rc=120 无输出 + pytest INTERNALERROR；均判 environment 却计入失败。`1831755f` 的 g0 指向 146 全量 `pytest tests/` | 未修（待定：超时是否算失败/是否限相关用例） | `ledger/gates.py:_ssh_exec`、`_g0` |
-| 1d | **裸 model_id 发不出去**：catalog 存裸 `model_id`，桥 `check_model_allowed` 拿它比带 `unwalled/` 前缀的 allowed 集 → 被拒。根修：`canonical_model_key` 归一或存真名 | 待修（手工改名绕过） | `bridge/model_pool_cache.py:check_model_allowed`、`ledger/model_pool.py` |
+| 1d | **模型名口径不一致致桥/新建 502**：① catalog 存裸 `model_id` 对 `unwalled/` 前缀 allowed 集不命中；② Android 默认模型若存 `kimi-code/kimi-for-coding`：桥 `check_model_allowed` 精确匹配拒 400，账本 `bridge-proxy` 把上游 400 转 502，而 Android `SessionsActivity.kt:1464` 用 `substringAfter("/")` 裸名 `kimi-for-coding` 误判放行；且 `SettingsActivity.kt:332` 在已有值时藏「跟随 CLI 默认」首项。实测（12-26 Mi 5X）：直连 `mac:kimi` 且默认模型为空的手机新建正常，带该旧默认模型则必现 400/502 | 待修（根修：桥 canonical 归一 + 账本透传 4xx + Android 去裸名匹配并让「跟随 CLI 默认」常驻；临时绕过：默认模型选 `unwalled/kimi-for-coding`） | `bridge/model_pool_cache.py:check_model_allowed`、`task-ledger/ledger/bridge_tokens_api.py`（bridge-proxy 502 处）、`kimi-mobile-app` 的 `SessionsActivity.kt` / `SettingsActivity.kt` |
 | 1 | 桌面端新建会话误落到「调度任务区」：客户端「新建到」停留在调度任务态，请求带 `__agent_dispatch__` | **代码未修**（12-17 会话 f47efd1a） | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID` |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
 | 3e | 账本 `BridgeClient.send_prompt` 未把合同 `model` 传给桥（仅校验额度，resume 时丢模型）；mac codex 周末/夜间曾盲发已下线 `auto:146codex` | 桥侧已修 v1.7.13 并重启 9101；**账本 `send_prompt` 丢 model 待修** | `task-ledger/ledger/bridge_client.py:73` |
