@@ -22,10 +22,10 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 | 组件 | 独立开发仓 | 本机位置 | 部署机 | 当前版本 |
 |---|---|---|---|---|
-| 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.24**（`57402e8`，已部署 146 并重启 inbox/scheduler；已删 `codex_zcode` 免费窗与 `free_window` 别名，仅留 ISO `run_at`；修 `run_mode` 落库与探针 `BatchMode=yes`） |
-| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（uvicorn :9100/9101/9102） | 本机 launchd 三服务（**v1.7.25** 均已重启生效）；146 `/mnt/存储/cotyk-bridge` 三服务（**v1.7.21**，尚未拉取 compact 修复）；零刻 `C:\Users\15689\cotyk-bridge`（v1.7.7） | 本机 **v1.7.25**（`072b362`）；146 仍 v1.7.21 |
-| 客户端 桌面（macOS / Windows） | `~/kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop`（MSI 在零刻打包） | 用户 Mac / Windows 装机 | **v1.1.33**（`b2cf186`，DMG 与 MSI 均已发 `app-latest`，`latest.json` 回读 sha256 通过；远端源码 main 已推） |
-| 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.38(81)**（`3af5b1e` + 发版脚本 tmpdir 修复，APK 已发 `app-latest` 并实测下载 sha256 一致；远端源码 main 已推） |
+| 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.24**（`57402e8`，已部署 146 并重启 inbox/scheduler） |
+| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 本机 launchd 三服务 **v1.7.25** 已生效；146 `/mnt/存储/cotyk-bridge` **v1.7.21**；零刻 v1.7.7 | 本机 **v1.7.25**（`072b362`）；146 v1.7.21 |
+| 客户端 桌面（macOS / Windows） | `~/kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop`（MSI 在零刻打包） | 用户 Mac / Windows 装机 | **v1.1.33**（`b2cf186`，DMG/MSI 已发 `app-latest` 且 sha256 回读通过，main 已推） |
+| 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.38(81)**（`3af5b1e` + tmpdir 修复，APK 已发 `app-latest` 且 sha256 实测一致，main 已推） |
 | 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.24** / bridge **1.7.25** / macos **1.1.33** / android **1.1.38(81)**） |
 
 **本机 Kimi Code CLI**：`~/.kimi-code/bin/kimi` 与 `:58627` 原生服务均已升至 **2.11.0**（17:30 经 launchd `com.cherrot.kimi-web` 重启生效；2.9.0 备份 `kimi.bak-toptype-2.9.0`）。
@@ -40,7 +40,8 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **多 Harness 接入已建两个 `manual` 计划，`awaiting_approval` 待 owner 审批启动（0 任务、inbox 可见）**：规格书 `cotyk-bridge/docs/20261226-driver-capability-extension-spec.md`（`0c4b258`）。
+- **Android 新建 502 修复已派 3 个计划（均 `awaiting_approval`、0 任务、互不依赖）**：`disp-fe85b6c8`（桥，allow/deny 支持 `kimi-code/`↔裸名等价且不混 `unwalled/`，传原生前解析成声明键，升 1.7.26）；`disp-92b7d38a`（账本，bridge-proxy 上游 4xx 透传[401/403/5xx 仍 502] + model_pool 裸名等价，升 v0.12.25）；`disp-c60ea4a2`（Android，精确匹配 `it.model` +「跟随 CLI 默认」常驻首项，不 bump）。合并后主控统一：本机+146 桥更新重启（146 三桥也涉及池逻辑）、146 账本 pull 重启 inbox、Android `1.1.39(82)` 走 release-upload.sh 发版并实测。注：派工因 `dep_gate.py` 跨仓 `tests/` 前缀误判同仓，已加 `--parallel-confirm` 绕过。
+- **多 Harness 接入两个 `manual` 计划 `awaiting_approval`（0 任务，规格 `cotyk-bridge/docs/20261226-driver-capability-extension-spec.md` `0c4b258`）**：
   1. `plan-driver-core-20261226`：W1-A（冻结 `session_meta.driver`+`driver_router`）→ W2-A（5 Driver 收编+写端点与 compact 切 `get_driver`）→ W2-B（`capabilities.py`+三态 `session.status`+新建绑 driver+读端点收口）。**先只启动这个**。
   2. `plan-driver-ext-clients-20261226`：W3-A（未知事件 SQLite 归档）→ W4-A（Native Extension+权限复核）桥内串行，跨仓并行 W5-Desktop / W5-Android（按能力控 `/compact` 等；**不 bump 不发版，iOS 不动**）。**须在计划一全 merged 且主控重启三桥冒烟通过后再启动**。
 - **stale draft（12-07/08，先判关单或重派；compact 两条部分重叠）**：`8476531d`；`d87656c7`/`c8d2d61e`；`2f178437`；`abc7939d`；`bc4fbc70`。
@@ -49,13 +50,13 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 | # | 事项 | 状态 | 入口 |
 |---|---|---|---|
-| 0c | **G0 门禁「假红」是 blocked 最大来源**：G0 failed 686 次/59 单，2 单占 82%（`1831755f` 515、`07af196b` 50）。根因 `_ssh_exec` 600s 超时 rc=120 无输出 + pytest INTERNALERROR；均判 environment 却计入失败。`1831755f` 的 g0 指向 146 全量 `pytest tests/` | 未修（待定：超时是否算失败/是否限相关用例） | `ledger/gates.py:_ssh_exec`、`_g0` |
-| 1d | **模型名口径不一致致桥/新建 502**：① catalog 存裸 `model_id` 对 `unwalled/` 前缀 allowed 集不命中；② Android 默认模型若存 `kimi-code/kimi-for-coding`：桥 `check_model_allowed` 精确匹配拒 400，账本 `bridge-proxy` 把上游 400 转 502，而 Android `SessionsActivity.kt:1464` 用 `substringAfter("/")` 裸名 `kimi-for-coding` 误判放行；且 `SettingsActivity.kt:332` 在已有值时藏「跟随 CLI 默认」首项。实测（12-26 Mi 5X）：直连 `mac:kimi` 且默认模型为空的手机新建正常，带该旧默认模型则必现 400/502 | 待修（根修：桥 canonical 归一 + 账本透传 4xx + Android 去裸名匹配并让「跟随 CLI 默认」常驻；临时绕过：默认模型选 `unwalled/kimi-for-coding`） | `bridge/model_pool_cache.py:check_model_allowed`、`task-ledger/ledger/bridge_tokens_api.py`（bridge-proxy 502 处）、`kimi-mobile-app` 的 `SessionsActivity.kt` / `SettingsActivity.kt` |
+| 0c | **G0「假红」**：`_ssh_exec` 600s 超时 rc=120 无输出 / pytest INTERNALERROR 均判 environment 却计失败（2 单占 82%）；`1831755f` g0 指 146 全量 pytest | 未修（待定超时/范围口径） | `ledger/gates.py:_ssh_exec`、`_g0` |
+| 1d | **模型名口径不一致致新建 502**：桥 `check_model_allowed` 精确匹配拒 `kimi-code/kimi-for-coding`（400），而裸 `kimi-for-coding` 透传给原生又被报 not configured；账本 bridge-proxy 把 400 转 502；Android `SessionsActivity` 用 `substringAfter` 裸名误判放行、`SettingsActivity` 有值时藏「跟随 CLI 默认」 | 已派 3 计划待审批（见 §3）。临时绕过：手机默认模型选 `unwalled/kimi-for-coding` | `bridge/model_pool_cache.py`、`bridge/api_sessions.py`、`ledger/bridge_tokens_api.py`、`kimi-mobile-app` 的 `SessionsActivity.kt` / `SettingsActivity.kt` |
 | 1 | 桌面端新建会话误落到「调度任务区」：客户端「新建到」停留在调度任务态，请求带 `__agent_dispatch__` | **代码未修**（12-17 会话 f47efd1a） | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID` |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
 | 3e | 账本 `BridgeClient.send_prompt` 未把合同 `model` 传给桥（仅校验额度，resume 时丢模型）；mac codex 周末/夜间曾盲发已下线 `auto:146codex` | 桥侧已修 v1.7.13 并重启 9101；**账本 `send_prompt` 丢 model 待修** | `task-ledger/ledger/bridge_client.py:73` |
 | 3c | 桥重启致孤儿 turn 静默中断（重启后内存 busy 丢失）：桌面与 iOS 已处理 `llm.failed`；**Android `WsClient.kt` 未处理 `llm.failed`**，桥启动扫孤儿 turn 补发事件也未做 | 待修 | `bridge/kimi_sdk_backend.py`；`kimi-mobile-app/WsClient.kt` |
-| 1e | Mac 自更新写死 `Kimi Mobile` 致报「启动失败」：已修（按 DMG 包名暂存+原子替换+回滚，已推桌面 `main` `e5b2554`），本机已清残留旧 jar（运行已是 1.1.33） | **owner 定暂不发版，累积到下次大更新**；旧版自更新若报拉起失败，手动重开 App 即可 | `kimi-desktop/.../AppUpdater.kt` |
+| 1e | Mac 自更新写死 `Kimi Mobile` 致启动失败：已修并推 `main` `e5b2554`（本机已 1.1.33） | **owner 定暂不发版**；旧版拉起失败手动重开 | `kimi-desktop/.../AppUpdater.kt` |
 | 3j | **146 桥未升 compact 修复**：本机三桥已 v1.7.25；146 `/mnt/存储/cotyk-bridge` 三服务仍 v1.7.21；iOS 不动 | 待 146 升级窗口 | 146 `/mnt/存储/cotyk-bridge` |
 | 6 | 146 `cotyk-bridge-t-{key,idem}-heartbeat.service` + 本机 `ai.cotyk.*` 两枚（`/tmp` 测试残留，脚本已不在） | 待确认后清理 | `systemctl --user disable --now`；`launchctl bootout` |
 
@@ -65,7 +66,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 - **服务端变更纪律**（改 task-ledger / cotyk-bridge 必做）：① 升 `VERSION` + `CHANGELOG.md`；② `git push origin main`（146 中央仓=部署源，须带 `-o cotyk-allow-main=<理由>` 或 `-o cotyk-merge-gate`），**GitHub 只能从 mac 推**；③ 146 `git pull` + **重启 systemd --user 服务**；④ 伞仓快照 + `.snapshot-versions`。
 - **发版（客户端）**：必走 `scripts/release-upload.sh`（本地版本须严格大于远端 latest）；三处版本号齐跳；UI 改动先读 `ui-design-system` skill（§10 九阶段清单是发版门槛）。
 - **修复写完不重启服务 ≠ 生效**；版本号/哈希必须实测回读。
-- **产品化意识（owner 2026-12-19 立）**：桥/账本/客户端默认代码路径必须是通用产品逻辑，严禁写死个人环境（网关地址、`auto:146codex` 这类别名、个人促销时段、本机绝对路径）。环境差异走显式配置 + 能力协商 + 清晰报错；个人路由放本地配置。写热修前先问：换个没有这套网关的普通用户，这段代码还成立吗？
+- **产品化意识**：默认代码路径必须通用，严禁写死个人网关地址、别名（如 `auto:146codex`）、促销时段、本机绝对路径；环境差异走显式配置+能力协商+清晰报错。
 - **文件字段分工**：交接文档=现在，memos=经验，账本=待办，git=过去。
 
 ## 6. 交班仪式（会话结束前）
@@ -82,7 +83,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 - **重启 `com.cherrot.kimi-web`（58627）= 重启当前主控会话宿主**：须延时后台执行（别在工具中途杀自己进程），重启后实测 `/api/v1/meta` 的 `server_version` 与 PID。
 - 合同 `gates` 必须数组 `["G0","G1"]`；解除 blocked 用 `transition_task` 后 commit 并清 `blocked_reason`。
 - **网关（unwalled-api 等）配置未经 owner 明示许可不得改动**（owner 2026-12-26 明确指示）。
-- 零刻打 MSI 本机 `C:\Users\15689\gradle-8.14.4-bin.zip` 不在，用 `C:\gradle-8.14.4\bin\gradle.bat packageMsi --no-daemon`；`release-upload.sh` 走代理需 `HTTPS_PROXY`+`https_proxy` 同带。
+- 零刻打 MSI 用 `C:\gradle-8.14.4\bin\gradle.bat packageMsi --no-daemon`；`release-upload.sh` 走代理需 `HTTPS_PROXY`+`https_proxy` 同带。
 - 桥查队列必须带 `?status=queued`；重启 `kimi-web` 或 9101 前先看在跑任务。
 
 - 登 146 一律 `ssh 146`；主机名 **`deck` 指 Steam Deck**（`ssh daiker` 192.168.2.130 / `ssh deck` 100.98.174.38），别混到 146。
