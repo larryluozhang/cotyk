@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-26 23:46 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 01:00 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -40,7 +40,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **`plan-driver-core-20261226`**：W1-A merged；W2-A(`9a9ad4bd`) 前次交付 MR `0c8cb28a` 因 3 处缺陷（§4-1f）经 owner 批准已打回 `revoked`（写 `owner_reject` 全文），合同仅放宽 `max_attempts`/`max_dispatches`/`max_reworks`→12（backend/host/model/gates/allowed_paths 未变，revision 6），走 `pending` redispatch 复用原会话 `01a2b281` 与原分支 `bridge/a28b1dfd`（HEAD `62153cc`）返工，**Attempt #9(`0f2d9718`) `running` 中**。W2-B(`47fa76e1`) `pending`（`codex`，依赖 W2-A）。
+- **`plan-driver-core-20261226`**：W1-A merged；W2-A(`9a9ad4bd`) Attempt #9 在原会话 `01a2b281` 返工交付新 **MR `f4bb26c0`**（head `429348a`，v1.7.29，G0/G1 passed），任务 `awaiting_merge`。**二审亲验发现新缺陷（§4-1f），未代批、未打回，等 owner 裁决**（合同预算上限已为 12，当前非 stale attempts=9）。W2-B(`47fa76e1`) `pending`（`codex`，依赖 W2-A）。
 - **网关 unwalled-api**：**v1.4.5**（`5014034` 合 `che` `3351d15` 已推 origin）已构建本地镜像并在 146 compose 上线（healthy）——修 keepalive 预提交后上游超时不 failover；**profile 16 配置未改**。回滚：`docker-compose.yml` 指回 `:1.4.4`（备份 `docker-compose.yml.bak-1.4.5-a1-*`）后 `docker compose up -d`。
 - **`plan-driver-ext-clients-20261226` 4 任务全为 `draft`**：计划一 merged → 0 running 重启三桥冒烟通过 → `start_plan`（须 owner 确认）。客户端不发版，iOS 不动。
 - **二审授权边界**：仅限对已交付 MR 亲验后批/报，**严禁**借此重派 blocked/failed、改合同 `backend/model/max_attempts` 或换 harness。
@@ -50,7 +50,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | # | 事项 | 状态 | 入口 |
 |---|---|---|---|
 | 0c | **G0「假红」**：`_ssh_exec` 超时/INTERNALERROR 判 environment 却计失败；`1831755f` g0 指全量 pytest | 未修 | `ledger/gates.py:_ssh_exec`、`_g0` |
-| 1f | **W2-A 前次交付 3 缺陷已打回返工中**：① `api_sessions.py:862` 硬传 `default_driver_id=CLAUDE_STREAM_JSON`（另有 15 条存量无 backend 的 kimi meta 落错 claude）；② `:compact`（`api_sessions.py:1770`）对 `KIMI_NATIVE` 直调 `driver.compact_action` 绕开 `OperationManager`；③ `default_create_driver_id` 不校验 body `driver` 归属；外加 codex 分支硬传 `CODEX_APP_SERVER` 与显式 `driver` 归属校验 | **已打回（MR `0c8cb28a` revoked），Attempt #9 在原会话 `01a2b281` 返工中**；要求升 1.7.29、只跑原样 G0（禁 `tests/contract/`） | `bridge/api_sessions.py`、`bridge/driver_router.py` |
+| 1f | **W2-A 新 MR `f4bb26c0`（`429348a`，v1.7.29，未合 main）亲验缺陷（未批）**：旧 3+1 处已基本修好（kimi-bridge 261 存量 meta 0 串台、native compact 已回 OperationManager），但新发现：① **假成功信封**：`api_sessions._turn_result`（`api_sessions.py:393`）只读 `resp.content` 漏读 Starlette `JSONResponse.body`，实测模型池拒绝时 `send_prompt` 回 HTTP 400 但 body `{"code":0,"msg":"ok","data":{}}`（`adopt_legacy` 50001 同病；`_compat.result_from_response` 是对的却没复用）；② **SDK 会话错绑 kimi-native**：显式传 `driver:"kimi-native"` 且带 `dispatch_id` 或 `worktree=True` 时，`api_sessions.py:770` 提前以 `allow_native=True` 定 `create_driver_id`，随后跳过原生走 SDK 建会话却冻结绑成 `kimi-native`（834 行 `allow_native=False` 被绕过）；③ 未注册的 `body["driver"]` 未按规格书 §2.3 返回 400 `code=40001` 而是静默回落默认；④ Claude/Codex `steer` 传了 `queued_hint=True` 改变非 kimi 排队语义 | **未批、未打回，等 owner 裁决**（若再返工无需改合同，`max_attempts`/`max_dispatches` 已为 12，剩 3 次额度；复用会话 `01a2b281`） | MR `f4bb26c0`；`bridge/api_sessions.py:764,770,834,393`、`bridge/driver_router.py:195` |
 | 1d | **所有 harness 新建 502 / 模型标识不通**：`check_model_allowed` 裸名/前缀错位、claude/codex `POST /sessions` 忽略 `metadata.model`、bridge-proxy 把 400 改 502、安卓裸名猜测写死 | 未修（红线：校验层精确匹配；model_id→CLI 原生名由各 Driver 解析，不在 `api_sessions` 加 `backend.is_kimi()`） | 桥 `model_pool_cache.py`/`drivers`；账本 `bridge_tokens_api.py`；安卓 `SessionsActivity.kt` |
 | 1 | 桌面端新建会话误落到「调度任务区」（请求带 `__agent_dispatch__`） | 未修 | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID` |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
