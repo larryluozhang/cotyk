@@ -40,7 +40,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **多 Harness 接入架构规格书 Rev1 已就绪，待 owner 下令派工**：`cotyk-bridge/docs/20261226-driver-capability-extension-spec.md`（commit `ec5582a`+ 已推 origin/github main）。5 波拆单：W1-A（`driver_router` + `bind_driver` 冻结归属）→ W2-A（4 主力 Driver 收编 + 7 个写端点切 `get_driver`）→ W2-B（`capabilities.py` + 动态 `session.status` + 读端点收口）→ 主控重启三桥冒烟 → 并行 W3-A（未知原生事件 SQLite 归档）、W4-A（受控 Native Extension + 4 道权限复核）、W5-Android / W5-Desktop（按能力控 `/compact`，桌面限流兜底渲染 `provider.event`；**客户端不 bump 不发版，iOS 完全不动**）。
+- **多 Harness 接入规格书 Rev1 就绪，待 owner 下令派工**：正源 `cotyk-bridge/docs/20261226-driver-capability-extension-spec.md`（`d1e4ce3` 已推 origin/github main）。拆单链：W1-A（`driver_router`+`bind_driver` 冻结归属）→ W2-A（4 主力 Driver 收编+写端点切 `get_driver`）→ W2-B（`capabilities.py`+动态 `session.status`+读端点收口）→ 主控重启三桥冒烟 → 并行 W3-A（未知事件 SQLite 归档）/ W4-A（Native Extension 白名单+权限复核）/ W5-Android+W5-Desktop（按能力控 `/compact`，桌面限流渲染 `provider.event`；客户端不 bump 不发版，iOS 不动）。
 - **stale draft（12-07/08，先判关单或重派；compact 进度提示已被本次计划覆盖，剩 `d87656c7` compact 独立 turn 语义未做）**：`8476531d`；`d87656c7`/`c8d2d61e`；`2f178437`；`abc7939d`；`bc4fbc70`。
 
 ## 4. 已知问题 / 下一步（按优先级）
