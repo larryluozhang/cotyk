@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.12.26] - 2026-12-27
+
+**FIX-PROXY-PATCH-TITLE & 半迁移库自举死锁修复。**
+
+1. `bridge-proxy`（`ledger/bridge_tokens_api.py`）方法白名单新增 `PATCH`，但**仅放行**
+   `/api/v1/sessions/{id}/title`（其余路径 PATCH 一律 405，DELETE/PUT 仍不放行），
+   转发保留原 `PATCH` 方法与 JSON body。修复手机/桌面经配对 `proxy://` 代理档案
+   重命名会话报 HTTP 405（`PATCH /sessions/{id}/title` 被代理拦截未到桥）。
+2. **family 调度器崩溃循环自愈**（`ledger/core.py`、`ledger/gates.py`）：
+   半迁移库存在 `attempts_lifecycle_state_sync` 触发器但 `attempts` 缺 `lifecycle_state`
+   列时，`legacy_alter_table=0` 下 `gates.migrate_up` 的 `ALTER TABLE validations RENAME`
+   会因触发器引用 `NEW.lifecycle_state` 报 `no such column` 失败，而补列代码排在
+   `_gates_migrate` 之后，形成自举死锁。现抽出幂等函数 `ensure_attempt_lifecycle_columns`，
+   在 `gates.migrate_up` 重建表**之前**调用，补齐 5 个 P3 列并回填存量行。
+3. 测试：新增 `tests/test_bridge_proxy_patch_and_migrate.py`（PATCH title 放行、其它路径
+   PATCH/DELETE 拒绝且不打上游、半迁移库自举与幂等），相关 34 用例全绿；并在 146 上
+   对 family 库副本跑完整 `Ledger()` 初始化实测通过。
+
 ## [v0.12.25] - 2026-12-26
 
 **FIX-RECOVER-IDLE-GUARD：修复 recover() 绕过空交付护栏误收卷（W2-A attempt #7 事故）。**

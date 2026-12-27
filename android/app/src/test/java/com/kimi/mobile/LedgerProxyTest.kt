@@ -106,9 +106,10 @@ class LedgerProxyTest {
     }
 
     @Test
-    fun methodAllowedOnlyGetPost() {
+    fun methodAllowedGetPostPatch() {
         assertTrue(LedgerProxy.methodAllowed("GET"))
         assertTrue(LedgerProxy.methodAllowed("POST"))
+        assertTrue(LedgerProxy.methodAllowed("PATCH"))
         assertFalse(LedgerProxy.methodAllowed("DELETE"))
         assertFalse(LedgerProxy.methodAllowed("PUT"))
     }

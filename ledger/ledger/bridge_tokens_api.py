@@ -318,7 +318,7 @@ _PROXY_ALLOWED_PREFIXES = (
     "/api/v1/models",
     "/api/v1/meta",
 )
-_PROXY_ALLOWED_METHODS = ("GET", "POST")
+_PROXY_ALLOWED_METHODS = ("GET", "POST", "PATCH")
 
 # 桥代理 30s TTL 内存缓存（key=route）：消掉每个代理请求重新查询注册表 + 重新
 # 读桥静态 token 文件。token 轮换后最多 30s 生效（可接受；token:refresh 路径不
@@ -381,7 +381,7 @@ def _proxy_visible_routes(conn, caller_realm: str | None) -> set[str] | None:
 
 
 @router.api_route("/bridge-proxy/{route}/{path:path}",
-                  methods=["GET", "POST"])
+                  methods=["GET", "POST", "PATCH"])
 async def bridge_proxy(route: str, path: str, request: Request,
                        principal: dict = Depends(require_caps(
                            "task.schedule", "task.dispatch", "admin.ops"))
@@ -390,6 +390,8 @@ async def bridge_proxy(route: str, path: str, request: Request,
     桥凭证转发（桥凭证不出服务端，manifest 不再下发桥 token 的配套）。
 
     - 路径白名单（session/heartbeat/devices/artifacts），拒绝管理面；
+      PATCH 仅允许会话 title（`PATCH /api/v1/sessions/{id}/title`），
+      用于经代理档案重命名会话，其余路径仍拒绝 PATCH；
     - 桥必须在请求方 realm 可见集内（realm token 只见本 realm 桥）；
     - 转发用 bridge_registry 里该桥的 base_url + token_file 凭证，
       响应剥离 token/authorization 字段。
@@ -398,8 +400,12 @@ async def bridge_proxy(route: str, path: str, request: Request,
     method = request.method.upper()
     if method not in _PROXY_ALLOWED_METHODS:
         raise HTTPException(status_code=405,
-                            detail=f"代理不允许 {method}（仅 GET/POST）")
+                            detail=f"代理不允许 {method}（仅 GET/POST/PATCH）")
     full_path = "/" + path.lstrip("/")
+    if method == "PATCH" and not _is_title_patch_path(full_path):
+        raise HTTPException(
+            status_code=405,
+            detail="PATCH 仅允许 /api/v1/sessions/{id}/title")
     if not _proxy_path_allowed(full_path):
         raise HTTPException(status_code=403,
                             detail=f"代理路径不在白名单: {full_path}")
@@ -419,7 +425,7 @@ async def bridge_proxy(route: str, path: str, request: Request,
                                 detail=f"桥 {route} 无 base_url（未就绪）")
         token = _read_bridge_static_token_cached(route, bridge)
         body = None
-        if method == "POST":
+        if method in ("POST", "PATCH"):
             try:
                 body = await request.json()
             except Exception:
@@ -487,6 +493,14 @@ async def bridge_proxy(route: str, path: str, request: Request,
                 "data": _strip_credentials(payload)}
     finally:
         conn.close()
+
+
+def _is_title_patch_path(path: str) -> bool:
+    """PATCH 最小面：仅 /api/v1/sessions/{id}/title（重命名）。"""
+    parts = path.split("?", 1)[0].strip("/").split("/")
+    return (len(parts) == 5 and parts[0] == "api" and parts[1] == "v1"
+            and parts[2] == "sessions" and bool(parts[3])
+            and parts[4] == "title")
 
 
 def _is_prompts_path(path: str) -> bool:

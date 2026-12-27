@@ -283,6 +283,15 @@ def migrate_up(conn) -> None:
         raise RuntimeError(
             "gates.migrate_up: 运行库 validations DDL 缺 G-accept "
             "但未命中预期 gate CHECK，拒绝重建以避免误伤表结构")
+    # 重建表 ALTER ... RENAME 前确保 attempts 生命周期列齐备：
+    # 半迁移库若有引用 lifecycle_state 的触发器却缺该列，legacy_alter_table=0
+    # 下 RENAME 会校验触发器直接失败，形成迁移自举死锁。
+    _has_attempts = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table'"
+        " AND name='attempts'").fetchone()
+    if _has_attempts:
+        from .core import ensure_attempt_lifecycle_columns
+        ensure_attempt_lifecycle_columns(conn)
     cols = [r[1] for r in conn.execute("PRAGMA table_info(validations)")]
     collist = ",".join('"%s"' % c for c in cols)
     # 重建前收集独立索引（非 AUTOINDEX），重建后重放以保留（如 idx_validations_attempt）

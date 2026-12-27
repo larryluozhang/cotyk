@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-28 00:35 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-28 00:06 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -22,12 +22,12 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 | 组件 | 独立开发仓 | 本机位置 | 部署机 | 当前版本 |
 |---|---|---|---|---|
-| 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.25**（`3cd8f7d`，已部署 146 并重启 scheduler/inbox） |
-| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 运行中：9100/9101 均已重启到 **v1.7.34**（`f28268b`）；9102 仍 v1.7.25（进程 PID 43015，有 busy 未重启）；146 v1.7.21；零刻 v1.7.7 | main **`f28268b`**（**v1.7.34**，origin/github 已推） |
+| 服务端 task-ledger | GitHub `larryluozhang/task-ledger`；中心仓 `task-ledger-scrubbed.git` | `~/task-ledger` | **146**（:9300） | **v0.12.26**（`2e9cb54`，已部署 146 并重启 inbox；family 库迁移自举已修复，`inbox`/`scheduler`/`scheduler-family` 均 active。注：146 工作区有**他人未提交改动** `ledger/runner.py`+`ledger/bridge_runtime.py` 桥自动更新逻辑，勿覆盖） |
+| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 运行中：9102 **v1.7.35**（已重启生效）；9100/9101 **v1.7.34**（含本次用量/改名修复需重启 9100/9101 才有，非 busy 待 owner 确认）；146 v1.7.21；零刻 v1.7.7 | main **`dfdcf3a`**（**v1.7.35**，origin/github 已推） |
 | 桌面端（macOS/Win） | GitHub `larryluozhang/cotyk-desktop`；中心仓 `cotyk-desktop.git` | `~/kimi-desktop` | 装机 | **v1.1.35**（`a060451`，DMG+MSI 已发且 sha256 回读通过；菜单组改 COTYK、日志锁目录迁 `~/.cotyk`） |
-| Android | GitHub `larryluozhang/cotyk-android`（私有）；中心仓 `cotyk-android.git` | `~/kimi-mobile-app` | 手机 | **v1.1.40(83)**（`3e5a0dd`，主名 `cotyk.apk` 已发并回读 sha256，旧 `kimi-mobile.apk` 已删） |
+| Android | GitHub `larryluozhang/cotyk-android`（私有）；中心仓 `cotyk-android.git` | `~/kimi-mobile-app` | 手机 | **v1.1.41(84)**（`db10bd3`，`cotyk.apk` 已发并回读 sha256；代理档案支持 `PATCH` 重命名） |
 | iOS | GitHub `larryluozhang/cotyk-ios`（私有）；中心仓 `cotyk-ios.git` | `~/kimi-ios` | iPhone | **1.1.10(23)** 代码已改 `COTYK.xcodeproj`/`COTYK/`（`93d3bd8` 已推 origin/github，未发版未装机，Bundle ID 不变；本机无 Xcode 未跑 xcodebuild） |
-| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | ledger **v0.12.25** / bridge **1.7.34** / cotyk-desktop **1.1.35** / cotyk-android **1.1.40(83)** / cotyk-ios **1.1.10** |
+| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | ledger **v0.12.26** / bridge **1.7.35** / cotyk-desktop **1.1.35** / cotyk-android **1.1.41(84)** / cotyk-ios **1.1.10** |
 
 **本机 Kimi Code CLI**：`~/.kimi-code/bin/kimi` 与 `:58627` 原生服务均已升至 **2.11.0**（17:30 经 launchd `com.cherrot.kimi-web` 重启生效；2.9.0 备份 `kimi.bak-toptype-2.9.0`）。
 
@@ -43,8 +43,8 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 - **网关 unwalled-api v1.4.5** 已在 146 上线（healthy）；profile 16 未改。回滚：compose 指回 `:1.4.4` 后 `up -d`。
 - **`plan-driver-core` / `plan-driver-ext-clients` 均全 merged**（桥 main `f28268b` v1.7.34，客户端已发版）。**账本无 running/blocked**（仅 12-07 的 6 条旧 draft）。巡检 cron 已取消。
-- **146 只读观察（未动）**：`task-ledger-scheduler-family.service` 崩溃循环（`activating auto-restart`，exit 1）：family 库 `_gates_migrate` 执行 `ALTER TABLE validations RENAME TO validations_old_gates` 时触发旧 trigger `attempts_lifecycle_state_sync`（引用不存在的 `NEW.lifecycle_state`）报 `sqlite3.OperationalError: no such column: NEW.lifecycle_state`。
-- **授权边界**：严禁擅改 harness/模型/网关/账本代理/桥代码/打回/重派；重启 9102（kimi 桥）须 owner 当次确认空闲（当前 busy 含本主控会话）。
+- **146 工作区未提交改动（他人资产，勿覆盖）**：`ledger/runner.py`（桥自动更新 `bridge_runtime.tick`）+ 未跟踪 `ledger/bridge_runtime.py`、`tests/test_bridge_runtime.py`，未升版本未提交。
+- **授权边界**：严禁擅改 harness/模型/网关/打回/重派；桥 9100/9101 重启到 v1.7.35 须先查 busy 并经 owner 确认。
 
 ## 4. 已知问题 / 下一步（按优先级）
 
@@ -57,10 +57,9 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
 | 3e | 账本 `BridgeClient.send_prompt` 未传合同 `model` 给桥（resume 丢模型） | 待修 | `task-ledger/ledger/bridge_client.py:73` |
 | 3c | 桥重启致孤儿 turn 静默中断：**Android `WsClient.kt` 未处理 `llm.failed`**，桥启动扫孤儿 turn 补发事件未做 | 待修 | `bridge/kimi_sdk_backend.py`；安卓 `WsClient.kt` |
-| 2k | **手机重命名 HTTP 405 + 上下文 token 不显示**（同源于配对 `proxy://` 代理链路）：① 重命名 `PATCH /sessions/{id}/title` 被账本 `bridge-proxy`（仅 GET/POST）拦成 405；② `proxy://` 无 WS，只轮询 `GET /sessions/{id}`，而桥 `get_session` 对 `kimi-native` 只读 SDK `context.jsonl`（恒 0），不读 `kimi_native_ws` 已缓存用量（WS 有值 REST 为 0）；桥 title 端点也未同步原生 | 只读排查完毕，**待 owner 批服务端修改方案** | 146 `ledger/bridge_tokens_api.py:321,384`；桥 `api_sessions.py:1013,2114`、`session_meta.py:216`；安卓 `LedgerProxy.kt`、`ConnectionManager.kt:139`、`Api.kt:1319` |
-| 3j | **146 桥未升**：146 `/mnt/存储/cotyk-bridge` 三服务仍 v1.7.21；iOS 不动 | 待 146 升级窗口 | 146 `/mnt/存储/cotyk-bridge` |
+| 3j | **146 桥未升**：146 `/mnt/存储/cotyk-bridge` 三服务仍 v1.7.21；iOS 源码已改未装机 | 待 146 升级窗口 | 146 `/mnt/存储/cotyk-bridge` |
 | 6 | 146 `cotyk-bridge-t-{key,idem}-heartbeat.service` + 本机 `ai.cotyk.*` 两枚（`/tmp` 测试残留，脚本已不在） | 待确认后清理 | `systemctl --user disable --now`；`launchctl bootout` |
-| 7 | **9102（mac:kimi）仍运行 v1.7.25**（9100/9101 已升 v1.7.34）：9102 有多个 busy 会话（含本主控会话 `818fd583`），重启会打断本对话 | 待 owner 确认空闲窗口重启 | `launchctl kickstart -k gui/$(id -u)/com.cherrot.kimi-bridge` |
+| 7b | **9100/9101 尚未运行 v1.7.35**（当前 v1.7.34，不含本次 claude/codex Driver 默认 hook 变更——对二者行为无影响，仅原生 kimi 用量/改名同步在 9102 生效） | 非紧急，空闲窗口随下版重启 | `launchctl kickstart -k gui/$(id -u)/com.cherrot.claude-bridge`（9101 同理 codex） |
 
 ## 5. 工作规矩（must-know）
 

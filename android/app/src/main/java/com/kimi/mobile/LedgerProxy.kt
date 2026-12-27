@@ -138,7 +138,7 @@ object LedgerProxy {
             .build()
     }
 
-    /** 桥请求方法是否可经代理转发（账本白名单仅 GET/POST，且代理统一以 POST 提交） */
+    /** 桥请求方法是否可经代理转发（账本白名单放行 GET/POST/PATCH，PATCH 仅会话重命名 title 路径） */
     fun methodAllowed(method: String): Boolean =
-        method.uppercase() in listOf("GET", "POST")
+        method.uppercase() in listOf("GET", "POST", "PATCH")
 }

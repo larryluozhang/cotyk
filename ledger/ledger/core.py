@@ -50,6 +50,39 @@ ATTEMPT_TRANSITIONS = {
 }
 
 
+def ensure_attempt_lifecycle_columns(conn) -> None:
+    """幂等补齐 attempts 的 P3 生命周期与结构化进度列并回填存量行。
+
+    供 Ledger.__init__ 与 gates.migrate_up（重建表前）共同调用：
+    半迁移库若已有 attempts_lifecycle_state_sync 触发器但缺 lifecycle_state
+    列，legacy_alter_table=0 下后续任何 ALTER TABLE ... RENAME 都会因触发器
+    引用不存在的 NEW.lifecycle_state 而失败，必须先把列补齐。
+    """
+    _before = {r[1] for r in conn.execute(
+        "PRAGMA table_info(attempts)").fetchall()}
+    for _col, _default in (
+            ("lifecycle_state", "'RUNNABLE'"),
+            ("current_task", "''"),
+            ("completed_tasks", "'[]'"),
+            ("next_task", "''"),
+            ("waiting_for", "''")):
+        if _col in _before:
+            continue
+        conn.execute(
+            f"ALTER TABLE attempts ADD COLUMN {_col} TEXT"
+            f" NOT NULL DEFAULT {_default}")
+    if "lifecycle_state" not in _before:
+        from ledger.attempt_lifecycle import migrate_status as _lc_migrate
+        _rows = conn.execute(
+            "SELECT attempt_id, status, wait_kind FROM attempts").fetchall()
+        for _r in _rows:
+            conn.execute(
+                "UPDATE attempts SET lifecycle_state=?"
+                " WHERE attempt_id=?",
+                (_lc_migrate(_r[1] or "", _r[2] or "UNKNOWN"), _r[0]))
+    conn.commit()
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -160,35 +193,9 @@ class Ledger:
         # lifecycle_state=新生命周期视图列（RUNNABLE/AGENT_RUNNING/...）；
         # 结构化进度列（Devin 式）——current_task/completed_tasks/next_task/
         # waiting_for 外部可查，不靠最终自然语言回复判断进展。
-        # 幂等 ALTER；新行带 DEFAULT（与 schema.sql NOT NULL DEFAULT 对齐，
-        # 防 ALTER 老库漏 DEFAULT 致新行 lifecycle_state=NULL 产生对账漂移）。
-        # 注意：NOT NULL DEFAULT 会把存量行全填默认值（RUNNABLE/''/[]），
-        # 因此回填不能依赖 NULL/''（否则一条也选不中→全库漂移）。改法：
-        # 记录本次实际新增的列；若 lifecycle_state 是本次新增，则对全部存量行
-        # 按 migrate_status(status, wait_kind) 重写一遍（覆盖默认 RUNNABLE）。
-        _before = {r["name"] for r in self.conn.execute(
-            "PRAGMA table_info(attempts)").fetchall()}
-        for _col, _default in (
-                ("lifecycle_state", "'RUNNABLE'"),
-                ("current_task", "''"),
-                ("completed_tasks", "'[]'"),
-                ("next_task", "''"),
-                ("waiting_for", "''")):
-            if _col in _before:
-                continue
-            self.conn.execute(
-                f"ALTER TABLE attempts ADD COLUMN {_col} TEXT"
-                f" NOT NULL DEFAULT {_default}")
-        from ledger.attempt_lifecycle import migrate_status as _lc_migrate
-        if "lifecycle_state" not in _before:
-            _rows = self.conn.execute(
-                "SELECT attempt_id, status, wait_kind FROM attempts").fetchall()
-            for _r in _rows:
-                self.conn.execute(
-                    "UPDATE attempts SET lifecycle_state=?"
-                    " WHERE attempt_id=?",
-                    (_lc_migrate(_r["status"], _r["wait_kind"] or "UNKNOWN"),
-                     _r["attempt_id"]))
+        # 幂等 ALTER 与存量回填见 ensure_attempt_lifecycle_columns（与
+        # gates.migrate_up 前置自举共用同一实现）。
+        ensure_attempt_lifecycle_columns(self.conn)
         # P3 自愈触发器：任何写路径直改 attempts.status（bind_attempt /
         # plan_ops / migrate_session_bindings / 本模块 _transition 等）都用
         # NEW.status + NEW.wait_kind 重算 lifecycle_state，保证持久化投影列

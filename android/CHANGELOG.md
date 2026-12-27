@@ -1,3 +1,7 @@
+## 1.1.41 (2026-12-27)
+- **重命名支持经账本代理 `PATCH` 转发**：`LedgerProxy.methodAllowed` 增加 `PATCH`（配合账本 ≥v0.12.26 `bridge-proxy` 限定放行 `PATCH /sessions/{id}/title`），修复代理档案（`proxy://`）下重命名会话报 HTTP 405；搭配桥 ≥v1.7.35（重命名同步原生 `profile`、REST `GET /sessions/{id}` 返回 kimi-native 真实 `context_tokens`），代理轮询兜底也能显示上下文 token 用量。
+- 版本 `1.1.40(83)` → `1.1.41(84)`，零颜色/字号/材质令牌改动。
+
 ## 1.1.40 (2026-12-27)
 - **清理 Kimi Mobile 旧名残留（统一 COTYK）**：主题 `Theme.KimiMobile` → `Theme.Cotyk`，工程名 `KimiMobile` → `CotykAndroid`，KPI 导出分享标题改为 `COTYK KPI 导出`，WS `client_id` 改为 `cotyk-android(-connmgr)`（桥端不依赖该值）；扫码配对保留旧 `kimi-mobile://pair` 解析兼容。
 - **APK 发版主资产名改为 `cotyk.apk`**：`release-upload.sh` 主下载地址与 latest.json `android.url` 使用 `cotyk.apk`，同时上传带版本号的 `cotyk-<版本>.apk`；修正 `pre-release.sh` 里旧的 `larryluozhang/kimi-mobile` 仓别名引用为 `larryluozhang/cotyk`。
