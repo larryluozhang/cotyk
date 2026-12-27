@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 23:59 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-28 00:35 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -11,7 +11,7 @@
    ```bash
    ssh 146 "cat ~/task-ledger/VERSION"                     # ⑤ 服务端版本
    ssh 146 "sqlite3 ~/task-ledger/data/task-ledger.db \"SELECT substr(task_id,1,8),substr(title,1,40),status FROM tasks WHERE status NOT IN ('merged','cancelled','superseded');\""   # ③ 在途任务
-   for d in kimi-desktop kimi-mobile-app cotyk-bridge; do git -C ~/$d log --oneline -1; done
+   for d in kimi-desktop kimi-mobile-app kimi-ios cotyk-bridge; do git -C ~/$d log --oneline -1; done
    cat ~/cotyk/.snapshot-versions
    ```
 3. 需要「经验」才搜 MemOS（`search_memory`），搜不到不等于没发生过（见 §8）。
@@ -24,13 +24,14 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 |---|---|---|---|---|
 | 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.25**（`3cd8f7d`，已部署 146 并重启 scheduler/inbox） |
 | 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 运行中：9100/9101 均已重启到 **v1.7.34**（`f28268b`）；9102 仍 v1.7.25（进程 PID 43015，有 busy 未重启）；146 v1.7.21；零刻 v1.7.7 | main **`f28268b`**（**v1.7.34**，origin/github 已推） |
-| 客户端 桌面（macOS / Windows） | `~/kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop`（MSI 在零刻打包） | 用户 Mac / Windows 装机 | **v1.1.34**（`6c3a06c`，已推 origin；DMG + MSI 已发 `app-latest` 且 sha256 回读通过） |
-| 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.39(82)**（`e8532fd`，APK 已发 `app-latest` 且 sha256 回读通过，origin/github 已推齐） |
-| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | `.snapshot-versions`：ledger **v0.12.25** / bridge **1.7.34** / macos **1.1.34** / android **1.1.39(82)** / ios **1.1.10**（快照 commit `48aac111` 已推 origin/github） |
+| 桌面端（macOS/Win） | GitHub `larryluozhang/cotyk-desktop`；中心仓 `cotyk-desktop.git` | `~/kimi-desktop` | 装机 | **v1.1.35**（`a060451`，DMG+MSI 已发且 sha256 回读通过；菜单组改 COTYK、日志锁目录迁 `~/.cotyk`） |
+| Android | GitHub `larryluozhang/cotyk-android`（私有）；中心仓 `cotyk-android.git` | `~/kimi-mobile-app` | 手机 | **v1.1.40(83)**（`3e5a0dd`，主名 `cotyk.apk` 已发并回读 sha256，旧 `kimi-mobile.apk` 已删） |
+| iOS | GitHub `larryluozhang/cotyk-ios`（私有）；中心仓 `cotyk-ios.git` | `~/kimi-ios` | iPhone | **1.1.10(23)** 代码已改 `COTYK.xcodeproj`/`COTYK/`（`93d3bd8` 已推 origin/github，未发版未装机，Bundle ID 不变；本机无 Xcode 未跑 xcodebuild） |
+| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | ledger **v0.12.25** / bridge **1.7.34** / cotyk-desktop **1.1.35** / cotyk-android **1.1.40(83)** / cotyk-ios **1.1.10** |
 
 **本机 Kimi Code CLI**：`~/.kimi-code/bin/kimi` 与 `:58627` 原生服务均已升至 **2.11.0**（17:30 经 launchd `com.cherrot.kimi-web` 重启生效；2.9.0 备份 `kimi.bak-toptype-2.9.0`）。
 
-**其他仓索引**：正源 `~/kimi-desktop`、`~/kimi-mobile-app`、`~/kimi-ios`、`~/cotyk-bridge`；服务端部署正源在 **146** `~/task-ledger`；联邦目录 `~/cotyk-registry`（:9400）。伞仓 `macos|android|ios` 仅只读快照。**iOS 版本以 `~/kimi-ios/KimiMobile.xcodeproj/project.pbxproj` 的 `MARKETING_VERSION` 为准（现 1.1.10），`project.yml` 里仍是过期的 0.8.2。**
+**本地目录暂留旧名**：`~/kimi-mobile-app`（被账本 `data/resource_registry.json`、`scripts/dispatch_nl.py` 与桥 worktree 引用）、`~/kimi-desktop`、`~/kimi-ios`（内部工程已改 `COTYK`）。改本地目录名须同步改这些服务端引用并重启，须 owner 当次批。iOS 版本真源 `project.yml`（已对齐 1.1.10(23)）。
 
 ## 2. 架构一句话
 
