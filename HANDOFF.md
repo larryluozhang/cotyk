@@ -11,8 +11,8 @@
    ```bash
    ssh 146 "cat ~/task-ledger/VERSION"                     # ⑤ 服务端版本
    ssh 146 "sqlite3 ~/task-ledger/data/task-ledger.db \"SELECT substr(task_id,1,8),substr(title,1,40),status FROM tasks WHERE status NOT IN ('merged','cancelled','superseded');\""   # ③ 在途任务
-   for d in kimi-desktop kimi-mobile-app cotyk-bridge; do echo "== $d"; git -C ~/$d log --oneline -1; git -C ~/$d status --short|head -3; done   # ② 本机 HEAD
-   cat ~/cotyk/.snapshot-versions; ls ~/Library/LaunchAgents | grep -iE "cotyk|kimi|bridge"   # ④⑤
+   for d in kimi-desktop kimi-mobile-app cotyk-bridge; do git -C ~/$d log --oneline -1; done
+   cat ~/cotyk/.snapshot-versions
    ```
 3. 需要「经验」才搜 MemOS（`search_memory`），搜不到不等于没发生过（见 §8）。
 
@@ -56,19 +56,19 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
 | 3e | 账本 `BridgeClient.send_prompt` 未传合同 `model` 给桥（resume 丢模型） | 待修 | `task-ledger/ledger/bridge_client.py:73` |
 | 3c | 桥重启致孤儿 turn 静默中断：**Android `WsClient.kt` 未处理 `llm.failed`**，桥启动扫孤儿 turn 补发事件未做 | 待修 | `bridge/kimi_sdk_backend.py`；安卓 `WsClient.kt` |
-| 2k | **手机重命名 HTTP 405 + 上下文 token 不显示**（同源于配对 `proxy://` 代理链路）：① 客户端重命名调 `PATCH /sessions/{id}/title`，账本 `bridge-proxy` 只声明 `GET/POST` → 直接 405（客户端仅 404 回退）；② `proxy://` 无 WS，只轮询 `GET /sessions/{id}`，而桥 `api_sessions.get_session` 对 `kimi-native` 只查 `jsonl_store` + SDK `context.jsonl`（恒 0），不读 `operation_manager._usage_cache` / `kimi_native_ws` 缓存（WS 缓存实测有值，REST 返回 0）；桥 `title` 端点与 `POST /profile` 均未同步原生 `:58627` 标题 | 只读排查完毕，**待 owner 批服务端修改方案** | 146 `ledger/bridge_tokens_api.py:321,384`；桥 `api_sessions.py:1013,2114`、`session_meta.py:216`；安卓 `LedgerProxy.kt`、`ConnectionManager.kt:139`、`Api.kt:1319` |
+| 2k | **手机重命名 HTTP 405 + 上下文 token 不显示**（同源于配对 `proxy://` 代理链路）：① 重命名 `PATCH /sessions/{id}/title` 被账本 `bridge-proxy`（仅 GET/POST）拦成 405；② `proxy://` 无 WS，只轮询 `GET /sessions/{id}`，而桥 `get_session` 对 `kimi-native` 只读 SDK `context.jsonl`（恒 0），不读 `kimi_native_ws` 已缓存用量（WS 有值 REST 为 0）；桥 title 端点也未同步原生 | 只读排查完毕，**待 owner 批服务端修改方案** | 146 `ledger/bridge_tokens_api.py:321,384`；桥 `api_sessions.py:1013,2114`、`session_meta.py:216`；安卓 `LedgerProxy.kt`、`ConnectionManager.kt:139`、`Api.kt:1319` |
 | 3j | **146 桥未升**：146 `/mnt/存储/cotyk-bridge` 三服务仍 v1.7.21；iOS 不动 | 待 146 升级窗口 | 146 `/mnt/存储/cotyk-bridge` |
 | 6 | 146 `cotyk-bridge-t-{key,idem}-heartbeat.service` + 本机 `ai.cotyk.*` 两枚（`/tmp` 测试残留，脚本已不在） | 待确认后清理 | `systemctl --user disable --now`；`launchctl bootout` |
-| 7 | **9102（mac:kimi）仍运行 v1.7.25**（9100/9101 已升 v1.7.34）：9102 有多个 busy 会话（含本主控会话 `session_818fd583…` 与 Deck 手柄会话 `session_94976bc8…`），重启 9102 会打断当前主控对话 | 待 owner 确认空闲窗口重启 | `launchctl kickstart -k gui/$(id -u)/com.cherrot.kimi-bridge` |
+| 7 | **9102（mac:kimi）仍运行 v1.7.25**（9100/9101 已升 v1.7.34）：9102 有多个 busy 会话（含本主控会话 `818fd583`），重启会打断本对话 | 待 owner 确认空闲窗口重启 | `launchctl kickstart -k gui/$(id -u)/com.cherrot.kimi-bridge` |
 
 ## 5. 工作规矩（must-know）
 
 - **派工**：`ssh 146 "cd ~/task-ledger && python3 scripts/dispatch_nl.py '一句话'"`（`--host --backend --title --dry-run --deps`）。派前查同仓在途，**并行上限 2**，依赖用 `--deps`。
-- **服务端变更纪律**（改 task-ledger / cotyk-bridge 必做）：① 升 `VERSION` + `CHANGELOG.md`；② `git push origin main`（146 中央仓=部署源，须带 `-o cotyk-allow-main=<理由>` 或 `-o cotyk-merge-gate`），**GitHub 只能从 mac 推**；③ 146 `git pull` + **重启 systemd --user 服务**；④ 伞仓快照 + `.snapshot-versions`。
+- **服务端变更纪律**（改 task-ledger/桥必做）：① 升 `VERSION`+`CHANGELOG.md`；② `git push origin main`（须带 `-o cotyk-allow-main=<理由>` 或 `-o cotyk-merge-gate`），GitHub 只从 mac 推；③ 146 `git pull`+重启 systemd --user 服务；④ 伞仓快照。
 - **发版（客户端）**：必走 `scripts/release-upload.sh`（本地版本须严格大于远端 latest）；三处版本号齐跳；UI 改动先读 `ui-design-system` skill（§10 九阶段清单是发版门槛）。
 - **修复写完不重启服务 ≠ 生效**；版本号/哈希必须实测回读。
 - **产品化意识**：默认代码路径必须通用，严禁写死个人网关地址、别名（如 `auto:146codex`）、促销时段、本机绝对路径；环境差异走显式配置+能力协商+清晰报错。
-- **不可擅改铁律（owner 12-26 立，凌驾一切）**：严禁未经人类当次确定性许可改 harness/backend、模型、网关配置/回退链（排障只读）；严禁私改合同门禁/语义或为跑通而反复重派烧 token；遇阻塞「只读排查→报方案与成本→停下等许可→执行→回读」。模糊授权绝不外推；cron/子代理同受约束（详见 `~/AGENTS.md` §0）。
+- **不可擅改铁律（凌驾一切）**：未经 owner 当次明确许可，严禁改 harness/模型/网关配置或回退链（排障只读）、严禁改门禁或重派烧 token；遇阻塞「只读排查→报方案与成本→等许可→执行→回读」（详见 `~/AGENTS.md` §0）。
 - **文件字段分工**：交接文档=现在，memos=经验，账本=待办，git=过去。
 
 ## 6. 交班仪式（会话结束前）
