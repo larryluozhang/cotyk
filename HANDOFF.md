@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-28 00:06 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-28 01:40 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -22,12 +22,12 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 | 组件 | 独立开发仓 | 本机位置 | 部署机 | 当前版本 |
 |---|---|---|---|---|
-| 服务端 task-ledger | GitHub `larryluozhang/task-ledger`；中心仓 `task-ledger-scrubbed.git` | `~/task-ledger` | **146**（:9300） | **v0.12.26**（`2e9cb54`，已部署 146 并重启 inbox；family 库迁移自举已修复，`inbox`/`scheduler`/`scheduler-family` 均 active。注：146 工作区有**他人未提交改动** `ledger/runner.py`+`ledger/bridge_runtime.py` 桥自动更新逻辑，勿覆盖） |
-| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 运行中：9102 **v1.7.35**（已重启生效）；9100/9101 **v1.7.34**（含本次用量/改名修复需重启 9100/9101 才有，非 busy 待 owner 确认）；146 v1.7.21；零刻 v1.7.7 | main **`dfdcf3a`**（**v1.7.35**，origin/github 已推） |
+| 服务端 task-ledger | GitHub `larryluozhang/task-ledger`；中心仓 `task-ledger-scrubbed.git` | `~/task-ledger` | **146**（:9300） | **v0.12.27**（`3955582`，已部署 146 并重启 inbox；bridge-proxy 上游 4xx 原样透传（此前一律改写 502，吞掉 MODEL_NOT_ALLOWED 等真实错误）。注：146 工作区有**他人未提交改动** `ledger/runner.py`+`ledger/bridge_runtime.py` 桥自动更新逻辑，勿覆盖） |
+| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 运行中：9102 **v1.7.35**（待重启到 v1.7.36）；9100/9101 **v1.7.34**；146 v1.7.21；零刻 v1.7.7 | main **`aeacf3b`**（**v1.7.36**，origin 已推；github 未推） |
 | 桌面端（macOS/Win） | GitHub `larryluozhang/cotyk-desktop`；中心仓 `cotyk-desktop.git` | `~/kimi-desktop` | 装机 | **v1.1.35**（`a060451`，DMG+MSI 已发且 sha256 回读通过；菜单组改 COTYK、日志锁目录迁 `~/.cotyk`） |
-| Android | GitHub `larryluozhang/cotyk-android`（私有）；中心仓 `cotyk-android.git` | `~/kimi-mobile-app` | 手机 | **v1.1.41(84)**（`db10bd3`，`cotyk.apk` 已发并回读 sha256；代理档案支持 `PATCH` 重命名） |
+| Android | GitHub `larryluozhang/cotyk-android`（私有）；中心仓 `cotyk-android.git` | `~/kimi-mobile-app` | 手机 | **v1.1.42(85)**（`ba431b6`，`cotyk.apk` 已发并回读 sha256 匹配；默认模型只认主机 `/models` 原值，删 `MODEL_PRESETS` 写死前缀） |
 | iOS | GitHub `larryluozhang/cotyk-ios`（私有）；中心仓 `cotyk-ios.git` | `~/kimi-ios` | iPhone | **1.1.10(23)** 代码已改 `COTYK.xcodeproj`/`COTYK/`（`93d3bd8` 已推 origin/github，未发版未装机，Bundle ID 不变；本机无 Xcode 未跑 xcodebuild） |
-| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | ledger **v0.12.26** / bridge **1.7.35** / cotyk-desktop **1.1.35** / cotyk-android **1.1.41(84)** / cotyk-ios **1.1.10** |
+| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | ledger **v0.12.27** / bridge **1.7.36** / cotyk-desktop **1.1.35** / cotyk-android **1.1.42(85)** / cotyk-ios **1.1.10** |
 
 **本机 Kimi Code CLI**：`~/.kimi-code/bin/kimi` 与 `:58627` 原生服务均已升至 **2.11.0**（17:30 经 launchd `com.cherrot.kimi-web` 重启生效；2.9.0 备份 `kimi.bak-toptype-2.9.0`）。
 
@@ -52,14 +52,15 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 |---|---|---|---|
 | 1h | 安卓新 worktree 无 `local.properties` 时 G0 需带 `ANDROID_HOME` | 后续派单注意 | `g0_command` |
 | 0c | **G0「假红」**：`_ssh_exec` 超时/INTERNALERROR 判 environment 却计失败；`1831755f` g0 指全量 pytest | 未修 | `ledger/gates.py:_ssh_exec`、`_g0` |
-| 1d | **所有 harness 新建 502 / 模型标识不通**：`check_model_allowed` 裸名/前缀错位、claude/codex `POST /sessions` 忽略 `metadata.model`、bridge-proxy 把 400 改 502、安卓裸名猜测写死 | 未修（红线：校验层精确匹配；model_id→CLI 原生名由各 Driver 解析） | 桥 `model_pool_cache.py`/`drivers`；账本 `bridge_tokens_api.py`；安卓 `SessionsActivity.kt` |
+| 1d | **所有 harness 新建 502 / 模型标识不通**：~~bridge-proxy 把 400 改 502~~（~~已修 v0.12.27 透传 4xx~~）~~安卓裸名猜测写死~~（~~已修 1.1.42 只认 /models 原值~~）；**剩** `check_model_allowed` 裸名/前缀错位、claude/codex `POST /sessions` 忽略 `metadata.model` | 部分修复 | 桥 `model_pool_cache.py`/`drivers` |
 | 1 | 桌面端新建会话误落到「调度任务区」（请求带 `__agent_dispatch__`） | 未修 | `~/kimi-desktop` 搜 `AGENT_DISPATCH_WORKSPACE_ID` |
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
 | 3e | 账本 `BridgeClient.send_prompt` 未传合同 `model` 给桥（resume 丢模型） | 待修 | `task-ledger/ledger/bridge_client.py:73` |
 | 3c | 桥重启致孤儿 turn 静默中断：**Android `WsClient.kt` 未处理 `llm.failed`**，桥启动扫孤儿 turn 补发事件未做 | 待修 | `bridge/kimi_sdk_backend.py`；安卓 `WsClient.kt` |
 | 3j | **146 桥未升**：146 `/mnt/存储/cotyk-bridge` 三服务仍 v1.7.21；iOS 源码已改未装机 | 待 146 升级窗口 | 146 `/mnt/存储/cotyk-bridge` |
 | 6 | 146 `cotyk-bridge-t-{key,idem}-heartbeat.service` + 本机 `ai.cotyk.*` 两枚（`/tmp` 测试残留，脚本已不在） | 待确认后清理 | `systemctl --user disable --now`；`launchctl bootout` |
-| 7b | **9100/9101 尚未运行 v1.7.35**（当前 v1.7.34，不含本次 claude/codex Driver 默认 hook 变更——对二者行为无影响，仅原生 kimi 用量/改名同步在 9102 生效） | 非紧急，空闲窗口随下版重启 | `launchctl kickstart -k gui/$(id -u)/com.cherrot.claude-bridge`（9101 同理 codex） |
+| 7b | **9100/9101 尚未运行 v1.7.36**（当前 v1.7.34） | 非紧急，空闲窗口随下版重启 | `launchctl kickstart -k gui/$(id -u)/com.cherrot.claude-bridge`（9101 同理 codex） |
+| 7c | **9102（mac:kimi）待重启到 v1.7.36**：修复「已删会话泄漏回列表 → 客户端会话漂移」（并集分支缺 `deleted` 过滤，实测 11 个 `meta.deleted=true` 仍在列）。owner 定稍后通知重启 | 待 owner 叫停时重启 | `launchctl kickstart -k gui/$(id -u)/com.cherrot.kimi-bridge`；重启前查 `:9102/api/v1/sessions` busy |
 
 ## 5. 工作规矩（must-know）
 

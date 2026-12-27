@@ -38,6 +38,8 @@ object Prefs {
 
     const val DEFAULT_SERVER = "http://127.0.0.1:58627"
     const val DEFAULT_HOST_NAME = "我的服务器"
+    /** 官方 kimi 主机的全局模型兜底（serverType=kimi 才会用到，见 [model]）；
+     *  桥主机请求路径不使用本值（其模型只来自主机 /models 清单或发空串跟随 CLI 默认） */
     const val DEFAULT_MODEL = "kimi-code/k3"
     const val DEFAULT_WORKSPACE_ROOT = "/tmp/kimi-workspace"
     const val DEFAULT_REFRESH_INTERVAL_SEC = 60
@@ -214,6 +216,10 @@ object Prefs {
         sp(ctx).edit().remove(KEY_TOKEN).apply()
     }
 
+    /** 官方 kimi 主机（serverType=kimi）的全局模型兜底：该类主机模型必填且无 CLI 默认
+     *  路由可落，兜底到 [DEFAULT_MODEL]。桥主机（claude/codex/代理）不得用此值——
+     *  发送路径取 [defaultModel]（空串=跟随 CLI 默认，见 ChatActivity.dispatchPrompt），
+     *  写死的前缀 id 不在桥 ALLOWLIST 内会被 400 MODEL_NOT_ALLOWED 拒。 */
     fun model(ctx: Context): String =
         sp(ctx).getString(KEY_MODEL, DEFAULT_MODEL)?.trim()
             ?.ifEmpty { DEFAULT_MODEL } ?: DEFAULT_MODEL
@@ -312,8 +318,8 @@ object Prefs {
     }
 
     /** 新建会话的默认模型：复用旧全局 model 键；未显式设置时返回空串（语义=跟随 CLI
-     *  默认路由，桥主机不下发 --model）。DEFAULT_MODEL 只作官方 kimi 主机的全局兜底，
-     *  不再作为新建会话默认值的回落。 */
+     *  默认路由，桥主机不下发 --model）。DEFAULT_MODEL 不作本函数回落——带前缀的写死值
+     *  不在桥 ALLOWLIST 内，是否可用由调用方经 [Api.resolveRequestedModel] 对照主机清单判定。 */
     fun defaultModel(ctx: Context): String =
         sp(ctx).getString(KEY_MODEL, "")?.trim().orEmpty()
 

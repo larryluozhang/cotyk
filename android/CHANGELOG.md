@@ -1,3 +1,11 @@
+## 1.1.42 (2026-12-28)
+- **新建会话 502 根治（默认模型不再带写死前缀）**：安卓曾把本地记着的 `kimi-code/xxx` 当默认模型硬下发，桥模型池是 ALLOWLIST（放行 `kimi-for-coding`、`unwalled/kimi-for-coding`、`auto:kimi` 等，没有带 `kimi-code/` 前缀的写法）→ 400 `MODEL_NOT_ALLOWED`，经账本代理转成 502。新建会话的模型值改为只认该主机 `GET /api/v1/models` 下发的 `model` 字段并精确匹配：命中即原样发出，不在清单内或清单拉取失败（旧服务端/网络/鉴权）一律发空串跟随 CLI/桥默认路由，并提示用户；不再用 `substringAfter("/")` / `substringAfter(":")` 猜裸名。
+- **删除写死的模型预置**：`Api.MODEL_PRESETS`（`kimi-code/k3` 等）移除。它是同一类 400 的第二个入口——`/models` 拉不到时会摆进选择器，选中即发。两路清单皆空时选择器只剩「跟随 CLI 默认」（空串）。
+- **模型 id 的字符串处理只留在展示层**：`ModeTruth.modelLabel` 改为通用取最后一段（不按 provider 写死前缀），`SettingsActivity` 默认值下拉的旧存值标「（不可用）」保留末项、不回写；这些处理后的值绝不回流为请求参数（红线：各 harness 自己解析池 model_id → CLI 原生模型名）。
+- 本地已存的旧值（如 `kimi-code/k3`）向后兼容：不崩溃、不改写，只是发请求时按「不在清单就发空串」处理。
+- **测试**：`ApiModeTruthTest` 新增精确匹配/拉取失败/502 现场复现/可用值原样下发 4 例，`ModeTruthTest` 新增通用末段与原值不被改写 2 例，`ChatModelPoolUiTest` 新增两路皆空无写死 id 1 例；`./gradlew :app:testDebugUnitTest` 183 通过 0 失败。
+- 版本 `1.1.41(84)` → `1.1.42(85)`，零颜色/字号/材质令牌改动。
+
 ## 1.1.41 (2026-12-27)
 - **重命名支持经账本代理 `PATCH` 转发**：`LedgerProxy.methodAllowed` 增加 `PATCH`（配合账本 ≥v0.12.26 `bridge-proxy` 限定放行 `PATCH /sessions/{id}/title`），修复代理档案（`proxy://`）下重命名会话报 HTTP 405；搭配桥 ≥v1.7.35（重命名同步原生 `profile`、REST `GET /sessions/{id}` 返回 kimi-native 真实 `context_tokens`），代理轮询兜底也能显示上下文 token 用量。
 - 版本 `1.1.40(83)` → `1.1.41(84)`，零颜色/字号/材质令牌改动。

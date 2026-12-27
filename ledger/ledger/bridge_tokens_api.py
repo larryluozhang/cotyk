@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from ledger.api import (_authenticate, _bj, _connect_rw, _db_path,
@@ -467,7 +468,25 @@ async def bridge_proxy(route: str, path: str, request: Request,
                         "bridge-proxy upstream %s %s %s -> %s (attempt %d): %s",
                         method, route, full_path, status, attempt,
                         resp.text[:400])
-                    # 与旧 urllib 语义一致：上游 4xx/5xx → 代理 502
+                    # FIX-PROXY-4XX-PASSTHROUGH（2026-12-27）：上游 4xx 与 5xx 分流。
+                    # 4xx 是客户端/上游策略错误（如模型池 MODEL_NOT_ALLOWED，桥返回
+                    # 400 + {"code":40001,"msg":...,"data":{...}} 信封），旧语义统一
+                    # 压成 502 且 detail 是拼串——手机端把 502 判成"网关故障"，读不到
+                    # code 无法区分具体拒绝原因（146 journal 2026-12-27 23:46 实证：
+                    # 桥 400 code=40001 被代理改写成 502 Bad Gateway）。现按原状态码
+                    # 透传，body 保持桥错误信封原样（客户端按 status>=400 读原始
+                    # body、不拆 {ok,data} 信封，所以不能再包 {"detail":...} 或
+                    # {"ok":...}——用 JSONResponse 直出，仅仍剥离凭证字段防泄漏）。
+                    # 5xx 是桥自身故障，维持 502 语义（网关上游出错）。
+                    if status < 500:
+                        try:
+                            err_payload = _strip_credentials(resp.json())
+                        except Exception:
+                            # 非 JSON 错误体：至少把原文带给客户端
+                            err_payload = {"code": status,
+                                           "msg": resp.text[:2000]}
+                        return JSONResponse(status_code=status,
+                                            content=err_payload)
                     raise HTTPException(
                         status_code=502,
                         detail=f"桥 {route} 返回 {status}: {resp.text[:500]}")

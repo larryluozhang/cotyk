@@ -105,4 +105,65 @@ class ApiModeTruthTest {
         assertFalse("空默认值不下发，由服务端/CLI 默认决定", md.has("permission_mode"))
         assertFalse(md.has("model"))
     }
+
+    // ---- 默认模型决策链：本地旧值 → 实际发出的值（FIX-502 回归） ----
+
+    @Test
+    fun resolveRequestedModel_exactMatchOnly_neverGuessesBareName() {
+        val available = listOf("unwalled/kimi-for-coding", "auto:kimi", "kimi-for-coding")
+        // 精确命中：原样发
+        assertEquals(
+            "unwalled/kimi-for-coding",
+            Api.resolveRequestedModel("unwalled/kimi-for-coding", available)
+        )
+        // 本地存的是带 unallowlisted provider 前缀的旧值：不得退化成 `kimi-for-coding`
+        // （那正是桥 ALLOWLIST 里没有的写法，400 MODEL_NOT_ALLOWED → 代理 502）
+        assertEquals("", Api.resolveRequestedModel("kimi-code/kimi-for-coding", available))
+        assertEquals("", Api.resolveRequestedModel("kimi-code/k3", available))
+        // 空值本身就是「跟随 CLI 默认」
+        assertEquals("", Api.resolveRequestedModel("", available))
+    }
+
+    @Test
+    fun resolveRequestedModel_fetchFailureSendsEmptyNotSuspectValue() {
+        // 清单拉取失败（null）≠ 拉到空清单：两种情况都只发空串，绝不硬发本地旧值
+        assertEquals("", Api.resolveRequestedModel("kimi-code/k3", null))
+        assertEquals("", Api.resolveRequestedModel("kimi-code/k3", emptyList()))
+    }
+
+    @Test
+    fun createSessionChain_legacyPrefixModelFallsBackToEmpty() {
+        // 复现 502 现场：主机 /models 只下发 unwalled/kimi-for-coding，本地记着 kimi-code/...
+        val items = org.json.JSONArray()
+            .put(JSONObject().put("model", "unwalled/kimi-for-coding"))
+            .put(JSONObject().put("model", "auto:kimi"))
+        server.enqueue(envelope(JSONObject().put("items", items)))
+        val available = Api.listModels(base(), "t").map { it.model }
+        server.takeRequest()  // 先消费 /models 的 GET，下一次才是建会话
+
+        server.enqueue(envelope(JSONObject().put("id", "new-3")))
+        val ws = WorkspaceItem("w1", "工作区", "/tmp/ws")
+        val eff = Api.resolveRequestedModel("kimi-code/kimi-for-coding", available)
+        Api.createSession(base(), "t", ws, permissionMode = "manual", model = eff)
+
+        val md = JSONObject(server.takeRequest().body.readUtf8()).getJSONObject("metadata")
+        assertFalse("不在清单内的旧值不得下发，否则桥池 400 → 代理 502", md.has("model"))
+        assertEquals("", eff)
+    }
+
+    @Test
+    fun createSessionChain_availableModelSentVerbatim() {
+        // 对照组：清单里的值原样发出，不做任何前缀改写
+        val items = org.json.JSONArray().put(JSONObject().put("model", "unwalled/kimi-for-coding"))
+        server.enqueue(envelope(JSONObject().put("items", items)))
+        val available = Api.listModels(base(), "t").map { it.model }
+        server.takeRequest()  // 先消费 /models 的 GET，下一次才是建会话
+
+        server.enqueue(envelope(JSONObject().put("id", "new-4")))
+        val eff = Api.resolveRequestedModel("unwalled/kimi-for-coding", available)
+        Api.createSession(base(), "t", WorkspaceItem("w1", "工作区", "/tmp/ws"), model = eff)
+
+        val md = JSONObject(server.takeRequest().body.readUtf8()).getJSONObject("metadata")
+        assertEquals("unwalled/kimi-for-coding", md.getString("model"))
+    }
 }

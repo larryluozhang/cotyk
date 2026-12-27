@@ -1454,25 +1454,21 @@ class SessionsActivity : CotykActivity() {
         Thread {
             try {
                 // 本机档案的 permission_mode/model 降级为「新建会话默认值」：随建会话 metadata 下发。
-                // FIX-DEFAULT-MODEL-502（2026-12-20 实证）：本地存的旧默认模型（如 kimi-code/kimi-for-coding）
-                // 若不在该主机 /api/v1/models 可用清单内，硬下发会被桥池策略 400 MODEL_NOT_ALLOWED 拒（代理转 502）。
-                // 此时改为空串=跟随 CLI/桥默认路由，并提示用户，不让新建会话直接失败。
+                // 模型值只认该主机自己下发的清单（/api/v1/models 的 model 字段），精确匹配；
+                // 本地旧值（如 kimi-code/k3）不在清单内、或清单拉取失败（available == null），
+                // 一律发空串=跟随 CLI/桥默认路由——不猜裸名、不去前缀（那会把带前缀的
+                // kimi-code/kimi-for-coding 发给 ALLOWLIST 池 → 400 MODEL_NOT_ALLOWED → 代理转 502）。
                 val savedModel = Prefs.defaultModel(this@SessionsActivity)
-                var effModel = savedModel
+                var available: List<String>? = null
                 if (savedModel.isNotEmpty()) {
                     try {
-                        val available = Api.listModels(server(host), token(host))
-                            .flatMap { listOf(it.model, it.model.substringAfter(":", it.model)) }
-                            .toSet()
-                        val bare = savedModel.substringAfter("/", savedModel)
-                        if (savedModel !in available && bare !in available) {
-                            effModel = ""
-                            android.util.Log.i("MODEL", "默认模型 '$savedModel' 不在本机可用清单，新建会话改跟随默认")
-                        }
+                        available = Api.listModels(server(host), token(host)).map { it.model }
                     } catch (_: Exception) {
-                        // 拉取模型清单失败不阻塞建会话，按原值尝试
+                        // 拉不到清单：available 保持 null，下面按「跟随 CLI 默认」发空串
                     }
                 }
+                val effModel = Api.resolveRequestedModel(savedModel, available)
+                val modelFallback = savedModel.isNotEmpty() && effModel.isEmpty()
                 val s = Api.createSession(
                     server(host), token(host), ws,
                     permissionMode = Prefs.defaultPermissionMode(this@SessionsActivity),
@@ -1484,6 +1480,14 @@ class SessionsActivity : CotykActivity() {
                     intent.putExtra(ChatActivity.EXTRA_SESSION_TITLE, s.title)
                     intent.putExtra(ChatActivity.EXTRA_SERVER_PERMISSION_MODE, Prefs.defaultPermissionMode(this@SessionsActivity))
                     intent.putExtra(ChatActivity.EXTRA_SERVER_MODEL, effModel)
+                    if (modelFallback) {
+                        Toast.makeText(
+                            this,
+                            if (available == null) "模型清单拉取失败，本次会话跟随 CLI 默认模型"
+                            else "默认模型不在该主机可用清单，本次会话跟随 CLI 默认模型",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                     startActivity(intent)
                 }
             } catch (e: ApiException) {

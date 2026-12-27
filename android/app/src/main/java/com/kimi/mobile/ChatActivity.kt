@@ -263,11 +263,11 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
     private lateinit var etGoal: EditText
     private lateinit var tvGoalSummary: TextView
 
-    private val modelPresets = Api.MODEL_PRESETS
-    /** Spinner 选项值（完整 model id）与展示名（服务端 display_name；预置去 provider 前缀） */
-    private var modelChoices: List<String> = modelPresets
-    private var modelLabels: List<String> = modelPresets.map { it.removePrefix("kimi-code/") }
-    /** 服务端模型列表（含 max_context_size）；为空表示未拉取/拉取失败，回退预置 */
+    /** Spinner 选项值（主机下发的原始 model id，请求就用它）与展示名（服务端 display_name）。
+     *  初值空：清单未拉到时选择器只挂「跟随 CLI 默认」（值为空串），不摆客户端写死的模型 id。 */
+    private var modelChoices: List<String> = emptyList()
+    private var modelLabels: List<String> = emptyList()
+    /** 服务端模型列表（含 max_context_size）；为空表示未拉取/拉取失败，选择器回落 CLI 默认态 */
     @Volatile private var serverModels: List<ModelItem> = emptyList()
     /** 当前选择器数据源是否为账本模型池（false=桥 /models 回落或 CLI 默认可用态） */
     @Volatile private var poolSourceActive = false
@@ -1041,7 +1041,8 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
         updateContextView()
     }
 
-    /** 重建模型下拉：服务端列表（display_name 展示，model id 为值）优先；空则回退预置。
+    /** 重建模型下拉：账本池或主机 /models 清单（display_name 展示，下发的 model id 为值）；
+     *  两路皆空时只挂「跟随 CLI 默认」（不摆客户端写死的模型 id）。
      *  当前会话模型不在列表时追加保留（服务端已删/自定义值） */
     private fun refreshModelChoices() {
         // 锁定态（ALLOWLIST 白名单为空）下不得重建/重启用选择器
@@ -1060,12 +1061,11 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
             val choices = Api.poolToChoices(pool, cliDefaultAvailable())
             modelChoices = choices.map { it.value }
             modelLabels = choices.map { it.label }
-        } else if (serverModels.isNotEmpty()) {
+        } else {
+            // 池不可用：只用主机 /models 清单；清单也空就只剩「跟随 CLI 默认」（官方 kimi
+            // 主机无 CLI 默认路由 → 空列表，由 loadModelsFromBridge 的锁定分支给提示）
             modelChoices = listOfNotNull(cliDefault) + serverModels.map { it.model }
             modelLabels = listOfNotNull(cliDefaultLabel) + serverModels.map { it.displayName }
-        } else {
-            modelChoices = listOfNotNull(cliDefault) + modelPresets
-            modelLabels = listOfNotNull(cliDefaultLabel) + modelPresets.map { it.removePrefix("kimi-code/") }
         }
         // 兜底：已选模型被后端过滤/不在列表时不静默切换——保留当前值并标「自定义」警示
         val filteredOut = current.isNotEmpty() && current !in modelChoices
@@ -1266,10 +1266,10 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
         )
         parts.add(
             ModeTruth.summaryWithDefault(
-                p.model.removePrefix("kimi-code/").ifEmpty {
-                    // 未选模型：桥主机 CLI 走自身默认路由，如实标注（全局默认 k3 只对官方 kimi 主机生效）
+                ModeTruth.modelLabel(
+                    p.model,
                     if (serverType == "kimi") "默认模型" else "默认（CLI 自动路由）"
-                },
+                ),
                 modelFromDefault && p.model.isNotEmpty()
             )
         )
@@ -1826,8 +1826,9 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
         showStatus("正在思考…")
         Thread {
             try {
-                // 桥主机（claude/codex）无会话级模型时不下发全局默认 k3：model 留空让 bridge 省略
-                // --model 参数，CLI 走自身默认路由（auto:cc-main / auto:codex）；官方 kimi 主机维持全局默认
+                // 桥主机（claude/codex）无会话级模型时不下发任何模型：model 留空让 bridge
+                // 省略 --model 参数，CLI 走自身默认路由；官方 kimi 主机模型必填，
+                // 维持全局兜底（Prefs.model，见该函数文档——仅 kimi 主机语义）
                 val effectiveModel = if (serverType == "kimi") Prefs.model(this@ChatActivity) else profile?.model.orEmpty()
                 val status = Api.sendPrompt(server(), token(), sessionId, text, effectiveModel, profile, imageId)
                 // 发送成功后服务端已记录本次运行值：下一轮刷新自然拿到新值（不在本地手动改写 serverXxx）
@@ -2628,7 +2629,7 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
 
     /** 当前会话模型（会话级模式档 model，空则全局设置）映射到的 max_context_size；未匹配/未拉取返回 null */
     private fun currentModelLimit(): Long? {
-        // 桥主机未选会话级模型时不映射全局默认（全局默认是 kimi 系模型，桥上 CLI 走自身路由）
+        // 桥主机未选会话级模型时不映射全局默认（全局兜底仅官方 kimi 主机语义，桥上 CLI 走自身路由）
         val modelId = profile?.model?.ifEmpty { null }
             ?: Prefs.model(this).takeIf { serverType == "kimi" }
             ?: return null

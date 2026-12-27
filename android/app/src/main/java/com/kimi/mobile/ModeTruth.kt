@@ -48,9 +48,17 @@ object ModeTruth {
         else -> mode.ifEmpty { "未知" }
     }
 
-    /** 模型展示名：预置/完整 id 去 provider 前缀；空（跟随 CLI 默认路由）如实标注 */
-    fun modelLabel(model: String, cliDefaultLabel: String = "默认（CLI 自动路由）"): String =
-        model.removePrefix("kimi-code/").ifEmpty { cliDefaultLabel }
+    /** 模型展示名：主机下发的完整 id 只取最后一段作 label（去掉 provider 段，如
+     *  `unwalled/kimi-for-coding` → `kimi-for-coding`）。
+     *
+     *  仅供展示：返回值绝不回流为请求参数——请求一律发主机 /models 下发的原始 `model` 值
+     *  （见 [Api.resolveRequestedModel]）。段数用通用规则，不按 provider 写死前缀
+     *  （红线 owner 2026-12-26）；空（跟随 CLI 默认路由）如实标注。 */
+    fun modelLabel(model: String, cliDefaultLabel: String = "默认（CLI 自动路由）"): String {
+        if (model.isEmpty()) return cliDefaultLabel
+        val last = model.substringAfterLast('/').trim()
+        return last.ifEmpty { model.trim() }.ifEmpty { cliDefaultLabel }
+    }
 
     /** 漂移确认弹窗文案：权限/模型漂移合并进同一弹窗，按规格逐行列出上次/本次 */
     fun driftMessage(

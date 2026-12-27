@@ -315,32 +315,28 @@ class SettingsActivity : CotykActivity() {
         }
     }
 
-    /** 新会话默认值模型下拉：服务端列表（display_name）优先，回退预置；当前已存值不在列表时追加保留。
-     *  未显式设置（跟随 CLI 默认）时首项插入「跟随 CLI 默认」（值为空串）并默认选中。 */
+    /** 新会话默认值模型下拉：值与展示名都只来自主机下发的 /models 清单（model / display_name）。
+     *  首项恒为「跟随 CLI 默认」（值为空串）。已存的旧值（如 kimi-code/k3）不在清单内时
+     *  作为末项标「不可用」原样保留并选中——不回写、不静默改存值；新建会话时由
+     *  [Api.resolveRequestedModel] 判定为不可用即发空串，不会带旧前缀发出去。 */
     private fun refreshDefaultModelChoices(serverModels: List<ModelItem>) {
         val current = Prefs.defaultModel(this)
-        val baseChoices: List<String>
-        val baseLabels: List<String>
-        if (serverModels.isNotEmpty()) {
-            baseChoices = serverModels.map { it.model }
-            baseLabels = serverModels.map { it.displayName }
-        } else {
-            baseChoices = Api.MODEL_PRESETS
-            baseLabels = Api.MODEL_PRESETS.map { it.removePrefix("kimi-code/") }
+        val choices = mutableListOf(Api.MODEL_CLI_DEFAULT)
+        val labels = mutableListOf(Api.MODEL_CLI_DEFAULT_LABEL)
+        val stale = current.isNotEmpty() && serverModels.none { it.model == current }
+        for (m in serverModels) {
+            choices += m.model
+            labels += m.displayName.ifEmpty { ModeTruth.modelLabel(m.model) }
         }
-        // 未显式设置：首项为「跟随 CLI 默认」（空串），默认选中
-        val (choices, labels) = if (current.isEmpty()) {
-            listOf(Api.MODEL_CLI_DEFAULT) + baseChoices to
-                listOf(Api.MODEL_CLI_DEFAULT_LABEL) + baseLabels
-        } else {
-            baseChoices to baseLabels
+        if (stale) {
+            choices += current
+            labels += ModeTruth.modelLabel(current) + "（不可用）"
         }
-        defaultModelChoices = if (current.isNotEmpty() && current !in choices) choices + current else choices
-        val allLabels = if (current.isNotEmpty() && current !in choices) labels + current else labels
+        defaultModelChoices = choices
         spinnerDefaultModel.adapter = ArrayAdapter(
             this,
             android.R.layout.simple_spinner_dropdown_item,
-            allLabels
+            labels
         )
         spinnerDefaultModel.setSelection(defaultModelChoices.indexOf(current).coerceAtLeast(0))
     }

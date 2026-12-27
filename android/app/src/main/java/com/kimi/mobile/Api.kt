@@ -540,13 +540,23 @@ object Api {
      *  native 会话不可用；"native"/"both" 均可，空串=旧服务端未下发（不过滤） */
     const val ROUTABLE_SCOPE_GATEWAY = "gateway"
 
-    /** 模型列表拉取失败/为空时的兜底预置（完整 model id） */
-    val MODEL_PRESETS = listOf(
-        "kimi-code/k3",
-        "kimi-code/kimi-for-coding",
-        "kimi-code/kimi-for-coding-highspeed",
-        "kimi-code/k3-256k"
-    )
+    /** 模型清单可用性判定：只有主机**精确**下发的 model id 才可用，空清单表示拉取失败
+     *  （旧服务端无端点 / 网络 / 鉴权失败）——返回 null 让调用方区分「拉不到」与「拉到空清单」。
+     *  拉不到时不得发猜出来的 id，一律发 [MODEL_CLI_DEFAULT]（空串，桥侧不下发 --model）。
+     *
+     *  红线（owner 2026-12-26）：cotyk 管理的 harness（kimi/claude/codex）统一通用规则，
+     *  严禁客户端按 provider 写死前缀或做字符串切割去猜模型名——「池 model_id → CLI 原生可执行
+     *  模型名」的解析是各 harness 自己的事。旧兜底常量 `MODEL_PRESETS`（写死带 `kimi-code/`
+     *  前缀的一组 id）已删除：它无法与任何主机的 ALLOWLIST 对齐，选中即 400
+     *  MODEL_NOT_ALLOWED（经代理转 502）。 */
+    fun resolveRequestedModel(
+        saved: String, availableModelIds: List<String>?
+    ): String = when {
+        saved.isEmpty() -> MODEL_CLI_DEFAULT
+        availableModelIds == null -> MODEL_CLI_DEFAULT
+        availableModelIds.contains(saved) -> saved
+        else -> MODEL_CLI_DEFAULT
+    }
 
     private fun checkAuth(code: Int, body: String): JSONObject {
         if (code == 401 || code == 403) throw ApiException(code, "Token 无效或已过期（HTTP $code）")

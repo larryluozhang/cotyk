@@ -86,6 +86,30 @@ class ModeTruthTest {
         assertEquals("默认（CLI 自动路由）", ModeTruth.modelLabel(""))
     }
 
+    // ---- 模型 label：通用取末段，不按 provider 写死前缀（红线 owner 2026-12-26） ----
+
+    @Test
+    fun modelLabel_takesLastSegmentRegardlessOfProvider() {
+        // 同一个 harness 池里并存的两种写法都要显示成同一个可读名
+        assertEquals("kimi-for-coding", ModeTruth.modelLabel("kimi-code/kimi-for-coding"))
+        assertEquals("kimi-for-coding", ModeTruth.modelLabel("unwalled/kimi-for-coding"))
+        assertEquals("kimi-for-coding", ModeTruth.modelLabel("kimi-for-coding"))
+        // 网关路由别名原样保留（无 provider 段可去）
+        assertEquals("auto:kimi", ModeTruth.modelLabel("auto:kimi"))
+        // 无路径段的值不被误截
+        assertEquals("claude-sonnet-4-5", ModeTruth.modelLabel("claude-sonnet-4-5"))
+        assertEquals("默认模型", ModeTruth.modelLabel("", cliDefaultLabel = "默认模型"))
+    }
+
+    @Test
+    fun modelLabel_neverMutatesTheIdItWasGiven() {
+        // 回归：label 是展示层产物，原值必须保持完整——请求参数一律用原始 id
+        val id = "kimi-code/kimi-for-coding"
+        ModeTruth.modelLabel(id)
+        assertEquals("kimi-code/kimi-for-coding", id)
+        assertNotEquals(id, ModeTruth.modelLabel(id))
+    }
+
     // ---- 概要条「默认」弱化标注 ----
 
     @Test

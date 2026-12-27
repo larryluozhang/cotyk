@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.12.27] - 2026-12-28
+
+**FIX-PROXY-4XX-PASSTHROUGH：bridge-proxy 上游 4xx 原样透传，5xx 仍映射 502。**
+
+146 journal（2026-12-27 23:46）实证：手机端经 bridge-proxy 新建会话报
+`502 Bad Gateway`，真实原因是上游桥返回
+`400 {"code":40001,"msg":"model 不在本 realm 允许集（MODEL_NOT_ALLOWED）..."}`，
+被代理压成 `502 + "桥 mac:kimi 返回 400: ..."` 拼串。
+
+1. `ledger/bridge_tokens_api.py` `bridge_proxy`：上游 `< 500` 的 4xx 改为用
+   `JSONResponse` 以原状态码直出桥的错误信封（仅剥凭证字段），客户端可按
+   `status>=400` 读原始 body 里的 `code`/`msg`（安卓 `LedgerProxy.execute` 不拆
+   非 `{ok,data}` 信封、`checkAuth` 的 `modelRejectCodeIn(body)` 与 `code=40001`
+   同口径）；非 JSON 错误体兜底 `{"code": status, "msg": <原文>}`。
+   上游 5xx 与连接级异常维持 502；warning 日志保留。
+2. 测试：`tests/test_bridge_proxy_async.py` 原「4xx→502」用例改为 4xx 透传
+   （400 + code=40001 可读 / 非 JSON 体 / 凭证剥离 / HTTP 层端到端原始信封），
+   新增上游 500→502 用例，共 6 条通过。
+
 ## [v0.12.26] - 2026-12-27
 
 **FIX-PROXY-PATCH-TITLE & 半迁移库自举死锁修复。**

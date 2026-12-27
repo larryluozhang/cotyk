@@ -469,6 +469,17 @@ class ChatModelPoolUiTest {
     }
 
     @Test
+    fun bothSourcesEmpty_selectorOffersNoHardcodedModelIds() {
+        // 回归：清单两路皆空时不得摆出客户端写死的带前缀预置（选中即 400 → 502）
+        installDispatcher(null, bridgeModelsBody = bridgeModels())
+        val activity = buildChat()
+        waitUntil("只剩「跟随 CLI 默认」") {
+            spinnerValues(activity) == listOf("跟随 CLI 默认")
+        }
+        assertFalse(spinnerValues(activity).any { it.contains('/') })
+    }
+
+    @Test
     fun openPool_modelsVisibleWithoutContactAdminHint() {
         // 回归：OPEN 空池不再出现「联系管理员」文案
         installDispatcher(json(poolBody(policyMode = "", models = JSONArray())))
