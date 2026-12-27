@@ -16,7 +16,7 @@ class AppUpdaterWindowsRelayTest {
 
     private val msi = File("""C:\Users\tester\AppData\Local\Temp\kimi-update-12345.msi""")
     private val exe = File("""C:\Program Files\COTYK\COTYK.exe""")
-    private val log = File("""C:\Users\tester\.kimi-mobile\app.log""")
+    private val log = File("""C:\Users\tester\.cotyk\app.log""")
 
     private fun bat(pid: Long = 4242): String =
         AppUpdater.buildWindowsInstallBat(msi, pid, exe, log)
@@ -72,9 +72,9 @@ class AppUpdaterWindowsRelayTest {
     // ---- 日志 ----
 
     @Test
-    fun `bat logs into kimi-mobile app log`() {
+    fun `bat logs into cotyk app log`() {
         val text = bat()
-        assertTrue(text.contains("set \"LOG=\"${log.absolutePath}\""), "LOG 指向 ~/.kimi-mobile/app.log")
+        assertTrue(text.contains("set \"LOG=\"${log.absolutePath}\""), "LOG 指向 ~/.cotyk/app.log")
         assertTrue(text.contains("[update-bat]"), "日志行带 update-bat 标签可溯")
         assertTrue(text.contains(">> %LOG%"), "日志追加写")
     }

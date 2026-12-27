@@ -325,7 +325,7 @@ struct ProfileEditorSheet: View {
     }
 }
 
-/// 导入服务器弹窗：粘贴 kimi-mobile://connect 深链或 JSON 卡片，一键建档并设为当前主机
+/// 导入服务器弹窗：粘贴 cotyk://connect 深链或 JSON 卡片，一键建档并设为当前主机
 struct ImportServerSheet: View {
     @EnvironmentObject private var store: ProfileStore
     @Environment(\.dismiss) private var dismiss
@@ -353,7 +353,7 @@ struct ImportServerSheet: View {
                     )
                     .overlay(alignment: .topLeading) {
                         if text.isEmpty {
-                            Text("粘贴 kimi-mobile://connect 链接或 JSON 卡片")
+                            Text("粘贴 cotyk://connect 链接或 JSON 卡片")
                                 .font(.callout)
                                 .foregroundColor(DesignTokens.textTertiary)
                                 .padding(.top, 12)

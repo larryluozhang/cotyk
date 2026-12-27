@@ -22,9 +22,10 @@
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>com.cherrot.kimimobile.deeplink</string>
+			<string>com.cotyk.deeplink</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
+				<string>cotyk</string>
 				<string>kimi-mobile</string>
 			</array>
 		</dict>

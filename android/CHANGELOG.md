@@ -1,3 +1,8 @@
+## 1.1.40 (2026-12-27)
+- **清理 Kimi Mobile 旧名残留（统一 COTYK）**：主题 `Theme.KimiMobile` → `Theme.Cotyk`，工程名 `KimiMobile` → `CotykAndroid`，KPI 导出分享标题改为 `COTYK KPI 导出`，WS `client_id` 改为 `cotyk-android(-connmgr)`（桥端不依赖该值）；扫码配对保留旧 `kimi-mobile://pair` 解析兼容。
+- **APK 发版主资产名改为 `cotyk.apk`**：`release-upload.sh` 主下载地址与 latest.json `android.url` 使用 `cotyk.apk`，同时上传带版本号的 `cotyk-<版本>.apk`；修正 `pre-release.sh` 里旧的 `larryluozhang/kimi-mobile` 仓别名引用为 `larryluozhang/cotyk`。
+- 版本 `1.1.39(82)` → `1.1.40(83)`，零颜色/字号/材质令牌改动。
+
 ## 1.1.39 (2026-12-27)
 - **`/compact` 遵循服务端会话能力快照**：解析会话详情 `capabilities` 与 WS `session.status.capabilities`（三态 `supported`/`degraded`/`unsupported`），当桥报告 `compact: unsupported` 时从斜杠命令列表隐藏 `/compact` 并在执行前拦截提示，避免对不支持压缩的 harness/会话发无效请求；旧桥未下发 `capabilities` 时保持原行为。
 - **发版脚本健壮性**：`release-upload.sh` 下载/回读 `latest.json` 改用独立 `mktemp -d` 目录，避免 `/tmp/latest.json` 残留导致误判并发覆盖。

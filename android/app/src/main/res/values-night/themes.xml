@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- 锁定深色：不跟随系统切换，也不启用动态取色。 -->
-    <style name="Theme.KimiMobile" parent="Theme.Material3.Dark.NoActionBar">
+    <style name="Theme.Cotyk" parent="Theme.Material3.Dark.NoActionBar">
         <item name="colorPrimary">@color/primary</item>
         <item name="colorOnPrimary">@color/on_primary</item>
         <item name="colorPrimaryContainer">@color/primary_container</item>

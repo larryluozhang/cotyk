@@ -388,7 +388,7 @@ enum APIClient {
         guard let url = URL(string: server + "/api/v1/files") else {
             throw APIError(httpCode: 0, message: "服务器地址无效：\(server)")
         }
-        let boundary = "KimiMobile-\(UUID().uuidString)"
+        let boundary = "COTYK-\(UUID().uuidString)"
         var req = URLRequest(url: url, timeoutInterval: 60)
         req.httpMethod = "POST"
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")

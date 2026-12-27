@@ -18,10 +18,10 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-PROJECT=KimiMobile.xcodeproj
-SCHEME=KimiMobile
+PROJECT=COTYK.xcodeproj
+SCHEME=COTYK
 BUILD_DIR=build
-ARCHIVE=$BUILD_DIR/KimiMobile.xcarchive
+ARCHIVE=$BUILD_DIR/COTYK.xcarchive
 EXPORT_DIR=$BUILD_DIR/export
 EXPORT_PLIST=$BUILD_DIR/ExportOptions.plist
 

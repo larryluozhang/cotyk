@@ -485,7 +485,7 @@ class ConnectionManager private constructor(private val appContext: Context) {
                         JSONObject()
                             .put("type", "client_hello")
                             .put("id", helloId)
-                            .put("payload", JSONObject().put("client_id", "kimi-mobile-connmgr"))
+                            .put("payload", JSONObject().put("client_id", "cotyk-android-connmgr"))
                             .toString()
                     )
                 }

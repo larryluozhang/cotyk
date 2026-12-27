@@ -249,7 +249,7 @@ object AppUpdater {
      * 生成 Windows 接力更新 bat（%TEMP% 唯一名）：
      * 等 COTYK 进程退出 → msiexec /i <pkg> /passive /norestart → 重新启动 COTYK.exe。
      * msiexec 非零（含取消 UAC）走失败分支：不动旧安装（MSI 升级本身可回滚），只记录日志。
-     * 日志追加到 ~/.kimi-mobile/app.log（AppLog 同一文件，可溯）。
+     * 日志追加到 ~/.cotyk/app.log（AppLog 同一文件，可溯）。
      *
      * 脚本正文必须纯 ASCII：cmd 按系统代码页（中文 Windows 为 GBK）逐行解析批处理，
      * UTF-8 中文的多字节序列可能吞掉紧跟的 ASCII 字符破坏引号/括号配对。路径里的
@@ -309,7 +309,7 @@ object AppUpdater {
             runCatching { java.awt.Desktop.getDesktop().open(msiFile) }
             return
         }
-        val logFile = File(System.getProperty("user.home"), ".kimi-mobile/app.log")
+        val logFile = File(System.getProperty("user.home"), ".cotyk/app.log")
         val bat = File(System.getProperty("java.io.tmpdir"), "cotyk-update-${pid}-${System.currentTimeMillis()}.bat")
         bat.writeText(buildWindowsInstallBat(msiFile, pid, exe, logFile), windowsBatCharset())
         AppLog.log("UPDATE", "启动接力更新脚本 ${bat.absolutePath}（MSI=${msiFile.absolutePath}），本进程 $pid 即将退出")
@@ -342,7 +342,7 @@ object AppUpdater {
         val dlgDmg = dmgFile.absolutePath.replace("\\", "\\\\").replace("\"", "\\\"")
         return """
             |#!/bin/bash
-            |exec >> "${'$'}HOME/.kimi-mobile/update.log" 2>&1
+            |exec >> "${'$'}HOME/.cotyk/update.log" 2>&1
             |echo "== ${'$'}(date) 开始安装 ${dmgFile.absolutePath} =="
             |MNT=""
             |STAGE_DIR=""
@@ -395,7 +395,7 @@ object AppUpdater {
 
     /**
      * 写临时 bash 脚本并脱离本进程启动：等本进程退出 → 挂载 DMG → 暂存拷贝并原子替换 /Applications/<DMG包名>.app →
-     * 卸载 → 重新打开；随后本进程立即退出。脚本输出落 ~/.kimi-mobile/update.log 便于排查。
+     * 卸载 → 重新打开；随后本进程立即退出。脚本输出落 ~/.cotyk/update.log 便于排查。
      * 任一步失败：弹系统对话框告知并保留 DMG 与旧安装包。
      */
     fun installMacAndRelaunch(dmgFile: File) {

@@ -24,7 +24,7 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:name=".CotykApp"
         android:supportsRtl="true"
-        android:theme="@style/Theme.KimiMobile">
+        android:theme="@style/Theme.Cotyk">
 
         <activity
             android:name=".GateActivity"

@@ -1,5 +1,13 @@
 # 版本记录
 
+## 1.1.35 (2026-12-27)
+- **清理 Kimi Mobile 旧名残留（统一 COTYK）**：Windows 安装包开始菜单分组 `menuGroup` 由 `Kimi Mobile` 改为 `COTYK`；WS `client_id` 改为 `cotyk-desktop`（桥端不依赖该值）；`config.properties` 注释头改为 `COTYK desktop`。
+- **桌面运行数据目录统一收口 `~/.cotyk`**：`AppLog` 日志（`app.log`）、单实例锁（`app.lock`）、更新脚本日志（`update.log`）与 Windows 接力更新 bat 日志从遗留的 `~/.kimi-mobile/` 迁至 `~/.cotyk/`（配置此前已在 `~/.cotyk`，旧配置迁移逻辑保持不变）。`AppUpdater` 对远古 `/Applications/Kimi Mobile.app` 的残留清理兜底保留。
+- **发版脚本仓名收口**：`pre-release.sh` / `release-upload.sh` 中的旧仓别名 `larryluozhang/kimi-mobile` 统一改为 `larryluozhang/cotyk`（GitHub 301 别名不再出现在新下载 URL 中）。
+- 版本 `1.1.34` → `1.1.35`，零颜色/渐变/字号/材质令牌改动（§10 检查通过）。
+
+# 版本记录
+
 ## 1.1.34 (2026-12-27)
 - **修复崩溃弹窗「Reading a state that was created after the snapshot was taken」（FIX-SNAPSHOT-THREADING）**：侧栏刷新把「抓取 + 发布」整段包在 `withContext(Dispatchers.IO)` 里，多台主机并发在 IO 线程排序 `SnapshotStateList` 并在后台 `Snapshot.withMutableSnapshot` 提交，与 AWT/EDT 上的重组抢同一份快照（`~/.kimi-mobile/app.log` 里先出现 `ConcurrentModificationException` / `IndexOutOfBoundsException` / `SnapshotApplyConflictException`，最后是 `IllegalStateException` 弹窗，点确定后应用退出）。现在**网络留在 IO、Compose 状态只在 UI 线程读写**：`loadSidebar` 的退避判定/单机结果回写/`publishSidebar` 各自 `withContext(Dispatchers.Main)`，`fetchProfileSidebar` 收敛成纯 IO 函数（旧数据由调用方在 UI 线程取好传入），`reconcileSessions` 去掉后台可变快照提交，`AppUpdater.dispatch` 改 `SwingUtilities.invokeLater`。
 - **同类隐患一并收口**：`AppState.server()` 改为纯函数（不再顺手写 `serverUrlError`；横幅改用新增的 `serverUrlDiagnostic()` 在组合期现算），`loadHistoryPage` 的 wire 兜底与状态回写改回 EDT；进会话并发拉取、审批/问答提交、分叉/压缩/改名/中断/发送/图片上传、归档管理、会话搜索、模型列表、联邦设置等 20 余处 `withContext(Dispatchers.IO)` 里的状态读写全部提到 UI 线程。

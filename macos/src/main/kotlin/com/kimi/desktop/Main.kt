@@ -14,11 +14,11 @@ import kotlinx.coroutines.delay
 
 private var appLock: FileLock? = null
 
-/** 单实例守护：~/.kimi-mobile/app.lock 文件锁。抢不到 → 已有实例在跑，
+/** 单实例守护：~/.cotyk/app.lock 文件锁。抢不到 → 已有实例在跑，
  *  唤起它（macOS activate 切到前台）并退出本进程。锁随进程退出自动释放。 */
 private fun acquireSingleInstanceOrExit(): Boolean {
     return try {
-        val lockFile = File(System.getProperty("user.home"), ".kimi-mobile/app.lock")
+        val lockFile = File(System.getProperty("user.home"), ".cotyk/app.lock")
         lockFile.parentFile.mkdirs()
         val channel = RandomAccessFile(lockFile, "rw").channel
         val lock = channel.tryLock()

@@ -85,7 +85,7 @@ class DebugActivity : CotykActivity() {
             val send = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
                 putExtra(Intent.EXTRA_TEXT, KpiRecorder.exportText())
-                putExtra(Intent.EXTRA_SUBJECT, "kimi-mobile KPI 导出")
+                putExtra(Intent.EXTRA_SUBJECT, "COTYK KPI 导出")
             }
             startActivity(Intent.createChooser(send, "导出 KPI 记录"))
         } catch (e: Exception) {

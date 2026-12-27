@@ -85,7 +85,7 @@ scripts/release-upload.sh <macos|windows> <安装包路径> [--notes "..."] [--d
 ## 约定
 
 - Release 仓/tag：`larryluozhang/cotyk` `app-latest`。
-- latest.json 资产 `url` 沿用既有路径约定 `https://github.com/larryluozhang/kimi-mobile/releases/download/app-latest/COTYK-<version>.dmg`（三端一致）。
+- latest.json 资产 `url` 沿用既有路径约定 `https://github.com/larryluozhang/cotyk/releases/download/app-latest/COTYK-<version>.dmg`（三端一致）。
 - **禁止直接 `gh release upload`**：绕过硬闸与 latest.json 读-改-写，会触发事故风险。
 
 ## 测试记录（2026-12-07 北京时间）

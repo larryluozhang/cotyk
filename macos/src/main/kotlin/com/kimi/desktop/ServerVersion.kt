@@ -8,7 +8,7 @@ import org.json.JSONObject
 
 /**
  * 服务端版本联动（server-version 客户端侧，与 Android client-link 同款，见
- * kimi-mobile-app ServerVersion.kt）。
+ * cotyk/app ServerVersion.kt）。
  *
  * 版本信息来源优先级：
  * 1. 主机 server-info（GET {主机}/api/v1/server-info 的 server_version/min_client_version）

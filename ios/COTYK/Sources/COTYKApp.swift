@@ -1,7 +1,7 @@
 import SwiftUI
 
 @main
-struct KimiMobileApp: App {
+struct COTYKApp: App {
     @StateObject private var store = ProfileStore()
 
     init() {
@@ -24,7 +24,7 @@ struct RootView: View {
     @EnvironmentObject private var store: ProfileStore
     @State private var connected = false
     @State private var showSettingsForToken = false
-    /// 深链打开（kimi-mobile://connect?...）时弹导入弹窗并预填链接
+    /// 深链打开（cotyk://connect?...）时弹导入弹窗并预填链接
     @State private var showImporter = false
     @State private var importPrefill = ""
     /// 启动自动检查到有更新时弹出提醒（与设置页手动检查共用同一弹窗）
@@ -60,7 +60,7 @@ struct RootView: View {
             ImportServerSheet(prefill: importPrefill)
         }
         .onOpenURL { url in
-            guard url.scheme == "kimi-mobile", url.host == "connect" else { return }
+            guard url.scheme == "cotyk" || url.scheme == "kimi-mobile", url.host == "connect" else { return }
             importPrefill = url.absoluteString
             showImporter = true
         }

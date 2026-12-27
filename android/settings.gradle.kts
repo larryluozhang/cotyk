@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "KimiMobile"
+rootProject.name = "CotykAndroid"
 include(":app")

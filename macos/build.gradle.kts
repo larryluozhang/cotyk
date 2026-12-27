@@ -9,7 +9,7 @@ plugins {
 }
 
 group = "com.kimi.desktop"
-version = "1.1.34"
+version = "1.1.35"
 
 // 版本号唯一来源是上面的 version；此任务把它写进资源 version.properties，代码从 classpath 读取
 val generateVersionProperties = tasks.register("generateVersionProperties") {
@@ -131,7 +131,7 @@ compose.desktop {
             windows {
                 // MSI/EXE 要求数字三段式版本；upgradeUuid 固定不变才能保证覆盖安装升级
                 packageVersion = pkgVer
-                menuGroup = "Kimi Mobile"
+                menuGroup = "COTYK"
                 upgradeUuid = "C1DFF16D-D7E2-4598-9556-E7ACE97E0EC5"
                 // MSI major upgrade 决策（2026-12-05 owner 立项核查，只动打包配置）：
                 // 核查结论——升级链本身完好：upgradeUuid 为固定字面量（jpackage 生成固定

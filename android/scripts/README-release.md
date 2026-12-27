@@ -1,7 +1,7 @@
 # 发版协调机制（release coordination）
 
-> 本仓库为 `larryluozhang/cotyk` 的 Android 客户端（`kimi-mobile-app`）。发版目标是 GitHub
-> release，tag `app-latest`：安卓 APK 传两份（`kimi-mobile.apk` + `cotyk-<版本>.apk`），
+> 本仓库为 COTYK Android 客户端（独立仓 `kimi-mobile-android`）。发版目标是 GitHub
+> release，tag `app-latest`：安卓 APK 传两份（`cotyk.apk` + `cotyk-<版本>.apk`），
 > 版本清单 `latest.json`（android/macos/windows 三段）。
 
 ## 为什么需要协调
@@ -49,7 +49,7 @@ scripts/pre-release.sh --remote
 
 1. 调 `release-gate.sh`，失败即中止。
 2. 算 APK sha256。
-3. 上传 `kimi-mobile.apk` + `cotyk-<versionName>.apk`（`--clobber`）。
+3. 上传 `cotyk.apk` + `cotyk-<versionName>.apk`（`--clobber`）。
 4. **读-改-写 `latest.json`**：只替换 android 段（version_name/version_code/url/sha256/notes；
    notes 默认取 CHANGELOG.md 首条标题后第一行，或 `--notes`），macos/windows 段原样保留，重新上传。
 5. **发布后校验**：重下 latest.json，断言 `android.version_code==本地 versionCode` 且

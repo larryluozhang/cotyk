@@ -1,3 +1,9 @@
+## Unreleased (2026-12-27)
+- **清理 Kimi Mobile 旧名残留（统一 COTYK）**：工程、target、scheme、App 入口结构（`COTYKApp`）与源码目录全部更名为 `COTYK`（`COTYK.xcodeproj` / `COTYK/`），同步 `project.yml`、`redeploy.sh`、`.gitignore`；`project.yml` 里过期的 `MARKETING_VERSION` 已对齐真源 `1.1.10(23)`，防止 `xcodegen` 回退版本。
+- **Bundle ID 不变**：`PRODUCT_BUNDLE_IDENTIFIER` 仍为 `com.cherrot.kimimobile`（保证覆盖安装不丢钥匙串/UserDefaults），桌面图标显示名仍为 `COTYK`。
+- **导入服务器深链更名**：新深链为 `cotyk://connect`（`Info.plist` 同时声明 `cotyk` 与旧 `kimi-mobile` scheme，`onOpenURL` 与 `ServerImporter.parse` 兼容旧链接），弹窗提示文案改为 `cotyk://connect`；HTTP multipart boundary 前缀与 WS `client_id` 改为 `COTYK-` / `cotyk-ios`。
+- 版本号保持 `1.1.10(23)`，本次仅改代码未发装机包（本机无完整 Xcode，未做 `xcodebuild` 编译验证）。
+
 # COTYK 版本记录
 
 > One Human. Many Agents. —— 人类主控的 AI Agent 协作工作台

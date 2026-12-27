@@ -73,7 +73,7 @@ fi
 # ---------- 远端核对（可选） ----------
 if [ "$REMOTE_CHECK" = "1" ]; then
   TMP_JSON=$(mktemp)
-  if gh release download app-latest --repo larryluozhang/kimi-mobile -p latest.json -D "$(dirname "$TMP_JSON")" --clobber 2>/dev/null \
+  if gh release download app-latest --repo larryluozhang/cotyk -p latest.json -D "$(dirname "$TMP_JSON")" --clobber 2>/dev/null \
      && mv "$(dirname "$TMP_JSON")/latest.json" "$TMP_JSON" 2>/dev/null; then
     if [ "$PLATFORM" = "macos" ]; then
       REMOTE_VER=$(python3 -c "import json;print(json.load(open('$TMP_JSON'))['macos']['version'])")

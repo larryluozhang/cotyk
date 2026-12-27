@@ -265,7 +265,7 @@ class WsClient(
             JSONObject()
                 .put("type", "client_hello")
                 .put("id", helloId)
-                .put("payload", JSONObject().put("client_id", "kimi-mobile-desktop"))
+                .put("payload", JSONObject().put("client_id", "cotyk-desktop"))
         )
     }
 

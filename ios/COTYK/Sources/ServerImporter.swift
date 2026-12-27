@@ -1,6 +1,6 @@
 import Foundation
 
-/// 导入服务器：解析 kimi-mobile://connect 深链或等价的 JSON 卡片 {"name","url","token"}。
+/// 导入服务器：解析 cotyk://connect 深链或等价的 JSON 卡片 {"name","url","token"}。
 enum ServerImporter {
     struct Payload {
         var name: String
@@ -19,7 +19,7 @@ enum ServerImporter {
         var errorDescription: String? {
             switch self {
             case .empty: return "内容为空，请粘贴链接或 JSON 卡片"
-            case .unrecognized: return "无法识别：请粘贴 kimi-mobile://connect 链接或 JSON 卡片"
+            case .unrecognized: return "无法识别：请粘贴 cotyk://connect 链接或 JSON 卡片"
             case .invalidDeeplink: return "深链不合法：无法解析 query 参数"
             case .invalidJSON: return "JSON 不合法：应为 {\"name\",\"url\",\"token\"} 结构"
             case .missingField(let f): return "缺少字段：\(f)"
@@ -28,11 +28,11 @@ enum ServerImporter {
         }
     }
 
-    /// 接受两种形式（整体先 trim）：kimi-mobile://connect 深链 / JSON 卡片
+    /// 接受两种形式（整体先 trim）：cotyk://connect 深链 / JSON 卡片
     static func parse(_ raw: String) -> Result<Payload, ImportError> {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return .failure(.empty) }
-        if text.hasPrefix("kimi-mobile://connect") { return parseDeeplink(text) }
+        if text.hasPrefix("cotyk://connect") || text.hasPrefix("kimi-mobile://connect") { return parseDeeplink(text) }
         if text.hasPrefix("{") { return parseJSON(text) }
         return .failure(.unrecognized)
     }

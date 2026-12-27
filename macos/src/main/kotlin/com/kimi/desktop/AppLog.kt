@@ -7,10 +7,10 @@ import java.nio.file.StandardCopyOption
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 
-/** 文件日志：本机无屏幕录制/终端观测手段，app 运行状态全部落 ~/.kimi-mobile/app.log */
+/** 文件日志：本机无屏幕录制/终端观测手段，app 运行状态全部落 ~/.cotyk/app.log */
 object AppLog {
     private const val MAX_LOG_BYTES = 20L * 1024 * 1024
-    private val file = File(System.getProperty("user.home"), ".kimi-mobile/app.log")
+    private val file = File(System.getProperty("user.home"), ".cotyk/app.log")
     private val backup = File(file.parentFile, "app.log.1")
     private val fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS")
     private val lock = Any()

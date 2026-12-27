@@ -330,7 +330,7 @@ extension WSService: URLSessionWebSocketDelegate {
         reconnectDelay = 1
         let hid = "h-" + UUID().uuidString
         helloId = hid
-        send(["type": "client_hello", "id": hid, "payload": ["client_id": "kimi-mobile-ios"]])
+        send(["type": "client_hello", "id": hid, "payload": ["client_id": "cotyk-ios"]])
     }
 
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,

@@ -35,7 +35,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT" || exit 1
 
 REPO="larryluozhang/cotyk"            # gh 上传/下载 release（app-latest）所在仓
-ASSET_REPO="larryluozhang/kimi-mobile" # latest.json 资产 url 的既有约定路径（三端一致）
+ASSET_REPO="larryluozhang/cotyk"     # release 所在仓
 TAG="app-latest"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 

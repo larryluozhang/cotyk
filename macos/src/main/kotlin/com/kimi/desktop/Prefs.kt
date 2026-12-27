@@ -28,7 +28,7 @@ data class HostProfile(
  *  备份区——UI 不显示、可恢复（restoreRetiredProfile）、仅显式 purge 才真删。 */
 data class RetiredProfile(val profile: HostProfile, val retiredAtMs: Long)
 
-/** 配置持久化：java.util.Properties -> ~/.kimi-mobile/config.properties */
+/** 配置持久化：java.util.Properties -> ~/.cotyk/config.properties（旧目录 ~/.kimi-mobile 首次启动迁移） */
 object Prefs {
     private const val KEY_PROFILES = "host_profiles"
     private const val KEY_RETIRED = "retired_profiles"
@@ -73,7 +73,7 @@ object Prefs {
             dir.mkdirs()
             // 原子写：先写同目录临时文件再 rename——崩溃/并发不产生半写文件
             val tmp = File(dir, "config.properties.tmp")
-            tmp.outputStream().use { p.store(it, "kimi-mobile desktop") }
+            tmp.outputStream().use { p.store(it, "COTYK desktop") }
             restrictToOwner(tmp)
             try {
                 Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)

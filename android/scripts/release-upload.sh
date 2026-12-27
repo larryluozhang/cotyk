@@ -4,7 +4,7 @@
 # 流程：
 #   ① 调用 scripts/release-gate.sh（失败即中止）
 #   ② 计算 APK sha256
-#   ③ 上传 kimi-mobile.apk 和 cotyk-<versionName>.apk 到 GitHub release（gh release upload --clobber）
+#   ③ 上传 cotyk.apk 和 cotyk-<versionName>.apk 到 GitHub release（gh release upload --clobber）
 #   ④ 读-改-写 latest.json：只替换 android 段（macos/windows 段原样保留），重新上传
 #   ⑤ 发布后校验：重新下载 latest.json，断言 android.version_code==本地 versionCode 且 sha256 匹配，否则退出 1
 #   ⑥ 打印 hotfix 登记提示
@@ -56,7 +56,7 @@ SHA=$(shasum -a 256 "$APK" | awk '{print $1}')
 echo "  sha256=$SHA"
 
 # ---------- 上传文件名 ----------
-APK_BASE="kimi-mobile.apk"
+APK_BASE="cotyk.apk"
 APK_NAMED="cotyk-$LOCAL_NAME.apk"
 
 # ---------- ③ notes ----------
@@ -118,8 +118,8 @@ fi
 
 # ---------- ④ 上传 ----------
 # gh 的 file#label 语法里资产名 = 路径 basename（# 后只是显示标签），
-# 必须以目标资产名暂存文件再上传（首发实测 kimi-mobile.apk#path 报
-# "stat kimi-mobile.apk: no such file"——# 前被当作路径）。
+# 必须以目标资产名暂存文件再上传（首发实测带 # 标签报
+# "stat <name>#path: no such file"——# 前被当作路径）。
 STAGE="$(mktemp -d)"
 cp "$APK" "$STAGE/$APK_BASE"
 cp "$APK" "$STAGE/$APK_NAMED"
