@@ -109,6 +109,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.window.Dialog
 import java.io.ByteArrayInputStream
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -215,8 +216,11 @@ private fun createSessionAtTarget(state: AppState, scope: kotlinx.coroutines.Cor
                 Prefs.setActiveProfile(profile.id)
                 state.activeProfileId = profile.id
             }
+            val workspace = state.newTargetWorkspace()
+            val server = state.server(profile)
+            val token = state.token(profile)
             val s = withContext(Dispatchers.IO) {
-                Api.createSession(state.server(profile), state.token(profile), state.newTargetWorkspace())
+                Api.createSession(server, token, workspace)
             }
             loadSidebar(state)
             state.activeSessionId = s.id
@@ -380,7 +384,9 @@ fun MainScreen(state: AppState) {
             }
     ) {
         // 配置异常横幅：direct 档案缺 url（serverUrl fail-fast）→ 可读诊断 + 打开设置，不静默回落
-        state.serverUrlError?.let { err ->
+        // 诊断在组合期按当前档案现算（不依赖后台线程写状态）
+        val serverUrlError = remember(state.activeProfileId, state.profiles) { state.serverUrlDiagnostic() }
+        serverUrlError?.let { err ->
             Surface(color = SurfaceDefault) {
                 Row(
                     modifier = Modifier
@@ -506,72 +512,97 @@ private suspend fun loadSidebar(state: AppState, silent: Boolean = false, manual
         val knownTypes = state.serverTypes.toMap()
         AppLog.log("MAIN", "loadSidebar 开始: profiles=${profiles.size}")
         try {
-            withContext(Dispatchers.IO.limitedParallelism(SidebarBackoff.HOST_CONCURRENCY)) {
+            // 网络在 IO，Compose 状态只在本协调程的原线程（EDT）读写：此前整段包在
+            // withContext(Dispatchers.IO) 里，多主机并发在 IO 线程排序 SnapshotStateList
+            // 并 apply 可变快照，与 EDT 重组抢快照 → ConcurrentModification /
+            // SnapshotApplyConflict / "Reading a state that was created after the snapshot
+            // was taken" 崩窗（2026-12-27 实证）。
+            coroutineScope {
                 profiles.map { profile ->
-                    async {
-                        val now = System.currentTimeMillis()
-                        val blocked = state.hostAuthBlocked[profile.id] == true
-                        val nextRetry = state.hostNextRetryAt[profile.id] ?: 0L
-                        // 退避中（未到期）或 authBlocked：本轮跳过，不发请求；manual=用户显式刷新则无视退避
-                        if (!manual && (blocked || nextRetry > now)) {
-                            AppLog.log("MAIN", "主机 ${profile.name} 退避中（${if (blocked) "authBlocked" else "${nextRetry - now}ms 后重试"}），本轮跳过")
-                            return@async
-                        }
-                        if (manual) {
-                            state.hostAuthBlocked.remove(profile.id)
-                            state.hostNextRetryAt.remove(profile.id)
-                        }
-                        state.hostFetchesInFlight += 1
+                    async(Dispatchers.IO.limitedParallelism(SidebarBackoff.HOST_CONCURRENCY)) {
+                        val gates = withContext(Dispatchers.Main) {
+                            val now = System.currentTimeMillis()
+                            val blocked = state.hostAuthBlocked[profile.id] == true
+                            val nextRetry = state.hostNextRetryAt[profile.id] ?: 0L
+                            // 退避中（未到期）或 authBlocked：本轮跳过，不发请求；manual=用户显式刷新则无视退避
+                            if (!manual && (blocked || nextRetry > now)) {
+                                AppLog.log("MAIN", "主机 ${profile.name} 退避中（${if (blocked) "authBlocked" else "${nextRetry - now}ms 后重试"}），本轮跳过")
+                                null
+                            } else {
+                                if (manual) {
+                                    state.hostAuthBlocked.remove(profile.id)
+                                    state.hostNextRetryAt.remove(profile.id)
+                                }
+                                state.hostFetchesInFlight += 1
+                                HostFetchGates(
+                                    previous = state.hostSnapshots[profile.id],
+                                    workspacesFallback = state.workspacesByProfile[profile.id].orEmpty(),
+                                    archivedFallback = state.hostSnapshots[profile.id]?.archived.orEmpty()
+                                )
+                            }
+                        } ?: return@async
                         try {
-                            val prev = state.hostSnapshots[profile.id]
                             val result: Result<FetchedHostData> = try {
-                                Result.success(fetchProfileSidebar(state, profile, knownTypes[profile.id] ?: prev?.serverType))
+                                Result.success(
+                                    fetchProfileSidebar(
+                                        profile,
+                                        knownTypes[profile.id] ?: gates.previous?.serverType,
+                                        gates.workspacesFallback,
+                                        gates.archivedFallback
+                                    )
+                                )
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Throwable) {
                                 Result.failure(e)
                             }
-                            val snap = applyHostFetchResult(profile.id, prev, System.currentTimeMillis(), result)
-                            state.hostSnapshots[profile.id] = snap
-                            if (result.isSuccess) {
-                                state.hostFailureCounts[profile.id] = 0
-                                state.hostNextRetryAt.remove(profile.id)
-                                state.hostAuthBlocked.remove(profile.id)
-                                snap.serverType?.let { state.serverTypes[profile.id] = it }
-                            } else {
-                                val err = result.exceptionOrNull()!!
-                                AppLog.error("MAIN", "主机 ${profile.name} 加载失败", err)
-                                when (HostFailureKind.classify(err)) {
-                                    HostFailureKind.BLOCKED -> {
-                                        state.hostAuthBlocked[profile.id] = true
-                                        if (profile.id == state.activeProfileId) {
-                                            state.onAuthFailure(err.message ?: "认证失败")
+                            withContext(Dispatchers.Main) {
+                                val snap = applyHostFetchResult(profile.id, gates.previous, System.currentTimeMillis(), result)
+                                state.hostSnapshots[profile.id] = snap
+                                if (result.isSuccess) {
+                                    state.hostFailureCounts[profile.id] = 0
+                                    state.hostNextRetryAt.remove(profile.id)
+                                    state.hostAuthBlocked.remove(profile.id)
+                                    snap.serverType?.let { state.serverTypes[profile.id] = it }
+                                } else {
+                                    val err = result.exceptionOrNull()!!
+                                    AppLog.error("MAIN", "主机 ${profile.name} 加载失败", err)
+                                    when (HostFailureKind.classify(err)) {
+                                        HostFailureKind.BLOCKED -> {
+                                            state.hostAuthBlocked[profile.id] = true
+                                            if (profile.id == state.activeProfileId) {
+                                                state.onAuthFailure(err.message ?: "认证失败")
+                                            }
+                                        }
+                                        HostFailureKind.TRANSIENT -> {
+                                            val n = (state.hostFailureCounts[profile.id] ?: 0) + 1
+                                            state.hostFailureCounts[profile.id] = n
+                                            val delayMs = SidebarBackoff.delayMs(n, SidebarBackoff.randomJitter())
+                                            state.hostNextRetryAt[profile.id] = System.currentTimeMillis() + delayMs
+                                            AppLog.log("MAIN", "主机 ${profile.name} 连续失败 $n 次，退避 ${delayMs}ms")
                                         }
                                     }
-                                    HostFailureKind.TRANSIENT -> {
-                                        val n = (state.hostFailureCounts[profile.id] ?: 0) + 1
-                                        state.hostFailureCounts[profile.id] = n
-                                        val delayMs = SidebarBackoff.delayMs(n, SidebarBackoff.randomJitter())
-                                        state.hostNextRetryAt[profile.id] = System.currentTimeMillis() + delayMs
-                                        AppLog.log("MAIN", "主机 ${profile.name} 连续失败 $n 次，退避 ${delayMs}ms")
-                                    }
                                 }
+                                // 先到先发布：每台主机完成即合并全部快照上屏（不等其余主机）
+                                publishSidebar(state, profiles)
                             }
-                            // 先到先发布：每台主机完成即合并全部快照上屏（不等其余主机）
-                            publishSidebar(state, profiles)
                         } finally {
-                            state.hostFetchesInFlight = (state.hostFetchesInFlight - 1).coerceAtLeast(0)
+                            withContext(NonCancellable + Dispatchers.Main) {
+                                state.hostFetchesInFlight = (state.hostFetchesInFlight - 1).coerceAtLeast(0)
+                            }
                         }
                     }
                 }.awaitAll()
             }
             // 本轮结束后清理已删除主机的状态
-            val alive = profiles.mapTo(HashSet()) { it.id }
-            state.hostSnapshots.keys.retainAll(alive)
-            state.hostFailureCounts.keys.retainAll(alive)
-            state.hostNextRetryAt.keys.retainAll(alive)
-            state.hostAuthBlocked.keys.retainAll(alive)
-            publishSidebar(state, profiles)
+            withContext(Dispatchers.Main) {
+                val alive = profiles.mapTo(HashSet()) { it.id }
+                state.hostSnapshots.keys.retainAll(alive)
+                state.hostFailureCounts.keys.retainAll(alive)
+                state.hostNextRetryAt.keys.retainAll(alive)
+                state.hostAuthBlocked.keys.retainAll(alive)
+                publishSidebar(state, profiles)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -586,10 +617,16 @@ private suspend fun loadSidebar(state: AppState, silent: Boolean = false, manual
 /**
  * 单主机一轮拉取（8s 超时 / 12s 总预算 / 任一核心接口失败即抛异常，不用空列表冒充成功）。
  * workspaces 失败不影响主列表（旧行为：警告而已）；sessions 失败视为本轮失败。
+ * 纯 IO：不读写 Compose 状态，回退用的旧数据由调用方在 UI 线程取好后传入。
  */
-private suspend fun fetchProfileSidebar(state: AppState, profile: HostProfile, knownServerType: String?): FetchedHostData {
-    val server = state.server(profile)
-    val token = state.token(profile)
+private suspend fun fetchProfileSidebar(
+    profile: HostProfile,
+    knownServerType: String?,
+    workspacesFallback: List<WorkspaceItem>,
+    archivedFallback: List<SessionItem>
+): FetchedHostData {
+    val server = Prefs.serverUrl(profile)
+    val token = Prefs.token(profile)
     val t = SidebarBackoff.REQUEST_TIMEOUT_MS
     val budget = withTimeoutOrNull(SidebarBackoff.HOST_BUDGET_MS) {
         coroutineScope {
@@ -601,7 +638,7 @@ private suspend fun fetchProfileSidebar(state: AppState, profile: HostProfile, k
                     throw e
                 } catch (e: Throwable) {
                     AppLog.error("MAIN", "主机 ${profile.name} 工作区加载失败（继续）", e)
-                    state.workspacesByProfile[profile.id] ?: emptyList()
+                    workspacesFallback
                 }
             }
             val archivedDef = async(Dispatchers.IO) {
@@ -610,7 +647,7 @@ private suspend fun fetchProfileSidebar(state: AppState, profile: HostProfile, k
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Throwable) {
-                    state.hostSnapshots[profile.id]?.archived ?: emptyList()
+                    archivedFallback
                 }
             }
             val metaDef = async(Dispatchers.IO) {
@@ -627,6 +664,13 @@ private suspend fun fetchProfileSidebar(state: AppState, profile: HostProfile, k
     if (budget == null) throw java.util.concurrent.TimeoutException("单主机本轮预算 ${SidebarBackoff.HOST_BUDGET_MS}ms 超时")
     return budget
 }
+
+/** loadSidebar 派单前在 UI 线程取好的只读快照：退避判定 + 回退用的旧数据 */
+internal data class HostFetchGates(
+    val previous: HostSidebarSnapshot?,
+    val workspacesFallback: List<WorkspaceItem>,
+    val archivedFallback: List<SessionItem>
+)
 
 /** 用当前全部主机快照重建侧栏（先到先发布/退避跳过时都会调用；幂等、轻量） */
 private fun publishSidebar(state: AppState, profiles: List<HostProfile>) {
@@ -775,21 +819,29 @@ private suspend fun loadHistoryPage(state: AppState, sessionId: String, server: 
         }
     }
     if (page != null) {
-        state.wireReader = null
-        state.chatEmptyHint = ""
+        // 本函数可能被 withContext(Dispatchers.IO) 的调用方（进会话并发拉取）间接调用，
+        // 状态一律回到 EDT 写，避免后台线程写 Compose 状态
+        withContext(Dispatchers.Main) {
+            state.wireReader = null
+            state.chatEmptyHint = ""
+        }
         return page
     }
     // 桥不可达兜底：本机 wire.jsonl 直读（仅本机会话可用，远端会话无 wire 文件自然落 null）
     try {
-        val reader = state.wireReader ?: WireHistory.locateAll(sessionId).takeIf { it.isNotEmpty() }?.let {
-            WireHistory.SessionReader(it).also { r -> state.wireReader = r }
+        val cachedReader = withContext(Dispatchers.Main) { state.wireReader }
+        val reader = cachedReader ?: WireHistory.locateAll(sessionId).takeIf { it.isNotEmpty() }?.let {
+            WireHistory.SessionReader(it).also { r -> withContext(Dispatchers.Main) { state.wireReader = r } }
         }
         if (reader != null) {
             // FIX-SLIDING-TAIL：刷新走锚定 readFrom（起点=上次锚点，不随新行滑动），
             // 否则忙碌轮询期间尾窗持续前移，olderHistory 未覆盖的部分整段消失（用户消息"凭空不见"根因）
-            val wirePage = withContext(Dispatchers.IO) { if (older) reader.readBefore(state.wireLoadedFromIndex) else reader.readFrom(state.wireLoadedFromIndex) }
-            if (!older) state.wireLoadedFromIndex = wirePage.startIndex
-            state.chatEmptyHint = if (wirePage.messages.isEmpty() && !older) "该会话暂无本地历史" else ""
+            val anchor = withContext(Dispatchers.Main) { state.wireLoadedFromIndex }
+            val wirePage = withContext(Dispatchers.IO) { if (older) reader.readBefore(anchor) else reader.readFrom(anchor) }
+            withContext(Dispatchers.Main) {
+                if (!older) state.wireLoadedFromIndex = wirePage.startIndex
+                state.chatEmptyHint = if (wirePage.messages.isEmpty() && !older) "该会话暂无本地历史" else ""
+            }
             return Api.MessagesPage(
                 wirePage.messages.map {
                     HistoryMessage(it.id, it.role, it.text, "", it.imageFileIds, it.toolName, it.toolDone, it.muted, it.timeMillis)
@@ -799,7 +851,7 @@ private suspend fun loadHistoryPage(state: AppState, sessionId: String, server: 
         }
     } catch (e: Exception) {
         AppLog.error("WIRE", "wire 兜底直读失败", e)
-        state.wireReader = null
+        withContext(Dispatchers.Main) { state.wireReader = null }
     }
     return null
 }
@@ -807,11 +859,11 @@ private suspend fun loadHistoryPage(state: AppState, sessionId: String, server: 
 /** 重拉服务端历史与排队/执行中列表并调和本地回显（失败静默，不打扰当前界面）；返回队列快照供 busy 轮询判活 */
 private suspend fun refreshHistory(state: AppState, sessionId: String, profile: HostProfile? = null): Api.PromptQueue? {
     val profileId = profile?.id ?: state.activeProfileId
+    val server = profile?.let { state.server(it) } ?: state.server()
+    val token = profile?.let { state.token(it) } ?: state.token()
     return try {
         val page = loadHistoryPage(
-            state, sessionId,
-            profile?.let { state.server(it) } ?: state.server(),
-            profile?.let { state.token(it) } ?: state.token()
+            state, sessionId, server, token
         ) ?: return null
         val prompts = fetchPromptQueue(state, sessionId, profile)
         // 跨会话竞态防护：拉取期间用户已切走则丢弃本次结果，别把别的会话内容写进当前视图
@@ -878,8 +930,10 @@ private fun launchCompactReconcileFallback(
         if (state.activeSessionId != sessionId || !state.compacting) return@launch
         if (operationId.isNotEmpty() && !state.compactOperationId.isNullOrEmpty() && state.compactOperationId != operationId) return@launch
         val data = if (operationId.isNotEmpty()) {
+            val server = state.server()
+            val token = state.token()
             runCatching {
-                withContext(Dispatchers.IO) { Api.getSessionOperation(state.server(), state.token(), sessionId, operationId) }
+                withContext(Dispatchers.IO) { Api.getSessionOperation(server, token, sessionId, operationId) }
             }.getOrNull()
         } else null
         if (state.activeSessionId != sessionId || !state.compacting) return@launch
@@ -905,8 +959,10 @@ private fun loadOlderMessages(state: AppState, scope: kotlinx.coroutines.Corouti
     scope.launch {
         state.olderLoading = true
         try {
-            val page = loadHistoryPage(state, sessionId, state.server(), state.token(), older = true) ?:
-                withContext(Dispatchers.IO) { Api.getMessages(state.server(), state.token(), sessionId, oldest) }
+            val server = state.server()
+            val token = state.token()
+            val page = loadHistoryPage(state, sessionId, server, token, older = true) ?:
+                withContext(Dispatchers.IO) { Api.getMessages(server, token, sessionId, oldest) }
             if (state.activeSessionId != sessionId) return@launch // 拉取期间已切走
             if (state.wireReader != null) state.wireLoadedFromIndex -= page.messages.size
             state.prependOlderHistory(
@@ -925,19 +981,18 @@ private fun loadOlderMessages(state: AppState, scope: kotlinx.coroutines.Corouti
 }
 
 /** 拉服务端排队/执行中的 prompt 快照；失败返回空快照（不影响历史调和） */
-private suspend fun fetchPromptQueue(state: AppState, sessionId: String, profile: HostProfile? = null): Api.PromptQueue =
-    withContext(Dispatchers.IO) {
+private suspend fun fetchPromptQueue(state: AppState, sessionId: String, profile: HostProfile? = null): Api.PromptQueue {
+    val server = profile?.let { state.server(it) } ?: state.server()
+    val token = profile?.let { state.token(it) } ?: state.token()
+    return withContext(Dispatchers.IO) {
         try {
-            Api.listQueuedPrompts(
-                profile?.let { state.server(it) } ?: state.server(),
-                profile?.let { state.token(it) } ?: state.token(),
-                sessionId
-            )
+            Api.listQueuedPrompts(server, token, sessionId)
         } catch (e: Exception) {
             AppLog.error("MAIN", "拉取排队列表失败", e)
             Api.PromptQueue(emptyList(), null)
         }
     }
+}
 
 private const val STEER_FAILURE = "注入失败，消息已保留排队，将在当前轮结束后发送"
 
@@ -951,8 +1006,10 @@ private fun showSteerFailure(state: AppState, sessionId: String) {
 }
 
 private suspend fun steerPromptWithFeedback(state: AppState, sessionId: String, promptId: String) {
+    val server = state.server()
+    val token = state.token()
     val steered = if (promptId.isEmpty()) false else try {
-        withContext(Dispatchers.IO) { Api.steerPrompt(state.server(), state.token(), sessionId, promptId) }
+        withContext(Dispatchers.IO) { Api.steerPrompt(server, token, sessionId, promptId) }
     } catch (e: Throwable) {
         AppLog.error("STEER", "实时注入失败 prompt=${promptId.take(24)}", e)
         false
@@ -971,8 +1028,10 @@ private suspend fun steerPromptWithFeedback(state: AppState, sessionId: String, 
 private suspend fun steerLatestQueuedPrompt(state: AppState, sessionId: String, text: String, waitMs: Long = 0) {
     try {
         if (waitMs > 0) delay(waitMs)
+        val server = state.server()
+        val token = state.token()
         val queue = withContext(Dispatchers.IO) {
-            Api.listQueuedPrompts(state.server(), state.token(), sessionId)
+            Api.listQueuedPrompts(server, token, sessionId)
         }
         val prompt = latestQueuedPrompt(queue, text)
         if (prompt == null) {
@@ -1004,6 +1063,8 @@ private suspend fun searchSessionRows(state: AppState, query: String, searchCont
     val profiles = state.profiles.toList()
     val knownSessions = state.sessions.associateBy { it.consoleKey }
     val knownTypes = state.serverTypes.toMap()
+    // 凭据在 UI 线程一次性取好（state.server(profile) 会抛 fail-fast，也有纯 IO 线程上不该碰的状态访问）
+    val endpoints = profiles.associate { p -> p.id to (Prefs.serverUrl(p) to Prefs.token(p)) }
     val primary = withContext(Dispatchers.IO.limitedParallelism(3)) {
         profiles.map { profile ->
             async {
@@ -1011,13 +1072,14 @@ private suspend fun searchSessionRows(state: AppState, query: String, searchCont
                     // scope 仅对 bridge 主机下发（官方 kimi 服务端可能不识别该字段）；未知类型不传，客户端过滤兜底
                     val st = knownTypes[profile.id].orEmpty()
                     val scope = if (!searchContent && st.isNotEmpty() && st != "kimi") "title" else ""
-                    Api.searchSessions(state.server(profile), state.token(profile), query, scope).map { item ->
+                    val (server, token) = endpoints.getValue(profile.id)
+                    Api.searchSessions(server, token, query, scope).map { item ->
                         val key = "${profile.id}:${item.id}"
                         val known = knownSessions[key]
                         item.copy(
                             profileId = profile.id,
                             profileName = profile.name,
-                            profileUrl = state.server(profile),
+                            profileUrl = server,
                             workspaceId = item.workspaceId.ifEmpty { known?.workspaceId.orEmpty() },
                             dispatchId = item.dispatchId.ifEmpty { known?.dispatchId.orEmpty() },
                             workspaceName = known?.workspaceName.orEmpty(),
@@ -1054,8 +1116,9 @@ private suspend fun searchSessionRows(state: AppState, query: String, searchCont
         latest.filter { it.consoleKey !in matches }.map { session ->
             async {
                 val profile = profilesById[session.profileId] ?: return@async null
+                val (server, token) = endpoints.getValue(profile.id)
                 try {
-                    val page = Api.getMessages(state.server(profile), state.token(profile), session.id)
+                    val page = Api.getMessages(server, token, session.id)
                     currentCoroutineContext().ensureActive()
                     val snippet = page.messages.firstNotNullOfOrNull { searchSnippet(it.text, query) }
                     snippet?.let { session.copy(lastPrompt = it) }
@@ -1343,7 +1406,7 @@ private fun Sidebar(
         }
         // X-ALIGN s1：本地索引（标题+首条用户消息+最近活动）先即时过滤出结果，不等网络；
         // 随后服务端搜索（150ms 防抖）合并补充，本地独有命中（归档/离线历史）保留在尾部
-        val localRows = withContext(Dispatchers.IO) { localSearchRows(state, query) }
+        val localRows = localSearchRows(state, query)
         searchResults = localRows
         searching = true
         delay(150)
@@ -1959,7 +2022,9 @@ private fun Sidebar(
                         newWsBusy = true
                         scope.launch {
                             try {
-                                val ws = withContext(Dispatchers.IO) { Api.createWorkspace(state.server(h), state.token(h), path) }
+                                val hServer = state.server(h)
+                                val hToken = state.token(h)
+                                val ws = withContext(Dispatchers.IO) { Api.createWorkspace(hServer, hToken, path) }
                                 val old = state.workspacesByProfile[h.id].orEmpty()
                                 if (old.none { it.id == ws.id }) state.workspacesByProfile[h.id] = old + ws
                                 state.setNewTarget(h.id, ws.id)
@@ -2092,15 +2157,17 @@ private fun PairingDeepLinkDialog(state: AppState) {
 
 /** 拉取单台主机的已归档（archived=true）或已删除（false）列表；失败返回错误信息，列表置空 */
 private suspend fun fetchArchiveManagerList(
-    state: AppState,
     profile: HostProfile,
     serverType: String,
     archived: Boolean
 ): Pair<List<SessionItem>, String?> {
     return try {
+        // 凭据在调用方（UI 线程）取好再下单：本函数整段在 IO 上跑，不碰 Compose 状态
+        val server = Prefs.serverUrl(profile)
+        val token = Prefs.token(profile)
         val list = withContext(Dispatchers.IO) {
-            if (archived) Api.listArchivedSessions(state.server(profile), state.token(profile))
-            else Api.listDeletedSessions(state.server(profile), state.token(profile))
+            if (archived) Api.listArchivedSessions(server, token)
+            else Api.listDeletedSessions(server, token)
         }
         list.map {
             it.copy(
@@ -2137,22 +2204,19 @@ private fun ArchiveManagerDialog(state: AppState, scope: kotlinx.coroutines.Coro
             val profiles = state.profiles.toList()
             val knownTypes = state.serverTypes.toMap()
             val errors = mutableListOf<String>()
-            withContext(Dispatchers.IO.limitedParallelism(3)) {
-                coroutineScope {
-                    val archJobs = profiles.map { p ->
-                        async { fetchArchiveManagerList(state, p, knownTypes[p.id] ?: "kimi", archived = true) }
-                    }
-                    val delJobs = profiles.filter { (knownTypes[it.id] ?: "kimi") != "kimi" }.map { p ->
-                        async { fetchArchiveManagerList(state, p, knownTypes[p.id] ?: "kimi", archived = false) }
-                    }
-                    val archResults = archJobs.awaitAll()
-                    val delResults = delJobs.awaitAll()
-                    archived = archResults.flatMap { it.first }.sortedWith(sessionOrder)
-                    deleted = delResults.flatMap { it.first }.sortedWith(sessionOrder)
-                    hasBridgeHost = delJobs.isNotEmpty()
-                    archResults + delResults
+            val (archResults, delResults) = coroutineScope {
+                val archJobs = profiles.map { p ->
+                    async(Dispatchers.IO.limitedParallelism(3)) { fetchArchiveManagerList(p, knownTypes[p.id] ?: "kimi", archived = true) }
                 }
-            }.forEach { (_, err) -> err?.let(errors::add) }
+                val delJobs = profiles.filter { (knownTypes[it.id] ?: "kimi") != "kimi" }.map { p ->
+                    async(Dispatchers.IO.limitedParallelism(3)) { fetchArchiveManagerList(p, knownTypes[p.id] ?: "kimi", archived = false) }
+                }
+                archJobs.awaitAll() to delJobs.awaitAll()
+            }
+            archived = archResults.flatMap { it.first }.sortedWith(sessionOrder)
+            deleted = delResults.flatMap { it.first }.sortedWith(sessionOrder)
+            hasBridgeHost = profiles.any { (knownTypes[it.id] ?: "kimi") != "kimi" }
+            (archResults + delResults).forEach { (_, err) -> err?.let(errors::add) }
             if (errors.isNotEmpty()) loadError = errors.distinct().joinToString("；")
         } catch (e: CancellationException) {
             throw e
@@ -2351,10 +2415,12 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
     val sessionId = state.activeSessionId
     val profileId = state.activeProfileId
     val sessionKey = "$profileId:$sessionId"
+    val providerEventLimiters = remember { mutableMapOf<String, ProviderEventRateLimiter>() }
     // 会话级子代理状态：切换会话先激活目标 sessionKey，旧 WS 的迟到回调因 key 不匹配被丢弃（防串台）；
     // 面板选中态按 sessionKey 记忆，切会话自动关闭面板
     state.subagents.activate(sessionKey)
     var selectedSubagent by remember(sessionKey) { mutableStateOf<SubagentRun?>(null) }
+    LaunchedEffect(state.activeSessionId) { state.resetSessionCapabilities() }
     val selectedAgentId = selectedSubagent?.agentId
     val selectedRun = selectedSubagent?.let { sel -> state.subagents.runs.firstOrNull { it.agentId == sel.agentId } ?: sel }
     // 输入框草稿按主机 + 会话隔离（state.drafts 持久于重组，切走再切回时恢复）
@@ -2397,6 +2463,7 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
         state.chatError = null
         state.contextTokens = -1
         state.maxContextTokens = -1
+        state.resetSessionCapabilities()
         state.compacting = false
         state.compactOperationId = null
         state.busy = state.activeSession()?.busy ?: false
@@ -2518,6 +2585,18 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                 if (state.activeSessionId != sessionId) return
                 scope.launch { handleCompactOperationUpdate(state, sessionId, op, scope) }
             }
+            override fun onProviderEvent(event: JSONObject) {
+                val eventSessionId = SessionCapabilities.sessionIdOf(event)
+                if (eventSessionId.isNotEmpty() && eventSessionId != state.activeSessionId) return
+                val limiterKey = eventSessionId.ifEmpty { sessionId }
+                val limiter = providerEventLimiters.getOrPut(limiterKey) { ProviderEventRateLimiter() }
+                if (!limiter.allow(System.currentTimeMillis())) return
+                val eventName = event.optString("event", "unknown")
+                val dataText = event.opt("data")?.toString()?.take(1500) ?: ""
+                val text = if (dataText.isBlank()) "原生扩展事件 · $eventName"
+                else "原生扩展事件 · $eventName\n$dataText"
+                state.messages.add(ChatMessage("sys-native-" + System.nanoTime(), "assistant", text))
+            }
             override fun onSessionStatus(sessionStatus: JSONObject) {
                 if (state.activeSessionId != sessionId) return
                 val p = sessionStatus.optJSONObject("payload") ?: sessionStatus
@@ -2537,6 +2616,10 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                 if (busyVal != null) {
                     state.busy = busyVal
                     state.setSessionBusy(sessionId, busyVal)
+                }
+                val statusSessionId = SessionCapabilities.sessionIdOf(sessionStatus)
+                if (statusSessionId.isEmpty() || statusSessionId == state.activeSessionId) {
+                    SessionCapabilities.parse(sessionStatus)?.let { state.updateSessionCapabilities(it) }
                 }
             }
             // WS 双协议推送的审批/问答事件（v2.7.0）：pending 立即出卡（去重后追加，5s 轮询
@@ -2915,7 +2998,9 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
         val doFork: () -> Unit = {
             scope.launch {
                 try {
-                    val newId = withContext(Dispatchers.IO) { Api.forkSession(state.server(), state.token(), sessionId) }
+                    val forkServer = state.server()
+                    val forkToken = state.token()
+                    val newId = withContext(Dispatchers.IO) { Api.forkSession(forkServer, forkToken, sessionId) }
                     AppLog.log("FORK", "已分叉会话 newId=${newId.take(24)}")
                     loadSidebar(state)
                     if (newId.isNotEmpty()) state.activeSessionId = newId
@@ -2929,14 +3014,18 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                 try {
                     // 该消息之后的 user 消息数（未送达的本端回显服务端已丢弃，不计入）
                     val n = state.messages.drop(idx + 1).count { it.role == "user" && !it.undelivered }
-                    val newId = withContext(Dispatchers.IO) { Api.forkSession(state.server(), state.token(), sessionId) }
+                    val forkServer = state.server()
+                    val forkToken = state.token()
+                    val newId = withContext(Dispatchers.IO) { Api.forkSession(forkServer, forkToken, sessionId) }
                     if (newId.isEmpty()) {
                         state.chatError = "分叉成功，但服务端未返回新会话 id"
                         return@launch
                     }
                     if (n > 0) {
                         try {
-                            withContext(Dispatchers.IO) { Api.undoSession(state.server(), state.token(), newId, n) }
+                            val undoServer = state.server()
+                            val undoToken = state.token()
+                            withContext(Dispatchers.IO) { Api.undoSession(undoServer, undoToken, newId, n) }
                         } catch (e: Throwable) {
                             // undo 失败（如 40911 无可 undo）不阻断切换，如实反馈
                             AppLog.error("FORK", "新会话 undo 失败 count=$n", e)
@@ -2971,8 +3060,10 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                     QuietButton(onClick = {
                         scope.launch {
                             try {
+                                val server = state.server()
+                                val token = state.token()
                                 withContext(Dispatchers.IO) {
-                                    Api.abortSession(state.server(), state.token(), sessionId)
+                                    Api.abortSession(server, token, sessionId)
                                 }
                                 AppLog.log("MAIN", "已发送中断请求 session=${sessionId.take(24)}")
                             } catch (e: ApiException) {
@@ -3259,11 +3350,17 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
             // 按首 token 匹配命令（/fork xxx 也算 /fork），与 CLI 行为一致
             when (raw.trim().lowercase().substringBefore(' ').substringBefore('\n')) {
                 "/compact" -> {
-                    scope.launch {
+                    val caps = state.sessionCapabilities.takeIf { state.sessionCapabilitiesLoaded }
+                    val supported = SessionCapabilities.isCompactSupported(caps)
+                    if (!supported) {
+                        state.messages.add(ChatMessage("sys-compact-" + System.nanoTime(), "assistant", "当前会话类型不支持压缩上下文"))
+                    } else scope.launch {
                         state.compacting = true
                         state.compactOperationId = null
                         try {
-                            val data = withContext(Dispatchers.IO) { Api.compactSession(state.server(), state.token(), sessionId) }
+                            val compactServer = state.server()
+                            val compactToken = state.token()
+                            val data = withContext(Dispatchers.IO) { Api.compactSession(compactServer, compactToken, sessionId) }
                             // 等待 HTTP 期间若 WS 终态已先到并复位 compacting=false，直接以 WS 终态为准，避免重复提示/覆盖 operationId
                             if (state.activeSessionId != sessionId || !state.compacting) return@launch
                             val operationId = data.optString("operationId", "")
@@ -3312,7 +3409,9 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                 "/archive" -> {
                     scope.launch {
                         try {
-                            withContext(Dispatchers.IO) { Api.archiveSession(state.server(), state.token(), sessionId) }
+                            val archiveServer = state.server()
+                            val archiveToken = state.token()
+                            withContext(Dispatchers.IO) { Api.archiveSession(archiveServer, archiveToken, sessionId) }
                             AppLog.log("SLASH", "已归档会话 session=${sessionId.take(24)}")
                             // 归档后回到会话列表：清掉当前会话并刷新侧边栏
                             state.activeSessionId = ""
@@ -3335,8 +3434,10 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                     } else {
                         scope.launch {
                             try {
+                                val renameServer = state.server()
+                                val renameToken = state.token()
                                 withContext(Dispatchers.IO) {
-                                    Api.renameSession(state.server(), state.token(), sessionId, newTitle)
+                                    Api.renameSession(renameServer, renameToken, sessionId, newTitle)
                                 }
                                 AppLog.log("SLASH", "已改名会话 title=$newTitle session=${sessionId.take(24)}")
                                 state.messages.add(
@@ -3351,7 +3452,9 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                 "/abort", "/stop" -> {
                     scope.launch {
                         try {
-                            withContext(Dispatchers.IO) { Api.abortSession(state.server(), state.token(), sessionId) }
+                            val abortServer = state.server()
+                            val abortToken = state.token()
+                            withContext(Dispatchers.IO) { Api.abortSession(abortServer, abortToken, sessionId) }
                             AppLog.log("SLASH", "已发送中断请求 session=${sessionId.take(24)}")
                         } catch (e: Throwable) { slashFail(e, "中断会话") }
                     }
@@ -3414,8 +3517,12 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
             AppLog.log("SEND", "发送消息 len=${text.length} image=${img?.fileId ?: "-"} session=$sessionId")
             scope.launch {
                 try {
+                    val sendServer = state.server()
+                    val sendToken = state.token()
+                    val sendModel = state.sessionModel()
+                    val sendProfile = state.sessionProfile
                     val status = withContext(Dispatchers.IO) {
-                        Api.sendPrompt(state.server(), state.token(), sessionId, text, state.sessionModel(), state.sessionProfile, imageFileId = img?.fileId)
+                        Api.sendPrompt(sendServer, sendToken, sessionId, text, sendModel, sendProfile, imageFileId = img?.fileId)
                     }
                     // 回显登记为待确认（按会话隔离）：历史刷新时按文本+图片确认移除；queued 期间头部提示"排队中"
                     state.pendingEchoes.add(PendingEcho(echoId, sessionId, text, queued = status == "queued", imageFileIds = imgIds, localImageBytes = img?.bytes))
@@ -3555,7 +3662,14 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
         // / 命令补全：输入以 / 开头且尚未出现空格时，在输入框上方按前缀（忽略大小写）给出候选；
         // 选中填入 "/cmd "（带尾随空格，光标随之到末尾），发送时仍走 handleSlash 原拦截
         val slashSuggestions = if (input.startsWith("/") && ' ' !in input && '\n' !in input) {
-            slashCommands.filter { it.name.startsWith(input, ignoreCase = true) }
+            val names = slashCommands
+                .map { it.name }
+                .filter { it.startsWith(input, ignoreCase = true) }
+            val allowed = SessionCapabilities.filterSlashCommands(
+                names,
+                state.sessionCapabilities.takeIf { state.sessionCapabilitiesLoaded }
+            ).toSet()
+            slashCommands.filter { it.name.startsWith(input, ignoreCase = true) && it.name in allowed }
         } else emptyList()
         if (slashSuggestions.isNotEmpty()) {
             Surface(
@@ -3646,8 +3760,10 @@ private fun ChatPane(state: AppState, scope: kotlinx.coroutines.CoroutineScope, 
                         scope.launch {
                             try {
                                 val bytes = withContext(Dispatchers.IO) { f.readBytes() }
+                                val uploadServer = state.server()
+                                val uploadToken = state.token()
                                 val fid = withContext(Dispatchers.IO) {
-                                    Api.uploadFile(state.server(), state.token(), f.name, bytes, imageMime(f.name))
+                                    Api.uploadFile(uploadServer, uploadToken, f.name, bytes, imageMime(f.name))
                                 }
                                 if (fid.isNotEmpty()) {
                                     pendingImage = PendingImage(fid, bytes, f.name)

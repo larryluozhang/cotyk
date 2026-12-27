@@ -75,6 +75,8 @@ class WsClient(
         }
         /** 会话运行与能力快照（session.status op），默认空实现 */
         fun onSessionStatus(sessionStatus: JSONObject) {}
+        /** 桥白名单原生扩展事件（provider.event op），默认空实现 */
+        fun onProviderEvent(event: JSONObject) {}
     }
 
     private enum class Proto { OLD, NEW }
@@ -835,6 +837,7 @@ class WsClient(
                     listener.onContextUsageEvent(used, max, isEstimate)
                 }
                 "session.status" -> listener.onSessionStatus(op)
+                "provider.event" -> listener.onProviderEvent(op)
             }
         }
     }

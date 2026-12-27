@@ -1,6 +1,6 @@
 package com.kimi.desktop
 
-import androidx.compose.runtime.snapshots.Snapshot
+import javax.swing.SwingUtilities
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -114,7 +114,7 @@ object AppUpdater {
 
     fun isNewer(remote: String, current: String): Boolean = compareVersions(remote, current) > 0
 
-    /** 后台线程拉 latest.json；回调统一包 withMutableSnapshot 派发（调用方在回调里写 Compose 快照状态是安全的） */
+    /** 后台线程拉 latest.json；回调统一投 EDT 派发（调用方在回调里写 Compose 状态是安全的） */
     fun checkLatest(cb: (CheckResult) -> Unit) {
         Thread({
             val result = try {
@@ -148,8 +148,11 @@ object AppUpdater {
         }, "kimi-update-check").apply { isDaemon = true }.start()
     }
 
-    /** 后台线程回调里写 Compose 快照状态的合法通道（裸写会抛 snapshot 未应用异常） */
-    private fun dispatch(block: () -> Unit) = Snapshot.withMutableSnapshot { block() }
+    /** 后台线程回调统一投到 EDT：Compose 状态只在该线程读写。
+     *  曾用 Snapshot.withMutableSnapshot 在后台直接提交，apply 失效通知 invokeAndWait 跳回 AWT，
+     *  与 EDT 上的状态写互等（死锁）或抢快照（SnapshotApplyConflict / "Reading a state that was
+     *  created after the snapshot was taken"），2026-12-27 崩窗实证。 */
+    private fun dispatch(block: () -> Unit) = SwingUtilities.invokeLater(block)
 
     /** 启动时自动检查：距上次检查满 24h 才发起；失败/无更新均静默，仅发现新版本时回调 */
     fun autoCheckOnLaunch(onUpdate: (UpdateInfo) -> Unit) {

@@ -1,3 +1,60 @@
+## [1.7.34] - 2026-12-27
+
+W4-A：受控 Native Extension 白名单、Schema、权限复核、审计与脱敏。
+
+- 新增 `bridge/extensions.py`：`ExtensionSpec`、声明校验、参数 Schema 子集
+  校验及递归敏感字段脱敏；扩展名强制 provider 前缀，敏感名强制 owner。
+- Driver 基类提供同步 `extensions()` 与 `execute_extension()`；Kimi Native
+  注册只读 `kimi.session.get_raw_state`，复用现有原生代理配置返回脱敏状态。
+- `capabilities_for` 将有效扩展声明转成 `nativeCommands`，坏声明跳过。
+- 新增扩展列表与执行端点：逐请求复核角色、Capability scope、跨后端 grant、
+  参数 Schema；成功/失败均审计，超时映射 504，异常与结果脱敏。
+
+## [1.7.33] - 2026-12-27
+
+W3-A：未知原生事件归档与只读回放。
+
+- 新增 `bridge/native_event_log.py`：独立 `native_events.db`（WAL），有界内存
+  队列 + 后台守护线程批量写 SQLite；单条 32K 截断、每会话保留最近 500 条、
+  同会话同事件类型每秒 10 条并聚合 dropped repeats、队列溢出记录 summary；
+  归档故障不阻塞或抛出到原生事件主循环。
+- Codex 未翻译通知、Claude 非已知 stream-json 类型（compact 隔离帧除外）、
+  Kimi 原生 WS 未识别 envelope 均归档，且不新增 WS 广播。
+- 新增只读 `GET /api/v1/sessions/{id}/native-events`，复用现有 authz 与标准
+  envelope；`limit` 钳制 1..500，`after_id` 支持续读。
+- 测试覆盖 roundtrip、截断、保留上限、节流聚合、异步 flush、故障隔离、
+  API 鉴权与三处探针；版本升级至 `1.7.33`。
+- 返工修复：后台批量写队列控制哨兵不再混入业务记录（避免单批真实事件被吞与
+  `flush` 悬挂），并补批次落盘/异常保留回归；Codex 未知事件探针改用 0.167.0
+  官方 `ServerNotification` 全部 86 个已知 method 忽略集，已知高频 delta 不再
+  挤占每会话 500 条归档额度。
+
+
+## [1.7.32] - 2026-12-27
+
+W2-B：能力注册表、动态 `session.status`、新建会话绑定 Driver、读端点按会话归属收口。
+
+- 新增 `bridge/capabilities.py`：按 `resolve_driver_id` / `get_driver` 汇总
+  `driver/provider/harnessVersion/capabilities`，能力值只允许
+  `supported/degraded/unsupported`；软删除会话强制关闭写能力；`nativeCommands`
+  预留空表并兼容未实现 `extensions` 的 Driver；harness 版本仅读本地 meta 缓存
+  （TTL 300s），不阻塞 WS 广播。
+- `OperationManager._status_op` 改为能力服务组装，保留平铺
+  `sessionId/status/busy/externalActive/driver` 并新增
+  `provider/harnessVersion/capabilities`；Codex compact 纠正为 `supported`，
+  不再输出能力态 `unknown`。
+- WS 订阅成功快照尾部单连接补发 `session.status`（v2 reset 后、v3 回放完成后），
+  不改既有 reset/subscribed 帧形；仅真实会话触发，避免房间广播刷屏。
+- `POST /sessions` 支持可选 `driver`，统一走 `default_create_driver_id`；原生
+  确认 `native_id` 才绑 `kimi-native`，原生未发出回落 SDK 绑
+  `kimi-sdk-legacy`，Claude/Codex 分别绑对应 Driver；绑定失败只记录日志。
+- `GET /sessions/{id}` 附带 `capabilities`；`GET /messages`、turns/子代理 turns、
+  interactions、approvals/questions 改为先按会话 Driver 分派，保留原返回结构；
+  `GET /sessions` 列表项补准确 `driver`。
+- 新增 `tests/test_capabilities.py`：能力矩阵/三态归一/删除态、状态帧平铺字段、
+  详情能力字段、建会话绑定、订阅补发与 `api_interactions.py` 零
+  `backend.is_*` 静态契约。
+
 ## [1.7.31] - 2026-12-27
 
 `GET /api/v1/workspaces` 把任务级 worktree 当成独立工作区（app 工作区下拉框
@@ -18,6 +75,7 @@
   31→11 条、wsid 条目 19→0。
 - `tests/test_workspace_scope.py` 覆盖 wsid 形状、worktree 根之下、普通项目
   目录不被误判。
+
 
 ## [1.7.30] - 2026-12-26
 

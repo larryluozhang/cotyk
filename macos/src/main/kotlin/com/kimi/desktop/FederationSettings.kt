@@ -148,17 +148,20 @@ fun CliConfigPanel(state: AppState) {
         savedMessage = null
         modelsError = null
         try {
+            // IO 只负责网络/磁盘；失败文案等 Compose 状态回到 UI 线程再写
+            var modelsFailure: String? = null
             val (loaded, models) = withContext(Dispatchers.IO) {
                 val cfg = FederationApi.loadCliConfig(profile, backend)
                 val m = try {
                     Api.listModelsForProfile(profile)
                 } catch (e: Exception) {
                     AppLog.error("FEDERATION", "读取模型清单失败", e)
-                    modelsError = e.message ?: "读取模型清单失败"
+                    modelsFailure = e.message ?: "读取模型清单失败"
                     emptyList()
                 }
                 cfg to m
             }
+            modelsFailure?.let { modelsError = it }
             config = loaded
             availableModels = models
             drafts.clear()

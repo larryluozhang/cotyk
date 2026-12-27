@@ -46,7 +46,9 @@ data class SessionItem(
      *  空串=未知：旧桥无字段或从未记录），与「显示什么」无关的本地默认值不得混用 */
     val permissionMode: String = "",
     /** 服务端记录的会话模型（同 permissionMode 语义；空串=未知） */
-    val model: String = ""
+    val model: String = "",
+    /** 服务端下发的会话能力（可选字段；null=旧桥未知，调用方保持本地已知值） */
+    val capabilities: Map<String, String>? = null
 )
 
 data class WorkspaceItem(
@@ -1286,7 +1288,8 @@ object Api {
                 busy = data.optBoolean("busy", false),
                 workspaceId = data.optString("workspace_id", ""),
                 permissionMode = data.optString("permission_mode", ""),
-                model = data.optString("model", "")
+                model = data.optString("model", ""),
+                capabilities = SessionCapabilities.parseFromSessionDetail(data)
             )
         }
     }

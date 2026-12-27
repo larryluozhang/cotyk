@@ -185,7 +185,9 @@ suspend fun loadModelList(state: AppState, force: Boolean = false) {
     }
     // 回落：旧桥 /api/v1/models（TTL 缓存）；两路皆空维持 CLI 默认可用态（OPEN/未配置不锁定）
     try {
-        val list = withContext(Dispatchers.IO) { Api.listModels(state.server(), state.token()) }
+        val server = state.server()
+        val token = state.token()
+        val list = withContext(Dispatchers.IO) { Api.listModels(server, token) }
             .filter { it.model !in state.modelPoolDenied }
         if (list.isNotEmpty()) {
             state.modelItemsCache[pid] = list.toList() to System.currentTimeMillis()
@@ -278,8 +280,10 @@ internal fun runModeDrifts(
 internal fun patchProfile(state: AppState, scope: CoroutineScope, sessionId: String, patch: JSONObject, updated: Api.SessionProfile) {
     scope.launch {
         try {
+            val server = state.server()
+            val token = state.token()
             withContext(Dispatchers.IO) {
-                Api.updateProfile(state.server(), state.token(), sessionId, patch)
+                Api.updateProfile(server, token, sessionId, patch)
             }
             AppLog.log("PROFILE", "更新已接受: $patch")
             state.sessionProfile = updated

@@ -244,6 +244,8 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
     @Volatile private var serverModel = ""
     /** 服务端值是否已就位（详情请求成功过）：false 时概要条不标「默认」，避免旧桥误标 */
     @Volatile private var serverTruthLoaded = false
+    /** 当前会话能力（HTTP 详情刷新为主通道，WS session.status 可覆盖；null=未知，按支持处理） */
+    @Volatile private var currentCaps: Map<String, String>? = null
     /** 回显 profile 期间抑制控件回调，避免触发多余的 POST */
     private var suppressProfileCallbacks = false
     private lateinit var modeBar: LinearLayout
@@ -304,6 +306,7 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
         setContentView(R.layout.activity_chat)
 
         sessionId = intent.getStringExtra(EXTRA_SESSION_ID) ?: run { finish(); return }
+        currentCaps = null
         sessionTitle = intent.getStringExtra(EXTRA_SESSION_TITLE) ?: "会话"
         // native 会话（kimi 原生服务持有）：WS 对 turn 静默（外部 CLI/cron/他端
         // 发起的 turn 无任何事件），必须保持低频轮询才能发现忙闲与回复
@@ -953,7 +956,10 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
         Thread {
             try {
                 val s = Api.getSession(server(), token(), sessionId)
-                handler.post { onServerTruth(s.permissionMode, s.model) }
+                handler.post {
+                    s.capabilities?.let { currentCaps = it }
+                    onServerTruth(s.permissionMode, s.model)
+                }
             } catch (e: Exception) {
                 // 旧桥 404/网络抖动：静默回落本地档案行为
             }
@@ -965,7 +971,10 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
         Thread {
             try {
                 val s = Api.getSession(server(), token(), sessionId)
-                handler.post { onServerTruth(s.permissionMode, s.model) }
+                handler.post {
+                    s.capabilities?.let { currentCaps = it }
+                    onServerTruth(s.permissionMode, s.model)
+                }
             } catch (e: Exception) {
                 // 静默：发送已成立，真值下次进会话/刷新再对齐
             }
@@ -1973,7 +1982,8 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
         text: String
     ) {
         val filtered = if (text.startsWith("/") && !text.contains(' ') && !text.contains('\n')) {
-            slashCommands.filter { it.first.startsWith(text, ignoreCase = true) }
+            SessionCapabilities.filterCompactInList(slashCommands, currentCaps)
+                .filter { it.first.startsWith(text, ignoreCase = true) }
         } else {
             emptyList()
         }
@@ -2016,6 +2026,10 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
 
     /** /compact：body 传 {"async":true} 立即受理，成功/失败以 operation.updated 终态（或 GET 对账）为准 */
     private fun runCompactAction() {
+        if (!SessionCapabilities.isCompactSupported(currentCaps)) {
+            Toast.makeText(this, "当前会话类型不支持压缩上下文", Toast.LENGTH_SHORT).show()
+            return
+        }
         val existing = compactOperationId
         if (!existing.isNullOrEmpty()) {
             showStatus("压缩中…")
@@ -2449,6 +2463,16 @@ class ChatActivity : CotykActivity(), WsClient.Listener {
                 startHistoryPoll() // AND-RT-06：健康则零轮询，断连才兜底
                 loadHistory() // busy 消失最后刷一次（收不到 turn.upsert 时也能看到回复）
             }
+        }
+    }
+
+    override fun onSessionStatus(statusJson: JSONObject) {
+        handler.post {
+            val statusSessionId = statusJson.optString("sessionId").ifEmpty {
+                statusJson.optString("session_id").ifEmpty { statusJson.optString("session") }
+            }
+            if (statusSessionId != sessionId) return@post
+            SessionCapabilities.parseFromStatusOp(statusJson)?.let { currentCaps = it }
         }
     }
 

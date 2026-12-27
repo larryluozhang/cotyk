@@ -630,10 +630,13 @@ private fun InboxMergeEvidence(item: InboxItem, state: AppState) {
         error = null
         scope.launch {
             try {
-                files = withContext(Dispatchers.IO) {
-                    val profile = profileForHostId(state, item.hostId)
-                    Api.fetchWorktreeFiles(profile?.let { state.server(it) } ?: state.server(), profile?.let { state.token(it) } ?: state.token(), item.sessionKey)
+                val profile = profileForHostId(state, item.hostId)
+                val server = profile?.let { state.server(it) } ?: state.server()
+                val token = profile?.let { state.token(it) } ?: state.token()
+                val filesResult = withContext(Dispatchers.IO) {
+                    Api.fetchWorktreeFiles(server, token, item.sessionKey)
                 }
+                files = filesResult
             } catch (exception: CancellationException) {
                 throw exception
             } catch (exception: Exception) {

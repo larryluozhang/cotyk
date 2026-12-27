@@ -1,3 +1,8 @@
+## 1.1.39 (2026-12-27)
+- **`/compact` 遵循服务端会话能力快照**：解析会话详情 `capabilities` 与 WS `session.status.capabilities`（三态 `supported`/`degraded`/`unsupported`），当桥报告 `compact: unsupported` 时从斜杠命令列表隐藏 `/compact` 并在执行前拦截提示，避免对不支持压缩的 harness/会话发无效请求；旧桥未下发 `capabilities` 时保持原行为。
+- **发版脚本健壮性**：`release-upload.sh` 下载/回读 `latest.json` 改用独立 `mktemp -d` 目录，避免 `/tmp/latest.json` 残留导致误判并发覆盖。
+- **测试**：新增 `SessionCapabilitiesTest.kt`；版本 `1.1.38(81)` → `1.1.39(82)`，零颜色/渐变/材质令牌改动。
+
 ## 1.1.38 (2026-12-26)
 - **`/compact` 异步真实终态与上下文 token 实时推送（COMPACT-P0，依赖桥 ≥1.7.23）**：`/compact` 改为异步受理并跟踪 `operationId` 终态（WS `operation.updated` + REST `GET /api/v1/sessions/{sid}/operations/{opId}` 对账兜底），`succeeded` 才提示成功；`40990` 转后台继续跟踪不误报失败；`40910` 空历史、`40911` 不支持、`40912` 忙/冲突、`40913` 占用、`40991` 失败/取消、`40992` unknown 均如实提示服务端原因，不再凭 HTTP 200 假成功。兼容旧桥（无 `operationId` 时走原提示路径）。
 - **上下文 token 用量显示**：解析 WS 新 `context.usage`（`usedTokens`/`maxTokens` 为 null 时保留当前显示不清零），保留原 `meta.merge` 处理路径；版本由 `1.1.36(79)` 升至 `1.1.38(81)`。

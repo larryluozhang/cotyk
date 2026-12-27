@@ -194,8 +194,11 @@ fun ApprovalCard(state: AppState, scope: CoroutineScope, sessionId: String, item
                         submitting = true
                         scope.launch {
                             try {
+                                val server = state.server()
+                                val token = state.token()
+                                val selected = item.options.getOrNull(selectedIndex)?.label ?: ""
                                 withContext(Dispatchers.IO) {
-                                    Api.respondApproval(state.server(), state.token(), sessionId, item.id, approved = true, selectedLabel = item.options.getOrNull(selectedIndex)?.label ?: "")
+                                    Api.respondApproval(server, token, sessionId, item.id, approved = true, selectedLabel = selected)
                                 }
                                 AppLog.log("APPROVAL", "已批准 ${item.toolName} (${item.id})")
                                 state.pendingApprovals.removeAll { it.id == item.id }
@@ -218,8 +221,11 @@ fun ApprovalCard(state: AppState, scope: CoroutineScope, sessionId: String, item
                         submitting = true
                         scope.launch {
                             try {
+                                val server = state.server()
+                                val token = state.token()
+                                val feedbackText = feedback.trim()
                                 withContext(Dispatchers.IO) {
-                                    Api.respondApproval(state.server(), state.token(), sessionId, item.id, approved = false, feedback = feedback.trim())
+                                    Api.respondApproval(server, token, sessionId, item.id, approved = false, feedback = feedbackText)
                                 }
                                 AppLog.log("APPROVAL", "已拒绝 ${item.toolName} (${item.id})")
                                 state.pendingApprovals.removeAll { it.id == item.id }
@@ -263,8 +269,10 @@ fun QuestionCard(state: AppState, scope: CoroutineScope, sessionId: String, item
         submitting = true
         scope.launch {
             try {
+                val server = state.server()
+                val token = state.token()
                 withContext(Dispatchers.IO) {
-                    Api.answerQuestion(state.server(), state.token(), sessionId, item.id, answers)
+                    Api.answerQuestion(server, token, sessionId, item.id, answers)
                 }
                 AppLog.log("QUESTION", "已提交回答 ${item.id}")
                 state.pendingQuestions.removeAll { it.id == item.id }

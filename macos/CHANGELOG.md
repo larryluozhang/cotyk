@@ -1,5 +1,10 @@
 # 版本记录
 
+## 1.1.34 (2026-12-27)
+- **修复崩溃弹窗「Reading a state that was created after the snapshot was taken」（FIX-SNAPSHOT-THREADING）**：侧栏刷新把「抓取 + 发布」整段包在 `withContext(Dispatchers.IO)` 里，多台主机并发在 IO 线程排序 `SnapshotStateList` 并在后台 `Snapshot.withMutableSnapshot` 提交，与 AWT/EDT 上的重组抢同一份快照（`~/.kimi-mobile/app.log` 里先出现 `ConcurrentModificationException` / `IndexOutOfBoundsException` / `SnapshotApplyConflictException`，最后是 `IllegalStateException` 弹窗，点确定后应用退出）。现在**网络留在 IO、Compose 状态只在 UI 线程读写**：`loadSidebar` 的退避判定/单机结果回写/`publishSidebar` 各自 `withContext(Dispatchers.Main)`，`fetchProfileSidebar` 收敛成纯 IO 函数（旧数据由调用方在 UI 线程取好传入），`reconcileSessions` 去掉后台可变快照提交，`AppUpdater.dispatch` 改 `SwingUtilities.invokeLater`。
+- **同类隐患一并收口**：`AppState.server()` 改为纯函数（不再顺手写 `serverUrlError`；横幅改用新增的 `serverUrlDiagnostic()` 在组合期现算），`loadHistoryPage` 的 wire 兜底与状态回写改回 EDT；进会话并发拉取、审批/问答提交、分叉/压缩/改名/中断/发送/图片上传、归档管理、会话搜索、模型列表、联邦设置等 20 余处 `withContext(Dispatchers.IO)` 里的状态读写全部提到 UI 线程。
+- **测试**：新增 `SnapshotThreadingTest` 5 用例（禁止后台可变快照提交 / 更新器回调投 EDT / 侧栏状态只走 Main 且抓取留 IO / `server()` 不写状态 / 在已提交快照里读后创建状态必抛该异常），`./gradlew check` 636 用例全绿（含 `verifyBrandAssets`）。零颜色/渐变/表面层级令牌改动。
+
 ## 1.1.33 (2026-12-26)
 - **`/compact` 异步真实终态与上下文 token 实时推送（COMPACT-P0，依赖桥 ≥1.7.23）**：`/compact` 改为异步受理（`async: true` 立即返回 `operationId`），按 `operationId` 跟踪 WS `operation.updated` 终态（`succeeded` 才提示成功并刷新历史；`failed`/`cancelled`/`unknown` 如实展示服务端 `error.message`；240s 未终结自动走 `GET /api/v1/sessions/{sid}/operations/{id}` REST 对账兜底），不再凭 HTTP 200 或历史条数判成功。`40990` 转后台继续跟踪不报假失败；`40910`/`40911`/`40912`/`40913`/`40991`/`40992` 按业务码精确提示（空历史不再假成功，SDK 会话如实提示不支持）。
 - **上下文 token 实时更新**：接入新 `context.usage`（`usedTokens`/`maxTokens` 为 null 时不清零已有显示）与 `session.status` op，同时保留原 `meta.merge` 解析路径兼容旧桥。桌面版本由未发布的 1.1.31/1.1.32 顺延至 `1.1.33`，三端桌面（macOS/Windows）同步升级。

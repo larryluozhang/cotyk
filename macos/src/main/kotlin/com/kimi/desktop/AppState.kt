@@ -5,7 +5,6 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshots.Snapshot
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
 import org.json.JSONObject
@@ -230,6 +229,8 @@ class AppState {
     internal val hostFetchMutex = Mutex()
 
     var activeSessionId by mutableStateOf("")
+    var sessionCapabilities by mutableStateOf<Map<String, String>>(emptyMap())
+    var sessionCapabilitiesLoaded by mutableStateOf(false)
     var sessionsLoading by mutableStateOf(false)
     var sidebarError by mutableStateOf<String?>(null)
     internal val sidebarRefreshRequests = Channel<Unit>(Channel.CONFLATED)
@@ -380,17 +381,24 @@ class AppState {
     var steerUnsupportedByBackend by mutableStateOf(false)
     val serverTypes = mutableMapOf<String, String>()
 
-    /** 活动档案基址；direct 档案缺 url 时 Prefs.serverUrl fail-fast——记录 serverUrlError 并返回空串
-     *  （URL 为空时各 Api 调用自然失败，门控状态机已先行给诊断；主界面不崩）。 */
+    /** 活动档案基址；direct 档案缺 url 时 Prefs.serverUrl fail-fast——吞成空串返回
+     *  （URL 为空时各 Api 调用自然失败，门控状态机已先行给诊断；主界面不崩）。
+     *  纯函数：不写任何 Compose 状态——它常在 withContext(Dispatchers.IO) 里被调用，
+     *  后台线程写状态会与 EDT 重组抢快照崩窗（2026-12-27 实证）。诊断横幅见 [serverUrlDiagnostic]。 */
     fun server(): String = try {
-        Prefs.serverUrl().also { serverUrlError = null }
+        Prefs.serverUrl()
     } catch (e: IllegalStateException) {
-        serverUrlError = e.message
         ""
     }
 
-    /** 活动档案 URL 解析异常（direct 缺 url fail-fast）；非 null → 主界面顶部诊断横幅 */
-    var serverUrlError by mutableStateOf<String?>(null)
+    /** 活动档案 URL 解析异常（direct 缺 url fail-fast）的可读诊断；非 null → 主界面顶部横幅。
+     *  同样纯读：调用方自行决定在哪个线程渲染。 */
+    fun serverUrlDiagnostic(): String? = try {
+        Prefs.serverUrl()
+        null
+    } catch (e: IllegalStateException) {
+        e.message
+    }
 
     fun token() = Prefs.token()
     /** 指定档案基址；fail-fast 异常不吞（调用方按上下文给可读提示，门控路径转 failed 态）。 */
@@ -435,18 +443,19 @@ class AppState {
         recomputePendingAttention()
     }
 
+    /** 必须在本协程的原线程（EDT）上调用：内部写 SnapshotStateList。
+     *  曾在后台线程包 Snapshot.withMutableSnapshot 提交，apply 的失效通知与 EDT 重组抢快照，
+     *  抛 SnapshotApplyConflict / "Reading a state that was created after the snapshot was taken"（2026-12-27 实证）。 */
     fun reconcileSessions(updated: List<SessionItem>) {
-        Snapshot.withMutableSnapshot {
-            val keys = updated.mapTo(HashSet()) { it.consoleKey }
-            sessions.removeAll { it.consoleKey !in keys }
-            for ((index, session) in updated.withIndex()) {
-                if (index >= sessions.size || sessions[index].consoleKey != session.consoleKey) {
-                    val existingIndex = sessions.indexOfFirst { it.consoleKey == session.consoleKey }
-                    val existing = if (existingIndex >= 0) sessions.removeAt(existingIndex) else null
-                    sessions.add(index, existing ?: session)
-                }
-                if (sessions[index] != session) sessions[index] = session
+        val keys = updated.mapTo(HashSet()) { it.consoleKey }
+        sessions.removeAll { it.consoleKey !in keys }
+        for ((index, session) in updated.withIndex()) {
+            if (index >= sessions.size || sessions[index].consoleKey != session.consoleKey) {
+                val existingIndex = sessions.indexOfFirst { it.consoleKey == session.consoleKey }
+                val existing = if (existingIndex >= 0) sessions.removeAt(existingIndex) else null
+                sessions.add(index, existing ?: session)
             }
+            if (sessions[index] != session) sessions[index] = session
         }
     }
 
@@ -662,6 +671,17 @@ class AppState {
         wireReader = null
         wireLoadedFromIndex = 0
         chatEmptyHint = ""
+    }
+
+    fun updateSessionCapabilities(caps: Map<String, String>?) {
+        if (caps == null) return
+        sessionCapabilities = caps
+        sessionCapabilitiesLoaded = true
+    }
+
+    fun resetSessionCapabilities() {
+        sessionCapabilities = emptyMap()
+        sessionCapabilitiesLoaded = false
     }
 
     fun stopWs() {

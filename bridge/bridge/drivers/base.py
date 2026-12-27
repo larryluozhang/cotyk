@@ -3,6 +3,8 @@ from __future__ import annotations
 import abc
 from dataclasses import dataclass, field
 
+from ..extensions import ExtensionSpec
+
 
 @dataclass
 class TurnResult:
@@ -44,6 +46,10 @@ class ProviderDriver(abc.ABC):
     async def read_turns(self, session_id: str, params: dict) -> TurnResult:
         return TurnResult(ok=False, code=40500, msg="not implemented")
 
+    async def read_subagent_turns(self, session_id: str, agent_id: str,
+                                  params: dict) -> TurnResult:
+        return TurnResult(ok=False, code=40500, msg="not implemented")
+
     async def list_interactions(self, session_id: str, status: str) -> list[dict]:
         return []
 
@@ -55,7 +61,7 @@ class ProviderDriver(abc.ABC):
     async def list_models(self, session_id: str | None = None) -> list[dict]:
         return []
 
-    async def extensions(self, session_id: str) -> dict:
+    def extensions(self, session_id: str) -> dict[str, ExtensionSpec]:
         return {}
 
     async def execute_extension(
