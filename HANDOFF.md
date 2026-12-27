@@ -1,6 +1,6 @@
 # COTYK 交接文档（HANDOFF）
 
-> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 21:10 北京时间。
+> 本文件只写**现在**：此刻的真相 + 下一步。最近维护：2026-12-27 23:59 北京时间。
 > 分工：**HANDOFF.md = 现在** ｜ **MemOS = 经验/方法论** ｜ **task-ledger 账本 = 待办** ｜ **git log = 过去**。
 > 每节都带「核验命令」——数字会旧，命令不会；新对话必须先跑一遍再信本文件。
 
@@ -23,10 +23,10 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 组件 | 独立开发仓 | 本机位置 | 部署机 | 当前版本 |
 |---|---|---|---|---|
 | 服务端 task-ledger | `larryluozhang/task-ledger`（私有） | `~/task-ledger`（本地工作副本） | **146**（Tailscale `ssh 146`，:9300 admin） | **v0.12.25**（`3cd8f7d`，已部署 146 并重启 scheduler/inbox） |
-| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 运行中：9100 `774a3fc`(v1.7.33)、9101 v1.7.32、9102 v1.7.25（busy=当前主控会话）；146 v1.7.21；零刻 v1.7.7 | main **`f28268b`**（**v1.7.34**，origin/github 已推；三桥均未重启到 v1.7.34） |
-| 客户端 桌面（macOS / Windows） | `~/kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop`（MSI 在零刻打包） | 用户 Mac / Windows 装机 | **已发 v1.1.33**（`b2cf186`）；HEAD `c07a9a9`，**工作区有未提交的 1.1.34 改动**（见 §4「桌面 1.1.34 未提交」） |
-| 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.38(81)**，HEAD `ac152e0`（compact 能力协商）；已发 APK 为 `3af5b1e`；本地比 Github 多 2 提交（`b3c681e`/`ac152e0`，当前网络连不上 GitHub） |
-| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | 见 `.snapshot-versions`（ledger **v0.12.25** / bridge **1.7.31** / macos **1.1.33** / android **1.1.38(81)** / ios **1.1.10**）；bridge 快照落后已合入的 v1.7.34 |
+| 桥 cotyk-bridge | `larryluozhang/cotyk-bridge`（公开） | `~/cotyk-bridge`（:9100/9101/9102） | 运行中：9100/9101 均已重启到 **v1.7.34**（`f28268b`）；9102 仍 v1.7.25（进程 PID 43015，有 busy 未重启）；146 v1.7.21；零刻 v1.7.7 | main **`f28268b`**（**v1.7.34**，origin/github 已推） |
+| 客户端 桌面（macOS / Windows） | `~/kimi-desktop`（origin=100.111.255.71 `~/git-repos/kimi-mobile-macos.git`） | `~/kimi-desktop`（MSI 在零刻打包） | 用户 Mac / Windows 装机 | **v1.1.34**（`6c3a06c`，已推 origin；DMG + MSI 已发 `app-latest` 且 sha256 回读通过） |
+| 客户端 Android | `larryluozhang/kimi-mobile-android`（私有，remote `github`） | `~/kimi-mobile-app` | 手机 | **v1.1.39(82)**（`e8532fd`，APK 已发 `app-latest` 且 sha256 回读通过，origin/github 已推齐） |
+| 伞仓快照 | `larryluozhang/cotyk` | `~/cotyk` | — | `.snapshot-versions`：ledger **v0.12.25** / bridge **1.7.34** / macos **1.1.34** / android **1.1.39(82)** / ios **1.1.10**（快照 commit `48aac111` 已推 origin/github） |
 
 **本机 Kimi Code CLI**：`~/.kimi-code/bin/kimi` 与 `:58627` 原生服务均已升至 **2.11.0**（17:30 经 launchd `com.cherrot.kimi-web` 重启生效；2.9.0 备份 `kimi.bak-toptype-2.9.0`）。
 
@@ -40,12 +40,10 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 
 ## 3. 此刻在途（账本）
 
-- **`plan-driver-core-20261226` 全 merged**：W2-B `87d54c13` 入 main `6913041`，9100/9101 已重启到 v1.7.32 并冒烟通过；9102 仍 v1.7.25。
 - **网关 unwalled-api v1.4.5** 已在 146 上线（healthy）；profile 16 未改。回滚：compose 指回 `:1.4.4` 后 `up -d`。
-- **`plan-driver-ext-clients-20261226` 全 4 任务 merged**：W3-A v1.7.33、W4-A v1.7.34（`47ea2d34`→main `f28268b`，隔离 G0 105 passed）、W5 两客户端。**账本无 running/blocked**（仅 12-07 的 6 条旧 draft）。
-- **授权边界**：严禁擅改 harness/模型/网关/打回/重派；重启桥须 owner 当次确认空闲。
-- **9100 离线 timeout 已修**：`resolve_driver_id` 同步探测 `:58627` 卡死事件循环；热修 `774a3fc` 已合入并重启 9100。
-- **桌面 1.1.34 在途未提交**：`~/kimi-desktop` 9 改 + 新增 `SnapshotThreadingTest.kt`（FIX-SNAPSHOT-THREADING：Compose 状态写回 UI 线程，修 snapshot 崩溃弹窗），版本/CHANGELOG 已升，**未 commit 未发版**。接手前先问。
+- **`plan-driver-core` / `plan-driver-ext-clients` 均全 merged**（桥 main `f28268b` v1.7.34，客户端已发版）。**账本无 running/blocked**（仅 12-07 的 6 条旧 draft）。巡检 cron 已取消。
+- **146 只读观察（未动）**：`task-ledger-scheduler-family.service` 崩溃循环（`activating auto-restart`，exit 1）：family 库 `_gates_migrate` 执行 `ALTER TABLE validations RENAME TO validations_old_gates` 时触发旧 trigger `attempts_lifecycle_state_sync`（引用不存在的 `NEW.lifecycle_state`）报 `sqlite3.OperationalError: no such column: NEW.lifecycle_state`。
+- **授权边界**：严禁擅改 harness/模型/网关/账本代理/桥代码/打回/重派；重启 9102（kimi 桥）须 owner 当次确认空闲（当前 busy 含本主控会话）。
 
 ## 4. 已知问题 / 下一步（按优先级）
 
@@ -58,12 +56,10 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 | 3 | 桥 BACKLOG B2：auto:kimi 网关 429 无退避、不透传 | 未修 | `~/cotyk-bridge` docs/BACKLOG |
 | 3e | 账本 `BridgeClient.send_prompt` 未传合同 `model` 给桥（resume 丢模型） | 待修 | `task-ledger/ledger/bridge_client.py:73` |
 | 3c | 桥重启致孤儿 turn 静默中断：**Android `WsClient.kt` 未处理 `llm.failed`**，桥启动扫孤儿 turn 补发事件未做 | 待修 | `bridge/kimi_sdk_backend.py`；安卓 `WsClient.kt` |
-| 1e | Mac 自更新写死 `Kimi Mobile` 致启动失败：已修并推 `main` `e5b2554`（本机已 1.1.33） | **owner 定暂不发版**；旧版拉起失败手动重开 | `kimi-desktop/.../AppUpdater.kt` |
-| 2h | **桌面 1.1.34（FIX-SNAPSHOT-THREADING）未提交**：9 改 + 新增 `SnapshotThreadingTest.kt`，`./gradlew check` 未在本机复核 | 待提交/发版决策 | `~/kimi-desktop`（`git status`） |
-| 2i | **bridge 伞仓快照落后**：`.snapshot-versions` 记 1.7.31，独立仓 main 已 `f28268b` v1.7.34 | 待同步快照 | `scripts/SNAPSHOT-SYNC.txt` |
-| 3j | **146 桥未升 compact 修复**：本机三桥已 v1.7.25；146 `/mnt/存储/cotyk-bridge` 三服务仍 v1.7.21；iOS 不动 | 待 146 升级窗口 | 146 `/mnt/存储/cotyk-bridge` |
+| 2k | **手机重命名 HTTP 405 + 上下文 token 不显示**（同源于配对 `proxy://` 代理链路）：① 客户端重命名调 `PATCH /sessions/{id}/title`，账本 `bridge-proxy` 只声明 `GET/POST` → 直接 405（客户端仅 404 回退）；② `proxy://` 无 WS，只轮询 `GET /sessions/{id}`，而桥 `api_sessions.get_session` 对 `kimi-native` 只查 `jsonl_store` + SDK `context.jsonl`（恒 0），不读 `operation_manager._usage_cache` / `kimi_native_ws` 缓存（WS 缓存实测有值，REST 返回 0）；桥 `title` 端点与 `POST /profile` 均未同步原生 `:58627` 标题 | 只读排查完毕，**待 owner 批服务端修改方案** | 146 `ledger/bridge_tokens_api.py:321,384`；桥 `api_sessions.py:1013,2114`、`session_meta.py:216`；安卓 `LedgerProxy.kt`、`ConnectionManager.kt:139`、`Api.kt:1319` |
+| 3j | **146 桥未升**：146 `/mnt/存储/cotyk-bridge` 三服务仍 v1.7.21；iOS 不动 | 待 146 升级窗口 | 146 `/mnt/存储/cotyk-bridge` |
 | 6 | 146 `cotyk-bridge-t-{key,idem}-heartbeat.service` + 本机 `ai.cotyk.*` 两枚（`/tmp` 测试残留，脚本已不在） | 待确认后清理 | `systemctl --user disable --now`；`launchctl bootout` |
-| 7 | **三桥未重启到最新 main `f28268b`（v1.7.34，含 W3-A 事件归档与 W4-A 扩展接口）**：9100 现 `774a3fc`、9101 现 v1.7.32（当前均 busy=0），9102 现 v1.7.25（busy=1 为当前主控会话） | 待 owner 确认后重启 | 9100 `com.cherrot.claude-bridge`、9101 `com.cherrot.codex-bridge`（查 launchd label）、9102 `com.cherrot.kimi-bridge` |
+| 7 | **9102（mac:kimi）仍运行 v1.7.25**（9100/9101 已升 v1.7.34）：9102 有多个 busy 会话（含本主控会话 `session_818fd583…` 与 Deck 手柄会话 `session_94976bc8…`），重启 9102 会打断当前主控对话 | 待 owner 确认空闲窗口重启 | `launchctl kickstart -k gui/$(id -u)/com.cherrot.kimi-bridge` |
 
 ## 5. 工作规矩（must-know）
 
@@ -89,7 +85,7 @@ COTYK = **服务端 + 桥 + 客户端** 三件套，全部归 `larryluozhang`。
 - **重启 `com.cherrot.kimi-web`（58627）= 重启当前主控会话宿主**：须延时后台执行（别在工具中途杀自己进程），重启后实测 `/api/v1/meta` 的 `server_version` 与 PID。
 - 合同 `gates` 必须数组 `["G0","G1"]`；解除 blocked 用 `transition_task` 后 commit 并清 `blocked_reason`。
 - **网关（unwalled-api 等）配置未经 owner 明示许可不得改动**（owner 2026-12-26 明确指示）。
-- 零刻打 MSI 用 `C:\gradle-8.14.4\bin\gradle.bat packageMsi --no-daemon`；`release-upload.sh` 走代理需 `HTTPS_PROXY`+`https_proxy` 同带。
+- 零刻打 MSI 用 `C:\gradle-8.14.4\bin\gradle.bat packageMsi --no-daemon`（源码包 `git archive` 解到干净目录、删 `gradle.properties` 里 `java.home` 和 `systemProp.http*`、wrapper 改本地 zip 或用 `C:\gradle-8.14.4`）。**ClashX(7890) 上传 80MB 二进制会卡死/超时**：`release-upload.sh` 去代理直连跑最稳；若 `release-assets` 直连 reset，加重试包装器即可。
 - 桥查队列必须带 `?status=queued`；重启 `kimi-web` 或 9101 前先看在跑任务。
 
 - 登 146 一律 `ssh 146`；**`deck` 指 Steam Deck**（`ssh daiker` 192.168.2.130 / `ssh deck` 100.98.174.38），别混到 146。
